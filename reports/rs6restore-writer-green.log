@@ -1,0 +1,10 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.86s
+     Running tests/rs6_restore.rs (target/debug/build/stash-rs/2ccfbc25f9a48346/out/rs6_restore-2ccfbc25f9a48346)
+
+running 2 tests
+test replay_authenticated_delete ... ok
+test append_transaction_and_delete ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+

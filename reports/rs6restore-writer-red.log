@@ -1,0 +1,49 @@
+warning: unused import: `BufRead`
+ --> src/profiles.rs:6:16
+  |
+6 |     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+  |                ^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `last_seq`, `max_ver`, `records`, `extent_records`, and `open` are never read
+   --> src/baseline.rs:644:13
+    |
+641 |     pub(crate) struct ProfileReplay {
+    |                       ------------- fields in this struct
+...
+644 |         pub last_seq:u64,
+    |             ^^^^^^^^
+645 |         pub max_ver:Option<u64>,
+    |             ^^^^^^^
+646 |         pub records:usize,
+    |             ^^^^^^^
+647 |         pub extent_records:usize,
+    |             ^^^^^^^^^^^^^^
+648 |         pub open:Vec<String>,
+    |             ^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `stash-rs` (lib) generated 2 warnings (run `cargo fix --lib -p stash-rs` to apply 1 suggestion)
+   Compiling stash-rs v0.1.0 (/tmp/rs/stash-rs)
+error[E0425]: cannot find function `append_profile_transaction_observed` in this scope
+  --> tests/rs6_restore.rs:23:8
+   |
+23 |  let r=append_profile_transaction_observed(&dir,profile,&key,"a",data.len() as u64,&mut &data[..],budget,100,1,|stage|if stage==Appe...
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `append_profile_transaction_observed` in this scope
+  --> tests/rs6_restore.rs:25:8
+   |
+25 |  let v=append_profile_transaction_observed(&dir,profile,&key,"a",data.len() as u64,&mut &data[..],budget,100,1,|_|Ok(())).unwrap(); ...
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `delete_profile` in this scope
+  --> tests/rs6_restore.rs:27:2
+   |
+27 |  delete_profile(&dir,profile,&key,"a",budget,100).unwrap(); assert!(ProfileSnapshot::open(&dir,profile,&key,budget,100).unwrap().sta...
+   |  ^^^^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs6_restore") due to 3 previous errors

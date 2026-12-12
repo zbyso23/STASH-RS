@@ -245,30 +245,29 @@ fn replay(mut reader: impl BufRead, max:usize, allow_torn:bool, check:impl FnMut
         if line.last()!=Some(&b'\n'){return Err(Error::Truncated);}Ok(Some(0))
     },check)
 }
-fn replay_lines(max:usize,mut next_line:impl FnMut(&mut Vec<u8>)->Result<Option<usize>>,mut check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {
+fn replay_lines(max:usize,mut next_line:impl FnMut(&mut Vec<u8>)->Result<Option<usize>>,check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {
+    let mut line=Vec::new();
+    replay_fields(max, || {
+        line.clear();
+        let Some(source)=next_line(&mut line)? else{return Ok(None)};
+        let n=line.len(); line.pop();
+        let mut p=Parser{b:&line,i:0};
+        let J::O(m)=p.value(0)? else{return Err(Error::Invalid)};
+        p.ws(); if p.i!=line.len(){return Err(Error::Invalid)};
+        Ok(Some((source,n,m)))
+    },check)
+}
+fn replay_fields(max:usize,mut next:impl FnMut()->Result<Option<(usize,usize,BTreeMap<String,J>)>>,mut check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {
     let mut live = BTreeMap::new();
     let mut versions = BTreeSet::new();
     let mut applied_max = BTreeMap::<String, u64>::new();
     let mut seq = 0;
     let mut total = 0usize;
     let mut committed_bytes = 0u64;
-    let mut line = Vec::new();
     let mut pending=BTreeMap::<String,Pending>::new();
     let mut seen_tx=BTreeSet::new();
     let mut records=0usize;
-    loop {
-        line.clear();
-        let Some(source)=next_line(&mut line)? else{break;};
-        let n=line.len();
-        line.pop();
-        let mut p = Parser { b: &line, i: 0 };
-        let J::O(mut m) = p.value(0)? else {
-            return Err(Error::Invalid);
-        };
-        p.ws();
-        if p.i != line.len() {
-            return Err(Error::Invalid);
-        }
+    while let Some((source,n,mut m))=next()? {
         let next = decimal(pop(&mut m, "seq")?)?;
         if next <= seq {
             return Err(Error::Invalid);
@@ -639,7 +638,40 @@ pub(crate) mod profile_json {
         } if !m.is_empty(){return Err(Error::Invalid)} Ok(())
     }
     #[cfg(feature="zstd-system")]
-    pub(crate) fn plain_seq(line:&[u8])->Result<u64>{decimal(pop(&mut fields(line)?,"seq")?)}
+    pub(crate) struct ProfileReplay {
+        pub objects: BTreeMap<String,(u64,Vec<(u8,[u8;32],u64,u64)>)>,
+        pub metadata_used: usize,
+        pub last_seq:u64,
+        pub max_ver:Option<u64>,
+        pub records:usize,
+        pub extent_records:usize,
+        pub open:Vec<String>,
+    }
     #[cfg(feature="zstd-system")]
-    pub(crate) fn add(line:&[u8],encrypted:bool)->Result<(String,u64,Vec<(u8,[u8;32],u64,u64)>)>{let mut m=fields(line)?;if encrypted{pop(&mut m,"prev")?;}else{if string(pop(&mut m,"op")?)?!="ADD"{return Err(Error::Unsupported)} decimal(pop(&mut m,"seq")?)?;}let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;let ver=decimal(pop(&mut m,"file_ver")?)?;let mut loc=parse_loc(pop(&mut m,"loc")?)?;validate_locations(&mut loc)?;if let Some(ts)=m.remove("ts"){decimal(ts)?;}if !m.is_empty(){return Err(Error::Invalid)}Ok((path,ver,loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))}
+    pub(crate) fn replay_profile(mut reader:impl BufRead,secure:bool,chain:&mut crate::secure::ManifestChain,keys:&crate::crypto::Keys,budget:usize,max:usize)->Result<ProfileReplay>{
+        let mut line=Vec::new();
+        let mut used=0usize;
+        let replay=replay_fields(max,||{
+            line.clear();
+            let n=reader.by_ref().take((budget.min(1048577)+1) as u64).read_until(b'\n',&mut line).map_err(|_|Error::Truncated)?;
+            if n==0{return Ok(None)}
+            if n>budget||n>1048577||line.last()!=Some(&b'\n'){return Err(Error::Invalid)}
+            let m=if secure {
+                let (seq,op,plain)=chain.open_record(keys,&line,budget)?;
+                let mut m=fields(&plain)?;
+                pop(&mut m,"prev")?;
+                m.insert("seq".into(),J::S(seq.to_string()));
+                m.insert("op".into(),J::S(op.strip_suffix("_ENC").ok_or(Error::Invalid)?.into()));
+                m
+            }else{fields(&line[..n-1])?};
+            // Charge retained history as well as live records. Conservative logical
+            // accounting, not an allocator/RSS measurement.
+            let path_bytes=match m.get("path"){Some(J::S(s))=>s.len(),_=>0};
+            let locations=match m.get("loc"){Some(J::A(a))=>a.len(),_=>0};
+            used=used.checked_add(128).and_then(|v|v.checked_add(path_bytes.checked_mul(3)?)).and_then(|v|v.checked_add(locations.checked_mul(64)?)).ok_or(Error::Overflow)?;
+            if used>budget{return Err(Error::Overflow)}
+            Ok(Some((0,n,m)))
+        },|_,v|if v.loc.iter().any(|l|l.blob!=0){Err(Error::Invalid)}else{Ok(())})?;
+        Ok(ProfileReplay{objects:replay.live.into_iter().map(|(p,v)|(p,(v.ver,v.loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))).collect(),metadata_used:used,last_seq:replay.last_seq,max_ver:replay.max_ver,records:replay.manifest_records,extent_records:replay.extent_records,open:replay.open})
+    }
 }
