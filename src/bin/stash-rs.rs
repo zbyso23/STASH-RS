@@ -420,7 +420,7 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
     if !as_.is_empty() && srcs.len() != 1 {
         return fail("invalid: -as takes exactly one source");
     }
-    let ar = open(f, &a[0])?;
+    let mut ar = open(f, &a[0])?.writer()?;
     let (mut files, mut bytes) = (0u64, 0u64);
     // len None: a stream of unknown length (stdin), written like Go PutReader
     let mut store = |name: String, len: Option<u64>, r: &mut dyn Read| -> Result<(), Failure> {
@@ -471,6 +471,7 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
             store(format!("{prefix}{}", join(&base, &rel.join("/"))), Some(len), &mut fh)?;
         }
     }
+    ar.close()?;
     eprintln!("stored {files} objects, {}", size(bytes));
     Ok(())
 }
@@ -577,10 +578,11 @@ fn cmd_stat(f: &Flags, a: &[String]) -> Result<(), Failure> {
 }
 
 fn cmd_rm(f: &Flags, a: &[String]) -> Result<(), Failure> {
-    let ar = open(f, &a[0])?;
+    let mut ar = open(f, &a[0])?.writer()?;
     for p in &a[1..] {
         ar.delete(p).map_err(|e| Failure::Error(format!("{p}: {e}")))?;
     }
+    ar.close()?;
     Ok(())
 }
 

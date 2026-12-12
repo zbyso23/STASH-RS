@@ -953,14 +953,21 @@ struct Mutation {
 }
 impl Mutation {
  fn open(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max:usize)->io::Result<Self>{
+    // P3 cold start (§2.1.3.1, §10.5.1): manifest graph, allocator checks against the
+    // manifest fold and against frame ordinals/group ids found through the index
+    // (rebuilt or completed by a verified scan when it is missing, damaged or
+    // lagging). Committed data is not re-read: readers verify on use.
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
     lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
-    // Validate all live references using existing snapshot reader before mutation.
-    let mut snap=ProfileSnapshot::open_under_writer_gate(dir,profile,dek,budget,max)?;
-    if snap.h.max_frame_size()>64*1024*1024{return Err(bad())}/* S2.1c: FIXED without parity is legal (Go -mode fixed); frame builders honour h.mode */
-    for obj in snap.list(){snap.read_range(&obj.path,0,obj.length,io::sink())?;}
-    let h=snap.h.clone(); let keys=derive_keys(dek,&h.archive_id);
-    let g=dir.join(format!("generation-{:016X}",h.generation_id));
+    if max==0||max>1_000_000{return Err(bad());}
+    match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
+    let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err)?;
+    let g=dir.join(format!("generation-{:016X}",root.generation_id));
+    let h=crate::sweep::first_header(&g)?;
+    if h.archive_id!=root.archive_id||h.generation_id!=root.generation_id||!profile.matches(&h){return Err(bad());}
+    if h.max_frame_size()>64*1024*1024{return Err(bad())}
+    if h.encrypted(){verify_key_check(dek,&root.archive_id,&fixed::<44>(&dir.join("key.check"))?).map_err(err)?;}
+    let keys=derive_keys(dek,&h.archive_id);
     let mut chain=ManifestChain::new(&h.archive_id,h.generation_id,"manifest.jsonl").map_err(err)?;
     let replay=profile_json::replay_profile_graph(&g,&h,&mut chain,&keys,budget,max).map_err(err)?;
     if replay.open_linked { return Err(bad()); }
@@ -969,35 +976,35 @@ impl Mutation {
     if ga.reserved_through<=h.generation_id || va.reserved_through==0 || ma.reserved_through==0 || replay.max_ver.is_some_and(|v|v>=va.reserved_through) || replay.last_seq>=ma.reserved_through{return Err(bad())}
     let groups=if h.parity_scheme!=0{check_parity_geometry(&h,budget)?;let p=g.join("alloc/groups.alloc");let a=allocator(&p,&h,4,0)?;if a.reserved_through==0||a.reserved_through>(1u64<<32){return Err(bad());}Some((p,a))}else{None};
     let mut group_members=std::collections::BTreeMap::new();
-    let mut blobs=Vec::new();let mut total=0usize;
-    // Include every physical frame in every nonce namespace, even orphaned frames.
+    let mut blobs=Vec::new();
     for b in 0..h.blob_count {
         let bp=g.join(format!("alloc/blob-{b:02X}.alloc"));let ba=allocator(&bp,&h,3,b)?;
         if h.encrypted()&&ba.reserved_through>(1u64<<56){return Err(bad());}
-        let mut f=File::open(g.join(format!("frames/blob-{b:02X}.stash")))?;let end=f.metadata()?.len();let mut physical=64;let mut index=Vec::new();let mut ordinals=BTreeSet::new();
-        while physical<end {
-            total=total.checked_add(1).ok_or_else(bad)?;
-            if total>max || replay.metadata_used.checked_add(total.checked_mul(192).ok_or_else(bad)?).ok_or_else(bad)?>budget{return Err(bad())}
-            f.seek(SeekFrom::Start(physical))?;let mut prefix=[0;16];f.read_exact(&mut prefix)?;let q=decode_prefix(&prefix,&h).map_err(err)?;let next=frame_end(physical,q,end).map_err(err)?;let n=usize::try_from(next-physical).map_err(|_|bad())?;if n>budget{return Err(bad())}
-            let mut frame=vec![0;n];frame[..16].copy_from_slice(&prefix);f.read_exact(&mut frame[16..])?;
-            let t=crate::profile_recovery::verify_member(&h,Some(&keys),&frame,budget).map_err(err)?;
-            if t.frame_ordinal>=ba.reserved_through||!ordinals.insert(t.frame_ordinal){return Err(bad())}
-            if let Some((_,a))=&groups{if t.group_id==0||t.group_id as u64>=a.reserved_through{return Err(bad());}
-                let state=group_members.entry(t.group_id).or_insert((t.group_k,t.group_m,t.frame_quanta,BTreeSet::new()));
-                if (state.0,state.1,state.2)!=(t.group_k,t.group_m,t.frame_quanta)||!state.3.insert(t.group_index){return Err(bad());}/* S2.1c: member placement is not prescribed by §7.4 (Go places differently); consistency and unique group_index remain enforced */
-            }else if t.group_id!=0||t.block_type==1{return Err(bad());}
-            if h.encrypted() && t.block_type!=1 {let origin=u32::from_le_bytes(frame[16..20].try_into().unwrap()) as u64;if origin>h.generation_id||frame.get(16..28)!=Some(&frame_nonce(origin,b,t.frame_ordinal).map_err(err)?){return Err(bad())}}
-            let max_ver=if t.block_type==1{None}else if h.encrypted(){let o=open_frame(&h,&keys,&frame,budget).map_err(err)?;let metadata=crate::crypto::SecretBytes::new(o.metadata);let _payload=crate::crypto::SecretBytes::new(o.payload);decode_entries(&metadata).map_err(err)?.iter().map(|e|e.file_ver).max()}else{parse_plain_frame(&frame,&h).map_err(err)?.entries.iter().map(|e|e.file_ver).max()};
-            if max_ver.is_some_and(|v|v>=va.reserved_through){return Err(bad())}
-            index.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:physical,frame_quanta:q,block_type:t.block_type,frame_ordinal:t.frame_ordinal});physical=next;
+        let index=load_index(&g,&h,&keys,b,max,budget)?;
+        let mut f=File::open(g.join(format!("frames/blob-{b:02X}.stash")))?;let end=f.metadata()?.len();
+        // the indexed frames must tile the blob exactly: a torn or damaged tail
+        // needs the explicit repair_profile_blob_tail first
+        let mut by_off:Vec<&IndexRecord>=index.iter().collect();by_off.sort_by_key(|r|r.physical_offset);
+        let mut physical=64u64;let mut ordinals=BTreeSet::new();
+        for r in by_off{
+            if r.physical_offset!=physical{return Err(bad());}
+            let size=u64::from(r.frame_quanta)*QUANTUM;
+            if r.frame_ordinal>=ba.reserved_through||!ordinals.insert(r.frame_ordinal){return Err(bad())}
+            if groups.is_some()||r.block_type==1{
+                // group fields from the frame tail (Pre-Trailer CRC bound, §6.4)
+                let want=size.min(8192);f.seek(SeekFrom::Start(physical+size-want))?;let mut tail=vec![0;want as usize];f.read_exact(&mut tail)?;
+                let t=match decode_tail(&tail,size){Ok(t)=>t.trailer,Err(Error::Truncated)=>{let mut full=vec![0;usize::try_from(size).map_err(|_|bad())?];f.seek(SeekFrom::Start(physical))?;f.read_exact(&mut full)?;decode_frame_tail(&full).map_err(err)?.trailer}Err(e)=>return Err(err(e))};
+                if t.hash_payload!=r.frame_hash||t.frame_ordinal!=r.frame_ordinal{return Err(bad());}
+                if let Some((_,a))=&groups{if t.group_id==0||t.group_id as u64>=a.reserved_through{return Err(bad());}
+                    let state=group_members.entry(t.group_id).or_insert((t.group_k,t.group_m,t.frame_quanta,BTreeSet::new()));
+                    if (state.0,state.1,state.2)!=(t.group_k,t.group_m,t.frame_quanta)||!state.3.insert(t.group_index){return Err(bad());}
+                }else{return Err(bad());}
+            }
+            physical=physical.checked_add(size).ok_or_else(bad)?;
         }
         if physical!=end{return Err(bad())}
-        let mut by_offset=std::collections::BTreeMap::new();for r in &index{by_offset.insert(r.physical_offset,r);}
-        for r in &snap.indices[b as usize] {if by_offset.get(&r.physical_offset).is_none_or(|v|v.encode().ok()!=r.encode().ok()){return Err(bad())}}
-        drop(by_offset);
         blobs.push(BlobMutation{index,alloc:ba,alloc_path:bp,physical});
     }
-    drop(snap);
     Ok(Self{_lock:lock,g,h,keys,chain,replay,blobs,va,ma,vp,mp,groups,budget,max})
  }
  fn preflight(&self,lines:usize,extents:usize,path:&str)->io::Result<()> {
@@ -1140,79 +1147,126 @@ impl Reserved{
 /// frames and burned reservations; the previous version stays current.
 /// Objects may have up to MAX_TRANSACTION_EXTENTS = 2^32-1 extents.
 pub fn append_profile_stream(dir:&Path,profile:Profile,dek:&[u8;32],path:&str,reader:&mut dyn Read,budget:usize,max_records:usize,batch_size:usize)->io::Result<u64>{
-    validate_path(path.as_bytes()).map_err(err)?;if !(1..=4096).contains(&batch_size){return Err(bad())}
-    let mut m=Mutation::open(dir,profile,dek,budget,max_records)?;
-    let chunk=profile_chunk(&m.h,path)?;
-    let worst=batch_size.checked_mul(128).and_then(|v|v.checked_add(path.len().checked_mul(6)?)).and_then(|v|v.checked_add(512)).ok_or_else(bad)?;
-    if worst.checked_mul(2).ok_or_else(bad)?>budget.min(1048576){return Err(bad())}
-    m.preflight(3,1,path)?;
-    let ver=extend_allocator(&m.vp,&mut m.va,1)?;
-    let ord_ceiling=if m.h.encrypted(){1u64<<56}else{u64::MAX};
-    let mut ords:Vec<Reserved>=m.blobs.iter().map(|b|Reserved::new(&b.alloc,1024,ord_ceiling)).collect();
-    let mut gids=m.groups.as_ref().map(|(_,a)|Reserved::new(a,64,1u64<<32));
-    let mut files=Vec::new();for b in 0..m.h.blob_count{files.push(OpenOptions::new().append(true).open(m.g.join(format!("frames/blob-{b:02X}.stash")))?);}
-    let mut locs:Vec<String>=Vec::new();
-    let mut off=0u64;let mut done=false;
-    let max_extents=u32::MAX as usize;
-    while !done{
-        if let Some(g)=gids.as_mut(){
-            // one parity group: up to k data extents, then m parity members
-            let k=m.h.parity_k as usize;let pm=m.h.parity_m as usize;
-            let mut inputs=Vec::new();let mut logical=Vec::new();
-            while inputs.len()<k{
+    let mut w=ProfileWriter::open(dir,profile,dek,budget,max_records,batch_size)?;
+    let v=w.put_stream(path,reader)?;w.close()?;Ok(v)
+}
+/// A writer session (Go `OpenWriter` … `Close`): one cold start, then any number
+/// of puts and deletes, each committed durably (§10.4). Values are handed out
+/// from block reservations kept across operations (§2.1.3.1); indexes are
+/// written at `close` (a lagging index is normal, §10.5.1). Dropping without
+/// `close` leaves the index lagging, never the archive inconsistent.
+pub struct ProfileWriter{m:Mutation,ver:Reserved,seq:Reserved,ords:Vec<Reserved>,gids:Option<Reserved>,journal:File,batch:usize,started:bool}
+impl ProfileWriter{
+    pub fn open(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,batch_size:usize)->io::Result<Self>{
+        if !(1..=4096).contains(&batch_size){return Err(bad())}
+        let m=Mutation::open(dir,profile,dek,budget,max_records)?;
+        let ord_ceiling=if m.h.encrypted(){1u64<<56}else{u64::MAX};
+        let ords=m.blobs.iter().map(|b|Reserved::new(&b.alloc,1024,ord_ceiling)).collect();
+        let gids=m.groups.as_ref().map(|(_,a)|Reserved::new(a,64,1u64<<32));
+        let ver=Reserved::new(&m.va,1024,u64::MAX);let seq=Reserved::new(&m.ma,4096,u64::MAX);
+        let journal=OpenOptions::new().append(true).open(m.g.join("manifest.jsonl"))?;
+        Ok(Self{m,ver,seq,ords,gids,journal,batch:batch_size,started:false})
+    }
+    fn next_seq(&mut self)->io::Result<u64>{let (p,a)=(&self.m.mp,&mut self.m.ma);self.seq.take(p,a)}
+    /// First mutation of the session: drop a torn manifest tail, abort open transactions.
+    fn start(&mut self)->io::Result<()>{
+        if self.started{return Ok(());}
+        self.m.trim_root_tail()?;
+        for tx in std::mem::take(&mut self.m.replay.open){let s=self.next_seq()?;self.m.record(&mut self.journal,s,"ADD_ABORT",&format!("{{\"tx_id\":\"{tx}\"}}"))?;}
+        self.journal.sync_all()?;self.started=true;Ok(())
+    }
+    /// Store `length` bytes exactly.
+    pub fn put(&mut self,path:&str,length:u64,reader:&mut dyn Read)->io::Result<u64>{
+        let mut exact=Exact{r:reader,left:length};self.put_stream(path,&mut exact)
+    }
+    /// Store a stream of unknown length (Go `PutReader`).
+    pub fn put_stream(&mut self,path:&str,reader:&mut dyn Read)->io::Result<u64>{
+        validate_path(path.as_bytes()).map_err(err)?;
+        let budget=self.m.budget;let batch_size=self.batch;
+        let chunk=profile_chunk(&self.m.h,path)?;
+        let worst=batch_size.checked_mul(128).and_then(|v|v.checked_add(path.len().checked_mul(6)?)).and_then(|v|v.checked_add(512)).ok_or_else(bad)?;
+        if worst.checked_mul(2).ok_or_else(bad)?>budget.min(1048576){return Err(bad())}
+        self.m.preflight(3,1,path)?;
+        self.start()?;
+        let ver={let (p,a)=(&self.m.vp,&mut self.m.va);self.ver.take(p,a)?};
+        let m=&mut self.m;
+        let mut files=Vec::new();for b in 0..m.h.blob_count{files.push(OpenOptions::new().append(true).open(m.g.join(format!("frames/blob-{b:02X}.stash")))?);}
+        let mut locs:Vec<String>=Vec::new();let mut locv:Vec<Location>=Vec::new();
+        let mut off=0u64;let mut done=false;
+        let max_extents=u32::MAX as usize;
+        while !done{
+            if let Some(g)=self.gids.as_mut(){
+                let k=m.h.parity_k as usize;let pm=m.h.parity_m as usize;
+                let mut inputs=Vec::new();let mut logical=Vec::new();
+                while inputs.len()<k{
+                    let mut buf=crate::crypto::SecretBytes::new(vec![0;chunk]);
+                    let n=read_full(reader,&mut buf)?;
+                    if n==0&&!(off==0&&locs.is_empty()&&inputs.is_empty()){done=true;break;}
+                    buf.truncate(n);logical.push((off,n));off=off.checked_add(n as u64).ok_or_else(bad)?;inputs.push(buf);
+                    if n<chunk{done=true;break;}
+                }
+                if inputs.is_empty(){break;}
+                let actual=inputs.len();
+                if locs.len()+actual>max_extents{return Err(bad());}
+                m.preflight(locs.len().div_ceil(batch_size)+3,locs.len()+actual+pm,path)?;
+                let mut ord=Vec::new();
+                for j in 0..actual+pm{let b=j%m.blobs.len();let st=&mut m.blobs[b];ord.push(self.ords[b].take(&st.alloc_path,&mut st.alloc)?);}
+                let (gp,ga)=m.groups.as_mut().unwrap();let gid=g.take(gp,ga)?;
+                let data:Vec<_>=inputs.iter().enumerate().map(|(i,b)|crate::recovery::DataMember{path,file_ver:ver,offset:logical[i].0,ordinal:ord[i],payload:b}).collect();
+                let q=group_quanta(&m.h,path,logical.iter().map(|l|l.1).max().unwrap_or(0))?;
+                let built=crate::profile_recovery::build_profile_group(&m.h,Some(&m.keys),u32::try_from(gid).map_err(|_|bad())?,q,&data,&ord[actual..],budget).map_err(err)?;
+                if !built.blob_loss_tolerant&&blob_loss_tolerance_possible(&m.h){return Err(bad());}
+                for (j,(f,&b)) in built.frames.iter().zip(&built.blobs).enumerate(){
+                    let b=b as usize;let t=decode_frame_tail(f).map_err(err)?.trailer;files[b].write_all(f)?;
+                    let state=&mut m.blobs[b];state.index.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:state.physical,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal});
+                    state.physical=state.physical.checked_add(f.len() as u64).ok_or_else(bad)?;
+                    if let Some((o,l))=logical.get(j){locs.push(format!("[{b},\"{}\",\"{o}\",\"{l}\"]",hex(&t.hash_payload)));locv.push((b as u8,t.hash_payload,*o,*l as u64));}
+                }
+            }else{
                 let mut buf=crate::crypto::SecretBytes::new(vec![0;chunk]);
                 let n=read_full(reader,&mut buf)?;
-                if n==0&&!(off==0&&locs.is_empty()&&inputs.is_empty()){done=true;break;}
-                buf.truncate(n);logical.push((off,n));off=off.checked_add(n as u64).ok_or_else(bad)?;inputs.push(buf);
-                if n<chunk{done=true;break;}
+                if n==0&&!locs.is_empty(){break;}
+                buf.truncate(n);if n<chunk{done=true;}
+                if locs.len()+1>max_extents{return Err(bad());}
+                m.preflight(locs.len().div_ceil(batch_size)+3,locs.len()+1,path)?;
+                let j=locs.len();let b=j%m.h.blob_count as usize;
+                let st=&mut m.blobs[b];let ordinal=self.ords[b].take(&st.alloc_path,&mut st.alloc)?;
+                let frame=if m.h.encrypted(){build_secure_data(&m.h,&m.keys,b as u8,path,ver,off,ordinal,&buf,budget).map_err(err)?}else{build_fast_data(&m.h,path,ver,off,ordinal,&buf,budget as u64).map_err(err)?};
+                let t=decode_frame_tail(&frame).map_err(err)?.trailer;files[b].write_all(&frame)?;
+                let state=&mut m.blobs[b];state.index.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:state.physical,frame_quanta:t.frame_quanta,block_type:0,frame_ordinal:ordinal});
+                state.physical=state.physical.checked_add(frame.len() as u64).ok_or_else(bad)?;
+                locs.push(format!("[{b},\"{}\",\"{off}\",\"{n}\"]",hex(&t.hash_payload)));locv.push((b as u8,t.hash_payload,off,n as u64));
+                off=off.checked_add(n as u64).ok_or_else(bad)?;
             }
-            if inputs.is_empty(){break;}
-            let actual=inputs.len();
-            if locs.len()+actual>max_extents{return Err(bad());}
-            m.preflight(locs.len().div_ceil(batch_size)+3,locs.len()+actual+pm,path)?;
-            let mut ord=Vec::new();
-            for j in 0..actual+pm{let b=j%m.blobs.len();let st=&mut m.blobs[b];ord.push(ords[b].take(&st.alloc_path,&mut st.alloc)?);}
-            let (gp,ga)=m.groups.as_mut().unwrap();let gid=g.take(gp,ga)?;
-            let data:Vec<_>=inputs.iter().enumerate().map(|(i,b)|crate::recovery::DataMember{path,file_ver:ver,offset:logical[i].0,ordinal:ord[i],payload:b}).collect();
-            let q=group_quanta(&m.h,path,logical.iter().map(|l|l.1).max().unwrap_or(0))?;
-            let built=crate::profile_recovery::build_profile_group(&m.h,Some(&m.keys),u32::try_from(gid).map_err(|_|bad())?,q,&data,&ord[actual..],budget).map_err(err)?;
-            if !built.blob_loss_tolerant&&blob_loss_tolerance_possible(&m.h){return Err(bad());}
-            for (j,(f,&b)) in built.frames.iter().zip(&built.blobs).enumerate(){
-                let b=b as usize;let t=decode_frame_tail(f).map_err(err)?.trailer;files[b].write_all(f)?;
-                let state=&mut m.blobs[b];state.index.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:state.physical,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal});
-                state.physical=state.physical.checked_add(f.len() as u64).ok_or_else(bad)?;
-                if let Some((o,l))=logical.get(j){locs.push(format!("[{b},\"{}\",\"{o}\",\"{l}\"]",hex(&t.hash_payload)));}
-            }
-        }else{
-            let mut buf=crate::crypto::SecretBytes::new(vec![0;chunk]);
-            let n=read_full(reader,&mut buf)?;
-            if n==0&&!locs.is_empty(){break;}
-            buf.truncate(n);if n<chunk{done=true;}
-            if locs.len()+1>max_extents{return Err(bad());}
-            m.preflight(locs.len().div_ceil(batch_size)+3,locs.len()+1,path)?;
-            let j=locs.len();let b=j%m.h.blob_count as usize;
-            let st=&mut m.blobs[b];let ordinal=ords[b].take(&st.alloc_path,&mut st.alloc)?;
-            let frame=if m.h.encrypted(){build_secure_data(&m.h,&m.keys,b as u8,path,ver,off,ordinal,&buf,budget).map_err(err)?}else{build_fast_data(&m.h,path,ver,off,ordinal,&buf,budget as u64).map_err(err)?};
-            let t=decode_frame_tail(&frame).map_err(err)?.trailer;files[b].write_all(&frame)?;
-            let state=&mut m.blobs[b];state.index.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:state.physical,frame_quanta:t.frame_quanta,block_type:0,frame_ordinal:ordinal});
-            state.physical=state.physical.checked_add(frame.len() as u64).ok_or_else(bad)?;
-            locs.push(format!("[{b},\"{}\",\"{off}\",\"{n}\"]",hex(&t.hash_payload)));
-            off=off.checked_add(n as u64).ok_or_else(bad)?;
         }
+        let n=locs.len();let batches=n.div_ceil(batch_size);
+        for f in &files{f.sync_all()?;}
+        let mut random=[0;16];File::open("/dev/urandom")?.read_exact(&mut random)?;let tx=hex(&random);
+        let s=self.next_seq()?;self.m.record(&mut self.journal,s,"ADD_BEGIN",&format!("{{\"path\":{},\"file_ver\":\"{ver}\",\"tx_id\":\"{tx}\"}}",quoted(path)))?;
+        for (i,batch) in locs.chunks(batch_size).enumerate(){let s=self.next_seq()?;self.m.record(&mut self.journal,s,"ADD_EXTENT",&format!("{{\"tx_id\":\"{tx}\",\"extent_sequence\":{i},\"loc\":[{}]}}",batch.join(",")))?;}
+        self.journal.sync_all()?;
+        let s=self.next_seq()?;self.m.record(&mut self.journal,s,"ADD_COMMIT",&format!("{{\"tx_id\":\"{tx}\",\"extent_record_count\":{batches},\"extent_count\":{n}}}"))?;
+        self.journal.sync_all()?;
+        // the session's view of the committed state
+        let r=&mut self.m.replay;
+        r.records=r.records.saturating_add(batches+2);r.extent_records=r.extent_records.saturating_add(n);r.last_seq=s;
+        r.max_ver=Some(r.max_ver.map_or(ver,|v|v.max(ver)));r.applied_max.insert(path.to_string(),ver);
+        r.metadata_used=r.metadata_used.saturating_add(128*(batches+2)+path.len()*3+64*n);
+        r.objects.insert(path.to_string(),(ver,locv));
+        Ok(ver)
     }
-    let n=locs.len();let batches=n.div_ceil(batch_size);
-    for f in &files{f.sync_all()?;}m.publish_index()?;
-    let manifest_count=u64::try_from(batches.checked_add(2).and_then(|v|v.checked_add(m.replay.open.len())).ok_or_else(bad)?).map_err(|_|bad())?;
-    let mut seq=extend_allocator(&m.mp,&mut m.ma,manifest_count)?;
-    m.trim_root_tail()?;
-    let mut journal=OpenOptions::new().append(true).open(m.g.join("manifest.jsonl"))?;
-    m.close_pending(&mut journal,&mut seq)?;
-    let mut random=[0;16];File::open("/dev/urandom")?.read_exact(&mut random)?;let tx=hex(&random);
-    m.record(&mut journal,seq,"ADD_BEGIN",&format!("{{\"path\":{},\"file_ver\":\"{ver}\",\"tx_id\":\"{tx}\"}}",quoted(path)))?;seq+=1;
-    for (i,batch) in locs.chunks(batch_size).enumerate(){m.record(&mut journal,seq,"ADD_EXTENT",&format!("{{\"tx_id\":\"{tx}\",\"extent_sequence\":{i},\"loc\":[{}]}}",batch.join(",")))?;seq+=1;}
-    journal.sync_all()?;
-    m.record(&mut journal,seq,"ADD_COMMIT",&format!("{{\"tx_id\":\"{tx}\",\"extent_record_count\":{batches},\"extent_count\":{n}}}"))?;
-    journal.sync_all()?;Ok(ver)
+    /// Commit removal of the current version of `path`.
+    pub fn delete(&mut self,path:&str)->io::Result<()>{
+        validate_path(path.as_bytes()).map_err(err)?;
+        let ver=self.m.replay.objects.get(path).ok_or_else(||io::Error::new(io::ErrorKind::NotFound,format!("{path}: not found")))?.0;
+        self.m.preflight(1,0,path)?;self.start()?;
+        let s=self.next_seq()?;self.m.record(&mut self.journal,s,"DEL",&format!("{{\"path\":{},\"file_ver\":\"{ver}\"}}",quoted(path)))?;self.journal.sync_all()?;
+        let r=&mut self.m.replay;r.records=r.records.saturating_add(1);r.last_seq=s;r.objects.remove(path);Ok(())
+    }
+    /// Current version of `path` in this session.
+    pub fn version(&self,path:&str)->Option<u64>{self.m.replay.objects.get(path).map(|o|o.0)}
+    /// Write the indexes (atomic durable replacement) and end the session.
+    pub fn close(mut self)->io::Result<()>{self.m.publish_index()}
 }
 pub fn append_profile(dir:&Path,profile:Profile,dek:&[u8;32],path:&str,data:&[u8],budget:usize,max_records:usize)->io::Result<u64>{
     append_profile_transaction(dir,profile,dek,path,data.len() as u64,&mut &data[..],budget,max_records,16)

@@ -37,6 +37,8 @@ pub mod rescue;
 
 pub mod resources;
 
+pub mod kvtab;
+
 pub mod leases;
 
 mod go_stream_safe_tables;

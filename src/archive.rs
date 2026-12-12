@@ -186,6 +186,11 @@ impl Archive {
         profiles::append_profile_stream(&self.dir, self.profile, &self.key, path, reader, self.limits.budget, self.limits.max_records, self.limits.batch)
     }
 
+    /// A writer session for many operations with one cold start (Go `OpenWriter`).
+    pub fn writer(&self) -> io::Result<ArchiveWriter> {
+        Ok(ArchiveWriter { w: profiles::ProfileWriter::open(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, self.limits.batch)? })
+    }
+
     pub fn delete(&self, path: &str) -> io::Result<()> {
         profiles::delete_profile(&self.dir, self.profile, &self.key, path, self.limits.budget, self.limits.max_records)
     }
@@ -267,6 +272,26 @@ impl Archive {
         }
         rep.blobs.sort_by_key(|b| b.ordinal);
         Ok(rep)
+    }
+}
+
+/// Writer session; call `close` to write the indexes (otherwise they lag, which
+/// readers handle by a verified scan).
+pub struct ArchiveWriter {
+    w: profiles::ProfileWriter,
+}
+impl ArchiveWriter {
+    pub fn put(&mut self, path: &str, length: u64, reader: &mut dyn Read) -> io::Result<u64> {
+        self.w.put(path, length, reader)
+    }
+    pub fn put_stream(&mut self, path: &str, reader: &mut dyn Read) -> io::Result<u64> {
+        self.w.put_stream(path, reader)
+    }
+    pub fn delete(&mut self, path: &str) -> io::Result<()> {
+        self.w.delete(path)
+    }
+    pub fn close(self) -> io::Result<()> {
+        self.w.close()
     }
 }
 
