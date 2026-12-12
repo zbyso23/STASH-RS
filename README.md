@@ -46,3 +46,7 @@ Fresh single-blob Linux snapshots and ADD/DEL extraction only. This is not compl
 
 ### RS.2–3 hardening
 `core::repair_manifest_tail(dir, frame_budget, max_records)` explicitly removes only a verified STANDARD manifest torn suffix. It uses the cooperating writer lock, checks all committed ADD references against intact blobs, and syncs any truncation. Complete malformed records and damaged blobs are refused. Call before clean append if necessary. No automatic blob repair or allocator repair. `tools/minibench.sh` and `reports/minibench*` contain the preceding Go/Rust benchmark laboratory. SHA-256 remains unchanged.
+
+### RS.3–4 checkpoint
+`baseline::list_objects` lists verified committed objects, `core::delete_object` appends a logical DEL. Transaction replay handles staged ADD operations; normal append remains single ADD. Full transaction writer and VFS remain future work.
+SHA-256 uses the supplied optimized scalar and optional native x86-64 SHA-NI implementation in a local crate; core public API is unchanged. Build with `cargo test --offline --no-default-features` for a completely safe scalar-only build. Default build uses CPU detection. See reports/rs4* and docs/ROADMAP.md.

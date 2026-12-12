@@ -1,0 +1,3 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs34)
+    Finished `release` profile [optimized] target(s) in 0.23s
+     Running `target/release/examples/minibench`

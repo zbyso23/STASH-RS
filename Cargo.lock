@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "stash-rs"
 version = "0.1.0"
+dependencies = [
+ "stash-sha-ni",
+]
+
+[[package]]
+name = "stash-sha-ni"
+version = "0.1.0"

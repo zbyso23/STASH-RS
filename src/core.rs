@@ -2,52 +2,115 @@
 use crate::wire::*;
 use std::io::{Read, Seek, SeekFrom};
 const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
 ];
-fn compress(s: &mut [u32; 8], block: &[u8]) {
-    let mut w = [0u32; 64];
-    for (i, b) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes(b.try_into().unwrap());
-    }
-    for i in 16..64 {
-        let a = w[i - 15];
-        let b = w[i - 2];
-        w[i] = w[i - 16]
-            .wrapping_add(a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3))
-            .wrapping_add(w[i - 7])
-            .wrapping_add(b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10));
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *s;
-    for i in 0..64 {
-        let t = h
-            .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
-            .wrapping_add((e & f) ^ (!e & g))
-            .wrapping_add(K[i])
-            .wrapping_add(w[i]);
-        let u = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
-            .wrapping_add((a & b) ^ (a & c) ^ (b & c));
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t);
-        d = c;
-        c = b;
-        b = a;
-        a = t.wrapping_add(u);
-    }
-    for (x, y) in s.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-        *x = x.wrapping_add(y);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ShaBackend { Scalar, ShaNi }
+impl ShaBackend {
+ pub fn available(self)->bool {match self {Self::Scalar=>true,Self::ShaNi=>{
+ #[cfg(feature="hw-accel")] {stash_sha_ni::available()}
+ #[cfg(not(feature="hw-accel"))] {false}
+ }}}
+ pub fn best()->Self {if Self::ShaNi.available(){Self::ShaNi}else{Self::Scalar}}
+}
+fn compress(backend:ShaBackend,state:&mut [u32;8],blocks:&[u8]) {
+ debug_assert_eq!(blocks.len()%64,0);
+ #[cfg(feature="hw-accel")] if backend==ShaBackend::ShaNi && stash_sha_ni::compress(state,blocks){return;}
+ let _=backend; scalar(state,blocks);
+}
+#[inline(always)] fn small0(x:u32)->u32 { x.rotate_right(7)^x.rotate_right(18)^(x>>3) }
+#[inline(always)] fn small1(x:u32)->u32 { x.rotate_right(17)^x.rotate_right(19)^(x>>10) }
+#[inline(always)] fn big0(x:u32)->u32 { x.rotate_right(2)^x.rotate_right(13)^x.rotate_right(22) }
+#[inline(always)] fn big1(x:u32)->u32 { x.rotate_right(6)^x.rotate_right(11)^x.rotate_right(25) }
+fn scalar(state: &mut [u32;8], blocks: &[u8]) {
+    for block in blocks.chunks_exact(64) {
+        let mut w = [0u32;16];
+        for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) { *word = u32::from_be_bytes(bytes.try_into().unwrap()); }
+        let [mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut h] = *state;
+        macro_rules! round { ($a:ident,$b:ident,$c:ident,$d:ident,$e:ident,$f:ident,$g:ident,$h:ident,$i:literal) => {{
+            if $i >= 16 { w[$i & 15] = w[$i & 15].wrapping_add(small0(w[($i+1)&15])).wrapping_add(w[($i+9)&15]).wrapping_add(small1(w[($i+14)&15])); }
+            let t1 = $h.wrapping_add(big1($e)).wrapping_add($g ^ ($e & ($f ^ $g))).wrapping_add(K[$i]).wrapping_add(w[$i&15]);
+            let t2 = big0($a).wrapping_add(($a & $b) | ($c & ($a | $b)));
+            $d = $d.wrapping_add(t1); $h = t1.wrapping_add(t2);
+        }}; }
+        round!(a,b,c,d,e,f,g,h,0);
+        round!(h,a,b,c,d,e,f,g,1);
+        round!(g,h,a,b,c,d,e,f,2);
+        round!(f,g,h,a,b,c,d,e,3);
+        round!(e,f,g,h,a,b,c,d,4);
+        round!(d,e,f,g,h,a,b,c,5);
+        round!(c,d,e,f,g,h,a,b,6);
+        round!(b,c,d,e,f,g,h,a,7);
+        round!(a,b,c,d,e,f,g,h,8);
+        round!(h,a,b,c,d,e,f,g,9);
+        round!(g,h,a,b,c,d,e,f,10);
+        round!(f,g,h,a,b,c,d,e,11);
+        round!(e,f,g,h,a,b,c,d,12);
+        round!(d,e,f,g,h,a,b,c,13);
+        round!(c,d,e,f,g,h,a,b,14);
+        round!(b,c,d,e,f,g,h,a,15);
+        round!(a,b,c,d,e,f,g,h,16);
+        round!(h,a,b,c,d,e,f,g,17);
+        round!(g,h,a,b,c,d,e,f,18);
+        round!(f,g,h,a,b,c,d,e,19);
+        round!(e,f,g,h,a,b,c,d,20);
+        round!(d,e,f,g,h,a,b,c,21);
+        round!(c,d,e,f,g,h,a,b,22);
+        round!(b,c,d,e,f,g,h,a,23);
+        round!(a,b,c,d,e,f,g,h,24);
+        round!(h,a,b,c,d,e,f,g,25);
+        round!(g,h,a,b,c,d,e,f,26);
+        round!(f,g,h,a,b,c,d,e,27);
+        round!(e,f,g,h,a,b,c,d,28);
+        round!(d,e,f,g,h,a,b,c,29);
+        round!(c,d,e,f,g,h,a,b,30);
+        round!(b,c,d,e,f,g,h,a,31);
+        round!(a,b,c,d,e,f,g,h,32);
+        round!(h,a,b,c,d,e,f,g,33);
+        round!(g,h,a,b,c,d,e,f,34);
+        round!(f,g,h,a,b,c,d,e,35);
+        round!(e,f,g,h,a,b,c,d,36);
+        round!(d,e,f,g,h,a,b,c,37);
+        round!(c,d,e,f,g,h,a,b,38);
+        round!(b,c,d,e,f,g,h,a,39);
+        round!(a,b,c,d,e,f,g,h,40);
+        round!(h,a,b,c,d,e,f,g,41);
+        round!(g,h,a,b,c,d,e,f,42);
+        round!(f,g,h,a,b,c,d,e,43);
+        round!(e,f,g,h,a,b,c,d,44);
+        round!(d,e,f,g,h,a,b,c,45);
+        round!(c,d,e,f,g,h,a,b,46);
+        round!(b,c,d,e,f,g,h,a,47);
+        round!(a,b,c,d,e,f,g,h,48);
+        round!(h,a,b,c,d,e,f,g,49);
+        round!(g,h,a,b,c,d,e,f,50);
+        round!(f,g,h,a,b,c,d,e,51);
+        round!(e,f,g,h,a,b,c,d,52);
+        round!(d,e,f,g,h,a,b,c,53);
+        round!(c,d,e,f,g,h,a,b,54);
+        round!(b,c,d,e,f,g,h,a,55);
+        round!(a,b,c,d,e,f,g,h,56);
+        round!(h,a,b,c,d,e,f,g,57);
+        round!(g,h,a,b,c,d,e,f,58);
+        round!(f,g,h,a,b,c,d,e,59);
+        round!(e,f,g,h,a,b,c,d,60);
+        round!(d,e,f,g,h,a,b,c,61);
+        round!(c,d,e,f,g,h,a,b,62);
+        round!(b,c,d,e,f,g,h,a,63);
+        for (s, v) in state.iter_mut().zip([a,b,c,d,e,f,g,h]) { *s = s.wrapping_add(v); }
     }
 }
+
 /// Incremental SHA-256 with a fixed 64-byte input buffer.
 pub struct Sha256 {
+    backend: ShaBackend,
     state: [u32; 8],
     pending: [u8; 64],
     used: usize,
@@ -59,8 +122,12 @@ impl Default for Sha256 {
     }
 }
 impl Sha256 {
-    pub fn new() -> Self {
-        Self {
+    pub fn new() -> Self { Self::init(ShaBackend::best()) }
+    pub fn new_scalar()->Self {Self::init(ShaBackend::Scalar)}
+    pub fn with_backend(backend:ShaBackend)->Option<Self>{backend.available().then(||Self::init(backend))}
+    pub fn backend(&self)->ShaBackend{self.backend}
+    fn init(backend:ShaBackend)->Self {
+        Self { backend,
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
                 0x5be0cd19,
@@ -82,17 +149,15 @@ impl Sha256 {
             self.used += n;
             bytes = &bytes[n..];
             if self.used == 64 {
-                compress(&mut self.state, &self.pending);
+                compress(self.backend, &mut self.state, &self.pending);
                 self.used = 0;
             } else {
                 return Ok(());
             }
         }
-        let mut chunks = bytes.chunks_exact(64);
-        for b in &mut chunks {
-            compress(&mut self.state, b);
-        }
-        let r = chunks.remainder();
+        let full=bytes.len() & !63;
+        if full!=0 {compress(self.backend,&mut self.state,&bytes[..full]);}
+        let r=&bytes[full..];
         self.pending[..r.len()].copy_from_slice(r);
         self.used = r.len();
         Ok(())
@@ -103,9 +168,7 @@ impl Sha256 {
         tail[self.used] = 128;
         let n = if self.used < 56 { 64 } else { 128 };
         tail[n - 8..n].copy_from_slice(&(self.len * 8).to_be_bytes());
-        for b in tail[..n].chunks_exact(64) {
-            compress(&mut self.state, b);
-        }
+        compress(self.backend,&mut self.state,&tail[..n]);
         let mut out = [0; 32];
         for (b, v) in out.chunks_exact_mut(4).zip(self.state) {
             b.copy_from_slice(&v.to_be_bytes());
@@ -575,7 +638,7 @@ pub fn append_snapshot_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Rea
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
     lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
     let mut inspected=crate::baseline::inspect_append(dir,buffer_budget/2,max_records).map_err(invalid)?;
-    let h=&inspected.header;
+    let header=inspected.header.clone();let h=&header;
     if h.max_frame_size()>64*1024*1024{return Err(invalid(Error::Overflow));}
     // This subset never creates optional manifest/frame/group allocators. A
     // writer using them must not be silently reopened with derived counters.
@@ -592,6 +655,7 @@ pub fn append_snapshot_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Rea
     if va.reserved_through==0||inspected.max_ver.is_some_and(|v|v>=va.reserved_through){return Err(invalid(Error::Invalid));}
     let ver=va.reserved_through;
     va.reserved_through=ver.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+    close_open_transactions(&mut inspected)?;
     let seq=inspected.last_seq.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
     let ap=dir.join("alloc");let tmp=ap.join("filever.alloc.tmp");
     match fs::remove_file(&tmp){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}
@@ -618,4 +682,23 @@ pub fn repair_manifest_tail(dir:&Path, frame_budget:u64, max_records:usize)->io:
     let len=f.metadata()?.len();let removed=len.checked_sub(end).ok_or_else(||invalid(Error::Invalid))?;
     if removed!=0 {f.set_len(end)?;f.sync_all()?;}
     drop(lock);Ok(removed)
+}
+
+fn close_open_transactions(inspected:&mut crate::baseline::AppendInspection)->io::Result<()> {
+ if inspected.open.is_empty(){return Ok(());}
+ let mut f=OpenOptions::new().append(true).open(inspected.generation.join("manifest.jsonl"))?;
+ for id in &inspected.open {inspected.last_seq=inspected.last_seq.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;writeln!(f,"{{\"seq\":\"{}\",\"op\":\"ADD_ABORT\",\"tx_id\":\"{}\"}}",inspected.last_seq,id)?;}
+ f.sync_all()?;inspected.open.clear();Ok(())
+}
+/// Logical DEL; immutable frame bytes remain untouched.
+pub fn delete_object(dir:&Path,path:&str,budget:u64,max_records:usize)->io::Result<()> {
+ validate_path(path.as_bytes()).map_err(invalid)?;
+ let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
+ lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
+ let mut inspected=crate::baseline::inspect_append(dir,budget,max_records).map_err(invalid)?;
+ let ver=*inspected.live.get(path).ok_or_else(||invalid(Error::Invalid))?;
+ close_open_transactions(&mut inspected)?;
+ let seq=inspected.last_seq.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+ let mut f=OpenOptions::new().append(true).open(inspected.generation.join("manifest.jsonl"))?;
+ writeln!(f,"{{\"seq\":\"{seq}\",\"op\":\"DEL\",\"path\":{},\"file_ver\":\"{ver}\"}}",json_string(path))?;f.sync_all()?;Ok(())
 }

@@ -1,0 +1,64 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs34)
+error[E0432]: unresolved import `stash_rs::core::ShaBackend`
+ --> tests/sha_backend.rs:1:30
+  |
+1 | use stash_rs::core::{Sha256, ShaBackend};
+  |                              ^^^^^^^^^^ no `ShaBackend` in `core`
+
+warning: unexpected `cfg` condition value: `hw-accel`
+  --> tests/sha_backend.rs:18:89
+   |
+18 | ...).backend(),ShaBackend::best());#[cfg(not(feature="hw-accel"))] assert!(!ShaBackend::ShaNi.available());}
+   |                                              ^^^^^^^^^^^^^^^^^^ help: remove the condition
+   |
+   = note: no expected values for `feature`
+   = help: consider adding `hw-accel` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+   = note: `#[warn(unexpected_cfgs)]` on by default
+
+error[E0599]: no associated function or constant named `new_scalar` found for struct `Sha256` in the current scope
+  --> tests/sha_backend.rs:6:34
+   |
+ 6 |         let mut scalar = Sha256::new_scalar(); scalar.update(&data).unwrap(); let expected=scalar.finish();
+   |                                  ^^^^^^^^^^ associated function or constant not found in `Sha256`
+   |
+note: if you're trying to build a new `Sha256`, consider using `Sha256::new` which returns `Sha256`
+  --> src/core.rs:62:5
+   |
+62 |     pub fn new() -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `with_backend` found for struct `Sha256` in the current scope
+  --> tests/sha_backend.rs:8:40
+   |
+ 8 |             if let Some(mut h)=Sha256::with_backend(backend) {
+   |                                        ^^^^^^^^^^^^ associated function or constant not found in `Sha256`
+   |
+note: if you're trying to build a new `Sha256`, consider using `Sha256::new` which returns `Sha256`
+  --> src/core.rs:62:5
+   |
+62 |     pub fn new() -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `with_backend` found for struct `Sha256` in the current scope
+  --> tests/sha_backend.rs:11:35
+   |
+11 |                 let mut h=Sha256::with_backend(backend).unwrap(); h.update(&data).unwrap(); assert_eq!(h.finish(),expected);
+   |                                   ^^^^^^^^^^^^ associated function or constant not found in `Sha256`
+   |
+note: if you're trying to build a new `Sha256`, consider using `Sha256::new` which returns `Sha256`
+  --> src/core.rs:62:5
+   |
+62 |     pub fn new() -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `backend` found for struct `Sha256` in the current scope
+  --> tests/sha_backend.rs:18:49
+   |
+18 | fn backend_selection(){assert_eq!(Sha256::new().backend(),ShaBackend::best());#[cfg(not(feature="hw-accel"))] assert!(!ShaBackend::S...
+   |                                                 ^^^^^^^ method not found in `Sha256`
+
+Some errors have detailed explanations: E0432, E0599.
+For more information about an error, try `rustc --explain E0432`.
+warning: `stash-rs` (test "sha_backend") generated 1 warning
+error: could not compile `stash-rs` (test "sha_backend") due to 5 previous errors; 1 warning emitted

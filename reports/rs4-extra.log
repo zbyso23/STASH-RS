@@ -1,0 +1,14 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs34)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.25s
+     Running tests/rs4_transactions.rs (target/debug/build/stash-rs/853a766b4c3a5d53/out/rs4_transactions-853a766b4c3a5d53)
+
+running 6 tests
+test commit_visibility ... ok
+test duplicate_extent_sequence_ignored ... ok
+test delete_is_logical ... ok
+test cold_start_aborts_before_append ... ok
+test unknown_or_reused_transaction_rejected ... ok
+test ignored_transactions ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

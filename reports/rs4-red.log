@@ -1,0 +1,17 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs34)
+error[E0432]: unresolved imports `stash_rs::baseline::list_objects`, `stash_rs::core::delete_object`
+ --> tests/rs4_transactions.rs:1:35
+  |
+1 | use stash_rs::{baseline::{extract,list_objects},core::{create_snapshot,delete_object}};
+  |                                   ^^^^^^^^^^^^                         ^^^^^^^^^^^^^ no `delete_object` in `core`
+  |                                   |
+  |                                   no `list_objects` in `baseline`
+  |
+help: a similar name exists in the module
+  |
+1 - use stash_rs::{baseline::{extract,list_objects},core::{create_snapshot,delete_object}};
+1 + use stash_rs::{baseline::{extract,list_objects},core::{create_snapshot,write_object}};
+  |
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs4_transactions") due to 1 previous error

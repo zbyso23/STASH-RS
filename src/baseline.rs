@@ -9,7 +9,7 @@ use std::{
 #[derive(Debug)]
 enum J {
     S(String),
-    N(u8),
+    N(u32),
     A(Vec<J>),
     O(BTreeMap<String, J>),
 }
@@ -213,23 +213,30 @@ fn parse_loc(v: J) -> Result<Vec<Loc>> {
             *b = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).map_err(|_| Error::Invalid)?;
         }
         out.push(Loc {
-            blob,
+            blob: u8::try_from(blob).map_err(|_|Error::Invalid)?,
             hash: bytes,
             offset: decimal(off)?,
             len: decimal(len)?,
         });
     }
+    Ok(out)
+}
+fn validate_locations(out: &mut [Loc]) -> Result<()> {
+    if out.is_empty(){return Err(Error::Invalid);}
     out.sort_unstable_by_key(|l| l.offset);
     let mut end = 0u64;
-    for l in &out {
+    for l in out.iter() {
         if l.offset != end || l.offset % 4096 != 0 || (l.len == 0 && out.len() != 1) {
             return Err(Error::Invalid);
         }
         end = end.checked_add(l.len).ok_or(Error::Overflow)?;
     }
-    Ok(out)
+    Ok(())
 }
-struct Replay { live:BTreeMap<String,Version>, last_seq:u64, max_ver:Option<u64>, committed_bytes:u64 }
+struct Pending { path:String, ver:u64, batches:BTreeMap<u32,Vec<Loc>>, duplicate:bool }
+fn number(v:J)->Result<u32>{if let J::N(n)=v{Ok(n)}else{Err(Error::Invalid)}}
+fn tx_id(v:J)->Result<String>{let s=string(v)?;if s.len()!=32||!s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Invalid);}Ok(s)}
+struct Replay { live:BTreeMap<String,Version>, last_seq:u64, max_ver:Option<u64>, committed_bytes:u64, open:Vec<String> }
 fn replay(mut reader: impl BufRead, max: usize, allow_torn:bool, mut check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {
     let mut live = BTreeMap::new();
     let mut versions = BTreeSet::new();
@@ -238,6 +245,9 @@ fn replay(mut reader: impl BufRead, max: usize, allow_torn:bool, mut check:impl 
     let mut total = 0usize;
     let mut committed_bytes = 0u64;
     let mut line = Vec::new();
+    let mut pending=BTreeMap::<String,Pending>::new();
+    let mut seen_tx=BTreeSet::new();
+    let mut records=0usize;
     loop {
         line.clear();
         let n = reader
@@ -268,39 +278,59 @@ fn replay(mut reader: impl BufRead, max: usize, allow_torn:bool, mut check:impl 
         }
         seq = next;
         let op = string(pop(&mut m, "op")?)?;
-        if op != "ADD" && op != "DEL" {
-            return Err(Error::Unsupported);
-        }
-        let path = string(pop(&mut m, "path")?)?;
-        validate_path(path.as_bytes())?;
-        let ver = decimal(pop(&mut m, "file_ver")?)?;
-        if let Some(ts) = m.remove("ts") {
-            decimal(ts)?;
-        }
-        if op == "ADD" {
-            let loc = parse_loc(pop(&mut m, "loc")?)?;
-            total = total.checked_add(loc.len()).ok_or(Error::Overflow)?;
-            if total > max
-                || !versions.insert(ver)
-                || applied_max.get(&path).is_some_and(|v| *v >= ver)
-            {
-                return Err(Error::Invalid);
+        records=records.checked_add(1).ok_or(Error::Overflow)?;
+        if records>max{return Err(Error::Overflow);}
+        if let Some(ts)=m.remove("ts"){decimal(ts)?;}
+        match op.as_str(){
+          "ADD"|"DEL"|"ADD_BEGIN"=>{
+            let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;
+            let ver=decimal(pop(&mut m,"file_ver")?)?;
+            if op=="DEL" {
+                if live.get(&path).map(|v:&Version|v.ver)!=Some(ver){return Err(Error::Invalid);}
+                live.remove(&path);
+            }else{
+                if !versions.insert(ver)||applied_max.get(&path).is_some_and(|v|*v>=ver)||pending.values().any(|t|t.path==path){return Err(Error::Invalid);}
+                if op=="ADD_BEGIN"{
+                    let id=tx_id(pop(&mut m,"tx_id")?)?;
+                    if pending.len()>=1024{return Err(Error::Overflow);}
+                    if !seen_tx.insert(id.clone()){return Err(Error::Invalid);}
+                    pending.insert(id,Pending{path,ver,batches:BTreeMap::new(),duplicate:false});
+                }else{
+                    let mut loc=parse_loc(pop(&mut m,"loc")?)?;validate_locations(&mut loc)?;
+                    total=total.checked_add(loc.len()).ok_or(Error::Overflow)?;if total>max{return Err(Error::Overflow);}
+                    applied_max.insert(path.clone(),ver);let v=Version{ver,loc};check(&path,&v)?;live.insert(path,v);
+                }
             }
-            applied_max.insert(path.clone(), ver);
-            let v=Version{ver,loc}; check(&path,&v)?;
-            live.insert(path,v);
-        } else {
-            if live.get(&path).map(|v| v.ver) != Some(ver) {
-                return Err(Error::Invalid);
+          }
+          "ADD_EXTENT"|"ADD_COMMIT"|"ADD_ABORT"=>{
+            let id=tx_id(pop(&mut m,"tx_id")?)?;
+            if op=="ADD_EXTENT"{
+                let batch=number(pop(&mut m,"extent_sequence")?)?;let loc=parse_loc(pop(&mut m,"loc")?)?;
+                total=total.checked_add(loc.len()).ok_or(Error::Overflow)?;if total>max{return Err(Error::Overflow);}
+                let t=pending.get_mut(&id).ok_or(Error::Invalid)?;
+                if t.batches.contains_key(&batch){t.duplicate=true;}else{t.batches.insert(batch,loc);}
+            }else{
+                let t=pending.remove(&id).ok_or(Error::Invalid)?;
+                if op=="ADD_COMMIT"{
+                    let batches=number(pop(&mut m,"extent_record_count")?)?;
+                    let count=number(pop(&mut m,"extent_count")?)?;
+                    let actual=t.batches.values().try_fold(0usize,|n,v|n.checked_add(v.len()).ok_or(Error::Overflow))?;
+                    if !t.duplicate && t.batches.len()==batches as usize && actual==count as usize && t.batches.keys().copied().eq(0..batches){
+                        let mut loc:Vec<_>=t.batches.into_values().flatten().collect();validate_locations(&mut loc)?;
+                        if applied_max.get(&t.path).is_some_and(|v|*v>=t.ver){return Err(Error::Invalid);}
+                        applied_max.insert(t.path.clone(),t.ver);let v=Version{ver:t.ver,loc};check(&t.path,&v)?;live.insert(t.path,v);
+                    }
+                }
             }
-            live.remove(&path);
+          }
+          _=>return Err(Error::Unsupported),
         }
         if !m.is_empty() {
             return Err(Error::Invalid);
         }
         committed_bytes = committed_bytes.checked_add(n as u64).ok_or(Error::Overflow)?;
     }
-    Ok(Replay{live,last_seq:seq,max_ver:versions.last().copied(),committed_bytes})
+    Ok(Replay{live,last_seq:seq,max_ver:versions.last().copied(),committed_bytes,open:pending.into_keys().collect()})
 }
 /// Extract committed ADD/DEL object, rebuilding the physical index from a strict
 /// uninterrupted scan. Caller must discard output on error (it may be partial).
@@ -376,7 +406,7 @@ fn extract_impl(dir:&Path,path:&str,budget:u64,max_records:usize,mut out:impl Wr
 }
 /// Strict validation for the clean append writer. All historical ADDs must
 /// resolve; no unsupported transactions or torn tails are silently accepted.
-pub(crate) struct AppendInspection {pub header:Header,pub generation:std::path::PathBuf,pub last_seq:u64,pub max_ver:Option<u64>,pub next_ordinals:Vec<u64>,pub records:usize}
+pub(crate) struct AppendInspection {pub header:Header,pub generation:std::path::PathBuf,pub last_seq:u64,pub max_ver:Option<u64>,pub next_ordinals:Vec<u64>,pub records:usize,pub open:Vec<String>,pub live:BTreeMap<String,u64>}
 pub(crate) fn inspect_append(dir:&Path,budget:u64,max_records:usize)->Result<AppendInspection>{
     let (root,g,mut blobs)=open_blobs(dir,budget)?;
     if root.generation_id!=0{return Err(Error::Unsupported);}
@@ -388,7 +418,7 @@ pub(crate) fn inspect_append(dir:&Path,budget:u64,max_records:usize)->Result<App
         let b=blob.read_at(r.physical_offset)?;let p=parse_plain_frame(&b,&blob.header)?;
         for e in p.entries{max_ver=Some(max_ver.map_or(e.file_ver,|v|v.max(e.file_ver)));}
     }next_ordinals.push(next);}
-    Ok(AppendInspection{header:blobs[0].header.clone(),generation:g,last_seq:state.last_seq,max_ver,next_ordinals,records})
+    Ok(AppendInspection{header:blobs[0].header.clone(),generation:g,last_seq:state.last_seq,max_ver,next_ordinals,records,open:state.open,live:state.live.into_iter().map(|(p,v)|(p,v.ver)).collect()})
 }
 
 /// Verify every committed ADD against intact blobs before returning the safe manifest boundary.
@@ -401,4 +431,13 @@ pub(crate) fn inspect_manifest_tail(dir:&Path,budget:u64,max_records:usize)->Res
         Ok(())
     })?;
     Ok((path,state.committed_bytes))
+}
+
+/// Logical inventory of the current committed single-file manifest, verified against blobs.
+#[derive(Debug,PartialEq,Eq)]
+pub struct ObjectInfo {pub path:String,pub file_ver:u64,pub length:u64}
+pub fn list_objects(dir:&Path,budget:u64,max_records:usize)->Result<Vec<ObjectInfo>>{
+ let (_,g,mut blobs)=open_blobs(dir,budget)?;let indices=scan_blobs(&mut blobs,max_records)?;
+ let state=replay(BufReader::new(File::open(g.join("manifest.jsonl")).map_err(|_|Error::Truncated)?),max_records,true,|path,v|{for l in &v.loc{let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())})?;
+ state.live.into_iter().map(|(path,v)|{let last=v.loc.last().ok_or(Error::Invalid)?;Ok(ObjectInfo{path,file_ver:v.ver,length:last.offset.checked_add(last.len).ok_or(Error::Overflow)?})}).collect()
 }
