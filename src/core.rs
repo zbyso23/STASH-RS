@@ -477,16 +477,19 @@ fn json_string(s: &str) -> String {
 }
 /// Write a complete immutable version and return its bounded canonical ADD
 /// line. No manifest mutation until caller flushes the referenced frames.
-fn write_object(h:&Header,blobs:&mut [File],path:&str,ver:u64,seq:u64,length:u64,data:&mut dyn Read,ordinals:&mut [u64],records:&mut usize,max_records:usize)->io::Result<String>{
+fn object_geometry(h:&Header,path:&str,ver:u64,length:u64)->io::Result<(usize,usize,u64)>{
     validate_path(path.as_bytes()).map_err(invalid)?;
     let body=encode_entries(&[Entry{path,offset:0,length:0,file_ver:ver}]).map_err(invalid)?;
     let capacity=usize::try_from(h.max_frame_size()).map_err(|_|invalid(Error::Overflow))?.checked_sub(120+body.len()).ok_or_else(||invalid(Error::Overflow))?;
     let chunk=capacity/4096*4096;
     if length>capacity as u64 && chunk==0{return Err(invalid(Error::Invalid));}
     let extent_count=if length<=capacity as u64{1}else{(length-capacity as u64).div_ceil(chunk as u64)+1};
+    Ok((capacity,chunk,extent_count))
+}
+fn write_object_extents(h:&Header,blobs:&mut [File],path:&str,ver:u64,length:u64,data:&mut dyn Read,ordinals:&mut [u64],records:&mut usize,max_records:usize,mut emit:impl FnMut(String)->io::Result<()>)->io::Result<()>{
+    let (capacity,chunk,extent_count)=object_geometry(h,path,ver,length)?;
     if extent_count>max_records.saturating_sub(*records) as u64{return Err(invalid(Error::Overflow));}
     let mut offset=0u64;
-    let mut line=format!("{{\"seq\":\"{seq}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{ver}\",\"loc\":[",json_string(path));
     loop{
         let remaining=length-offset;
         let n=if remaining<=capacity as u64{remaining as usize}else{chunk};
@@ -497,14 +500,20 @@ fn write_object(h:&Header,blobs:&mut [File],path:&str,ver:u64,seq:u64,length:u64
         *ordinal=ordinal.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
         *records=records.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
         let digest=decode_frame_tail(&b).map_err(invalid)?.trailer.hash_payload;
-        if offset!=0{line.push(',');}
-        line.push_str(&format!("[{which},\"{}\",\"{offset}\",\"{n}\"]",hex(&digest)));
-        if line.len()>1048574{return Err(invalid(Error::Overflow));}
+        emit(format!("[{which},\"{}\",\"{offset}\",\"{n}\"]",hex(&digest)))?;
         blobs[which].write_all(&b)?;
         offset+=n as u64;
         if offset==length{if data.read(&mut[0;1])?!=0{return Err(invalid(Error::Invalid));}break;}
     }
-    line.push_str("]}\n");Ok(line)
+    Ok(())
+}
+fn write_object(h:&Header,blobs:&mut [File],path:&str,ver:u64,seq:u64,length:u64,data:&mut dyn Read,ordinals:&mut [u64],records:&mut usize,max_records:usize)->io::Result<String>{
+    let mut line=format!("{{\"seq\":\"{seq}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{ver}\",\"loc\":[",json_string(path));
+    let mut first=true;
+    write_object_extents(h,blobs,path,ver,length,data,ordinals,records,max_records,|tuple|{
+        if !first{line.push(',');}first=false;line.push_str(&tuple);
+        if line.len()>1048574{return Err(invalid(Error::Overflow));}Ok(())
+    })?;line.push_str("]}\n");Ok(line)
 }
 /// Linux fresh-generation writer only. No append, reopening for writes or recovery.
 /// Inputs are borrowed whole objects; frame buffers are bounded at 64 MiB.
@@ -625,14 +634,25 @@ pub fn create_snapshot_stream_multi(dir:&Path,max_quanta:u32,blob_count:u8,objec
 /// Observed ordering boundaries for deterministic fault injection. A returned
 /// error after ManifestAppended leaves commit visibility indeterminate.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum AppendStage{VersionReserved,FramesDurable,ManifestAppended,ManifestDurable}
+pub enum AppendStage{VersionReserved,FramesDurable,TransactionStaged,ManifestAppended,ManifestDurable}
 /// Append one immutable version to a clean, quiescent single-generation
 /// STANDARD BASELINE archive. No tail repair, transaction spilling or compaction.
 /// The index is allowed to lag, and readers rebuild it from frames.
 pub fn append_snapshot(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize)->io::Result<u64>{
     append_snapshot_observed(dir,path,length,data,buffer_budget,max_records,|_|Ok(()))
 }
-pub fn append_snapshot_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,mut observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+pub fn append_snapshot_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+    append_impl(dir,path,length,data,buffer_budget,max_records,None,observe)
+}
+/// Append a transaction with at most `batch_size` extents in each manifest record.
+pub fn append_transaction(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,batch_size:usize)->io::Result<u64>{
+    append_transaction_observed(dir,path,length,data,buffer_budget,max_records,batch_size,|_|Ok(()))
+}
+pub fn append_transaction_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,batch_size:usize,observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+    if !(1..=4096).contains(&batch_size){return Err(invalid(Error::Overflow));}
+    append_impl(dir,path,length,data,buffer_budget,max_records,Some(batch_size),observe)
+}
+fn append_impl(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,batch_size:Option<usize>,mut observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
     validate_path(path.as_bytes()).map_err(invalid)?;
     if max_records==0||max_records>1000000{return Err(invalid(Error::Overflow));}
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
@@ -655,6 +675,12 @@ pub fn append_snapshot_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Rea
     if va.reserved_through==0||inspected.max_ver.is_some_and(|v|v>=va.reserved_through){return Err(invalid(Error::Invalid));}
     let ver=va.reserved_through;
     va.reserved_through=ver.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+    let (_,_,extents)=object_geometry(h,path,ver,length)?;
+    let extents=usize::try_from(extents).map_err(|_|invalid(Error::Overflow))?;
+    let new_lines=match batch_size {Some(n)=>extents.div_ceil(n).checked_add(2).ok_or_else(||invalid(Error::Overflow))?,None=>1};
+    let required=inspected.open.len().checked_add(new_lines).ok_or_else(||invalid(Error::Overflow))?;
+    if required>max_records.saturating_sub(inspected.manifest_records)||extents>max_records.saturating_sub(inspected.extent_records)||extents>max_records.saturating_sub(inspected.records){return Err(invalid(Error::Overflow));}
+    inspected.last_seq.checked_add(required as u64).ok_or_else(||invalid(Error::Overflow))?;
     close_open_transactions(&mut inspected)?;
     let seq=inspected.last_seq.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
     let ap=dir.join("alloc");let tmp=ap.join("filever.alloc.tmp");
@@ -662,11 +688,40 @@ pub fn append_snapshot_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Rea
     durable_new(&tmp,&va.encode().map_err(invalid)?)?;fs::rename(&tmp,ap.join("filever.alloc"))?;sync_dir(&ap)?;
     observe(AppendStage::VersionReserved)?;
     let mut blobs=Vec::new();for i in 0..h.blob_count{blobs.push(OpenOptions::new().append(true).open(inspected.generation.join(format!("frames/blob-{i:02X}.stash")))?);}
-    let line=write_object(h,&mut blobs,path,ver,seq,length,data,&mut inspected.next_ordinals,&mut inspected.records,max_records)?;
-    for b in &blobs{b.sync_all()?;}observe(AppendStage::FramesDurable)?;
-    let mut manifest=OpenOptions::new().append(true).open(inspected.generation.join("manifest.jsonl"))?;
-    manifest.write_all(line.as_bytes())?;observe(AppendStage::ManifestAppended)?;
-    manifest.sync_all()?;observe(AppendStage::ManifestDurable)?;
+    if let Some(batch_size)=batch_size {
+        let mut random=[0u8;16];File::open("/dev/urandom")?.read_exact(&mut random)?;let tx=hex(&random);
+        // Unlinked scratch file: no persistent staging artifact on process exit.
+        let scratch=inspected.generation.join(format!(".tx-{tx}.tmp"));
+        let mut spool=OpenOptions::new().read(true).write(true).create_new(true).open(&scratch)?;
+        fs::remove_file(&scratch)?;
+        let mut batch=Vec::<String>::new();let mut batches=0u32;let mut count=0u32;let mut current=seq;
+        let mut flush=|batch:&mut Vec<String>|->io::Result<()> {
+            current=current.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+            writeln!(spool,"{{\"seq\":\"{current}\",\"op\":\"ADD_EXTENT\",\"tx_id\":\"{tx}\",\"extent_sequence\":{batches},\"loc\":[{}]}}",batch.join(","))?;
+            batches=batches.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;batch.clear();Ok(())
+        };
+        write_object_extents(h,&mut blobs,path,ver,length,data,&mut inspected.next_ordinals,&mut inspected.records,max_records,|tuple|{
+            count=count.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;batch.push(tuple);if batch.len()==batch_size{flush(&mut batch)?;}Ok(())
+        })?;
+        if !batch.is_empty(){flush(&mut batch)?;}
+        let terminal=current.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+        for b in &blobs{b.sync_all()?;}observe(AppendStage::FramesDurable)?;
+        spool.seek(SeekFrom::Start(0))?;
+        let mut manifest=OpenOptions::new().append(true).open(inspected.generation.join("manifest.jsonl"))?;
+        writeln!(manifest,"{{\"seq\":\"{seq}\",\"op\":\"ADD_BEGIN\",\"tx_id\":\"{tx}\",\"path\":{},\"file_ver\":\"{ver}\"}}",json_string(path))?;
+        io::copy(&mut spool,&mut manifest)?;
+        if let Err(e)=observe(AppendStage::TransactionStaged){
+            writeln!(manifest,"{{\"seq\":\"{terminal}\",\"op\":\"ADD_ABORT\",\"tx_id\":\"{tx}\"}}")?;manifest.sync_all()?;return Err(e);
+        }
+        writeln!(manifest,"{{\"seq\":\"{terminal}\",\"op\":\"ADD_COMMIT\",\"tx_id\":\"{tx}\",\"extent_record_count\":{batches},\"extent_count\":{count}}}")?;
+        observe(AppendStage::ManifestAppended)?;manifest.sync_all()?;observe(AppendStage::ManifestDurable)?;
+    }else{
+        let line=write_object(h,&mut blobs,path,ver,seq,length,data,&mut inspected.next_ordinals,&mut inspected.records,max_records)?;
+        for b in &blobs{b.sync_all()?;}observe(AppendStage::FramesDurable)?;
+        let mut manifest=OpenOptions::new().append(true).open(inspected.generation.join("manifest.jsonl"))?;
+        manifest.write_all(line.as_bytes())?;observe(AppendStage::ManifestAppended)?;
+        manifest.sync_all()?;observe(AppendStage::ManifestDurable)?;
+    }
     drop(lock);Ok(ver)
 }
 
@@ -697,6 +752,9 @@ pub fn delete_object(dir:&Path,path:&str,budget:u64,max_records:usize)->io::Resu
  lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
  let mut inspected=crate::baseline::inspect_append(dir,budget,max_records).map_err(invalid)?;
  let ver=*inspected.live.get(path).ok_or_else(||invalid(Error::Invalid))?;
+ let required=inspected.open.len().checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+ if required>max_records.saturating_sub(inspected.manifest_records){return Err(invalid(Error::Overflow));}
+ inspected.last_seq.checked_add(required as u64).ok_or_else(||invalid(Error::Overflow))?;
  close_open_transactions(&mut inspected)?;
  let seq=inspected.last_seq.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
  let mut f=OpenOptions::new().append(true).open(inspected.generation.join("manifest.jsonl"))?;

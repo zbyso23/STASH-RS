@@ -1,0 +1,23 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs4next/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.70s
+     Running tests/rs4b_writer_vfs.rs (target/debug/build/stash-rs/200826c29f565001/out/rs4b_writer_vfs-200826c29f565001)
+
+running 5 tests
+test vfs_children_and_range ... ok
+test transaction_abort_before_commit ... ok
+test vfs_range_crosses_extents ... ok
+test vfs_snapshot_is_stable_across_append_delete ... ok
+test transaction_batches_and_extract ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/rs4c_graph.rs (target/debug/build/stash-rs/d11f2ef1e9ee6d6b/out/rs4c_graph-d11f2ef1e9ee6d6b)
+
+running 4 tests
+test graph_read_and_write_refusal ... ok
+test linked_symlink_is_rejected ... ok
+test graph_interleaved_and_no_cross_file_transaction ... ok
+test graph_integrity_and_seq ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

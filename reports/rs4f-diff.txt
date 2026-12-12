@@ -1,0 +1,6 @@
+Changed original files:
+stash-rs/README.md
+stash-rs/docs/ROADMAP.md
+stash-rs/src/core.rs
+stash-rs/src/baseline.rs
+No original files missing. All prior test files byte-identical. SHA implementation prefix and local SHA-NI crate unchanged.

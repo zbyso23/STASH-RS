@@ -1,0 +1,16 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs4next/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.97s
+     Running tests/rs4b_writer_vfs.rs (target/debug/build/stash-rs/200826c29f565001/out/rs4b_writer_vfs-200826c29f565001)
+
+running 8 tests
+test delete_record_budget_fails_before_mutation ... ok
+test incomplete_input_does_not_publish_transaction ... ok
+test transaction_abort_before_commit ... ok
+test transaction_record_budget_fails_before_mutation ... ok
+test vfs_children_and_range ... ok
+test vfs_range_crosses_extents ... ok
+test transaction_batches_and_extract ... ok
+test vfs_snapshot_is_stable_across_append_delete ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+

@@ -1,0 +1,10 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs4next/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.53s
+     Running tests/rs4c_graph.rs (target/debug/build/stash-rs/d11f2ef1e9ee6d6b/out/rs4c_graph-d11f2ef1e9ee6d6b)
+
+running 2 tests
+test graph_read_and_write_refusal ... ok
+test graph_integrity_and_seq ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

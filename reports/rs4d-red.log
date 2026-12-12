@@ -1,0 +1,11 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs4next/stash-rs)
+error[E0432]: unresolved import `stash_rs::baseline::VfsSnapshot`
+ --> tests/rs4b_writer_vfs.rs:9:73
+  |
+9 | #[test] fn vfs_snapshot_is_stable_across_append_delete(){use stash_rs::{baseline::VfsSnapshot,core::delete_object};let t=Temp::new("s...
+  |                                                                         ^^^^^^^^^^-----------
+  |                                                                                   |
+  |                                                                                   no `VfsSnapshot` in `baseline`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs4b_writer_vfs") due to 1 previous error

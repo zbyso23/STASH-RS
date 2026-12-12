@@ -50,3 +50,10 @@ Fresh single-blob Linux snapshots and ADD/DEL extraction only. This is not compl
 ### RS.3–4 checkpoint
 `baseline::list_objects` lists verified committed objects, `core::delete_object` appends a logical DEL. Transaction replay handles staged ADD operations; normal append remains single ADD. Full transaction writer and VFS remain future work.
 SHA-256 uses the supplied optimized scalar and optional native x86-64 SHA-NI implementation in a local crate; core public API is unchanged. Build with `cargo test --offline --no-default-features` for a completely safe scalar-only build. Default build uses CPU detection. See reports/rs4* and docs/ROADMAP.md.
+
+### RS.4B–4F experimental APIs
+
+- `core::append_transaction(dir, path, length, reader, buffer_budget, max_records, batch_size)` explicitly writes an ADD transaction to a clean single-manifest BASELINE archive. `batch_size` 1..=4096. Frame bytes are flushed before manifest publication. `append_transaction_observed` exposes fault injection stages; `TransactionStaged` cancellation appends and flushes ABORT.
+- `baseline::VfsSnapshot::open(dir, frame_budget, max_records)` captures a logical snapshot during a quiescent open. `generation_id()`, `manifest_length()`, `stat(path)`, `list()`, `children(prefix)`, `read_range(path, offset, length, writer)` use that snapshot, not subsequent manifest changes. Drop/reopen for refresh. Not a FUSE mount or reader lease. Callers must discard partial output on error.
+- `baseline::list_children` and `baseline::extract_range` are one-shot helpers.
+- Read-only linked manifests are merged in global sequence order using streaming SHA-256 verification and one lookahead line per active cursor. Writer operations still reject LINK_MANIFEST graphs. Limits and unresolved conformance items are in `docs/ROADMAP.md`.

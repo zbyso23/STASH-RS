@@ -1,0 +1,27 @@
+   Compiling stash-sha-ni v0.1.0 (/tmp/rs4next/stash-rs/crates/sha-ni)
+   Compiling stash-rs v0.1.0 (/tmp/rs4next/stash-rs)
+error[E0432]: unresolved imports `stash_rs::baseline::list_children`, `stash_rs::baseline::extract_range`, `stash_rs::core::append_transaction`, `stash_rs::core::append_transaction_observed`
+ --> tests/rs4b_writer_vfs.rs:1:48
+  |
+1 | ...list_objects,list_children,extract_range},core::{create_snapshot,append_transaction,append_transaction_observed,AppendStage}};
+  |                 ^^^^^^^^^^^^^ ^^^^^^^^^^^^^                         ^^^^^^^^^^^^^^^^^^ ^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `append_transaction_observed` in `core`
+  |                 |             |                                     |
+  |                 |             |                                     no `append_transaction` in `core`
+  |                 |             no `extract_range` in `baseline`
+  |                 no `list_children` in `baseline`
+  |
+help: a similar name exists in the module
+  |
+1 - use stash_rs::{baseline::{extract,list_objects,list_children,extract_range},core::{create_snapshot,append_transaction,append_transaction_observed,AppendStage}};
+1 + use stash_rs::{baseline::{extract,list_objects,list_children,extract_range},core::{create_snapshot,append_transaction,append_snapshot_observed,AppendStage}};
+  |
+
+error[E0599]: no variant, associated function, or constant named `TransactionStaged` found for enum `AppendStage` in the current scope
+ --> tests/rs4b_writer_vfs.rs:7:169
+  |
+7 | ...|s|if s==AppendStage::TransactionStaged{Err(io::Error::other("injected"))}else{Ok(())});assert!(err.is_err());let m=fs::read_to_st...
+  |                          ^^^^^^^^^^^^^^^^^ variant, associated function, or constant not found in `AppendStage`
+
+Some errors have detailed explanations: E0432, E0599.
+For more information about an error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs4b_writer_vfs") due to 2 previous errors
