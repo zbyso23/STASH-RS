@@ -43,5 +43,21 @@ fn many_objects_under_a_small_budget() {
     assert_eq!(v, b"new");
     assert!(s.stat("p/00/000000").is_none());
     assert!(a.verify().unwrap().ok());
+    // compaction (fast path), raw recovery and salvage under the same small budget
+    let (staged, removed) = a.compact(false).unwrap();
+    let live = n - 1; // one deleted above; p/00/000037 was replaced
+    assert_eq!(staged.copied_frames as u32, live); // one frame per live object (FAST, no parity)
+    assert_eq!(removed.len(), 1);
+    assert_eq!(a.snapshot().unwrap().len() as u32, live);
+    let rc = stash_rs::rescue::recover(&d, &Default::default(), small).unwrap();
+    assert!(rc.manifest.loaded);
+    let mut sel = 0u32;
+    rc.for_each_default(|v| { assert!(v.complete && v.current); sel += 1; Ok(true) }).unwrap();
+    assert_eq!(sel, live);
+    let out = std::env::temp_dir().join(format!("p3scale-salv-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out);
+    let r = rc.salvage_default(&out, small).unwrap();
+    assert_eq!((r.written as u32, r.failed.len()), (live, 0));
+    let _ = fs::remove_dir_all(&out);
     let _ = fs::remove_dir_all(&d);
 }

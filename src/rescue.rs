@@ -33,7 +33,8 @@ pub enum Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameLoc {
     Blob { blob: u8, offset: u64 },
-    Rebuilt { slot: usize },
+    /// a reconstructed frame in the scratch spool file (P3)
+    Rebuilt { offset: u64, len: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +103,7 @@ pub struct RecoverOptions {
     pub work_dir: Option<PathBuf>,
 }
 
+/// Raw-recovery state (P3: in kvtab tables and a scratch spool, bounded memory).
 pub struct Recovery {
     pub generation: u64,
     /// the generation is the one `root.current` names
@@ -112,12 +114,52 @@ pub struct Recovery {
     pub blobs: Vec<BlobReport>,
     pub groups: GroupReport,
     pub opaque_packed: usize,
-    versions: Vec<Version>,
     gen_dir: PathBuf,
     keys: Option<Keys>,
     key: Option<[u8; 32]>,
-    rebuilt: Vec<File>,
     budget: usize,
+    /// version key → flags; extent key → extent (see `vkey`)
+    meta: crate::kvtab::Table,
+    ext: crate::kvtab::Table,
+    committed: crate::kvtab::Table,
+    live: Option<crate::baseline::profile_json::ObjectMap>,
+    spool: Option<(File, PathBuf)>,
+    n_versions: u64,
+}
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        if let Some((_, p)) = &self.spool {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+/// `path NUL file_ver(BE) object_id`: prefix-free (paths contain no NUL), in
+/// Go's listing order (path, then version; opaque versions, path "", first).
+fn vkey(path: &str, ver: u64, oid: &[u8; 16]) -> Vec<u8> {
+    let mut k = path.as_bytes().to_vec();
+    k.push(0);
+    k.extend_from_slice(&ver.to_be_bytes());
+    k.extend_from_slice(oid);
+    k
+}
+fn enc_extent(e: &Extent, packed: bool) -> Vec<u8> {
+    let mut v = Vec::with_capacity(70);
+    v.extend_from_slice(&e.length.to_le_bytes());
+    match e.loc {
+        FrameLoc::Blob { blob, offset } => { v.push(0); v.push(blob); v.extend_from_slice(&offset.to_le_bytes()); v.extend_from_slice(&0u64.to_le_bytes()); }
+        FrameLoc::Rebuilt { offset, len } => { v.push(1); v.push(0); v.extend_from_slice(&offset.to_le_bytes()); v.extend_from_slice(&len.to_le_bytes()); }
+    }
+    v.extend_from_slice(&e.hash);
+    v.push(u8::from(e.candidate));
+    v.push(u8::from(packed));
+    v
+}
+fn dec_extent(offset: u64, source: u8, v: &[u8]) -> io::Result<(Extent, bool)> {
+    if v.len() != 60 { return Err(io::Error::new(io::ErrorKind::InvalidData, "recovery table: bad extent")); }
+    let n = |a: usize| u64::from_le_bytes(v[a..a + 8].try_into().unwrap());
+    let loc = if v[8] == 0 { FrameLoc::Blob { blob: v[9], offset: n(10) } } else { FrameLoc::Rebuilt { offset: n(10), len: n(18) } };
+    let source = match source { 0 => Source::Scanned, 1 => Source::Resynced, _ => Source::Rebuilt };
+    Ok((Extent { offset, length: n(0), source, loc, hash: v[26..58].try_into().unwrap(), candidate: v[58] != 0 }, v[59] != 0))
 }
 
 /// "No such file or directory (os error 2)" -> "no such file or directory" (Go wording).
@@ -213,19 +255,7 @@ pub fn recover(dir: &Path, o: &RecoverOptions, limits: Limits) -> io::Result<Rec
     };
     let gen_dir = archive::gen_dir(dir, generation);
     let budget = limits.budget.max(64 << 20);
-    // header: the first blob whose header decodes
-    let mut header = None;
-    for b in 0..=254u8 {
-        let Ok(mut f) = File::open(gen_dir.join(format!("frames/blob-{b:02X}.stash"))) else { continue };
-        let mut hb = [0u8; 64];
-        if f.read_exact(&mut hb).is_ok() {
-            if let Ok(h) = Header::decode(&hb) {
-                header = Some(h);
-                break;
-            }
-        }
-    }
-    let h = header.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("archive header of {}: no readable blob", gen_dir.display())))?;
+    let h = archive::first_header(&gen_dir).map_err(|e| io::Error::new(e.kind(), format!("archive header of {}: {e}", gen_dir.display())))?;
     if h.generation_id != generation {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "archive header names another generation"));
     }
@@ -241,115 +271,37 @@ pub fn recover(dir: &Path, o: &RecoverOptions, limits: Limits) -> io::Result<Rec
         _ => None,
     };
     let keyless = h.encrypted() && keys.is_none();
-    let mut blobs: Vec<BlobReport> = (0..h.blob_count).map(|b| BlobReport { ordinal: b, ..Default::default() }).collect();
-    let mut readers = vec![];
-    for b in 0..h.blob_count {
-        let p = gen_dir.join(format!("frames/blob-{b:02X}.stash"));
-        match File::open(&p).map_err(|e| e.to_string()).and_then(|f| BlobReader::open(f, h.max_frame_size()).map_err(|e| format!("{e:?}"))) {
-            Ok(r) if r.header == h => readers.push((b, r)),
-            Ok(_) => blobs[b as usize].error = Some("archive header differs from the other blobs".into()),
-            Err(e) => blobs[b as usize].error = Some(format!("open generation-{generation:016X}/frames/blob-{b:02X}.stash: {}", go_style(&e))),
-        }
-    }
+    let cfg = crate::profiles::scratch_cfg(budget);
     let mut rc = Recovery {
         generation,
         authoritative,
         keyless,
         header: h.clone(),
         manifest: ManifestReport::default(),
-        blobs,
+        blobs: (0..h.blob_count).map(|b| BlobReport { ordinal: b, ..Default::default() }).collect(),
         groups: GroupReport::default(),
         opaque_packed: 0,
-        versions: vec![],
         gen_dir: gen_dir.clone(),
         keys,
         key: o.key,
-        rebuilt: vec![],
         budget,
+        meta: crate::kvtab::Table::new(cfg.clone())?,
+        ext: crate::kvtab::Table::new(cfg.clone())?,
+        committed: crate::kvtab::Table::memory(),
+        live: None,
+        spool: None,
+        n_versions: 0,
     };
-    if readers.is_empty() {
-        return Ok(rc);
-    }
-    let kref = rc.keys.as_ref();
-    let disc = crate::recovery::discover_with(&mut readers, limits.max_records, u64::MAX / 4, |h, f| {
-        let t = decode_frame_tail(f)?.trailer;
-        if keyless && t.block_type != 1 {
-            verify_keyless(h, f)
-        } else {
-            crate::profile_recovery::verify_member(h, kref, f, budget)
-        }
-    })
-    .map_err(invalid)?;
-
-    // frames found by the scan
-    struct Found {
-        loc: FrameLoc,
-        source: Source,
-        candidate: bool,
-        conflict: bool,
-    }
-    let mut found: Vec<Found> = vec![];
-    for (b, scan) in &disc.scans {
-        let r = &mut rc.blobs[*b as usize];
-        r.frames = scan.frames.len();
-        r.damaged_regions = scan.damaged.len();
-        r.damaged_bytes = scan.damaged.iter().map(|(a, z)| z - a).sum();
-        r.candidates = scan.frames.iter().filter(|f| f.resync_candidate).count();
-        r.unscanned = scan.unscanned_from.is_some();
-        for f in &scan.frames {
-            found.push(Found {
-                loc: FrameLoc::Blob { blob: *b, offset: f.record.physical_offset },
-                source: if f.resync_candidate { Source::Resynced } else { Source::Scanned },
-                candidate: f.resync_candidate,
-                conflict: f.overlap_conflict,
-            });
+    let mut readers = vec![];
+    for b in 0..h.blob_count {
+        let p = gen_dir.join(format!("frames/blob-{b:02X}.stash"));
+        match File::open(&p).map_err(|e| e.to_string()).and_then(|f| BlobReader::open(f, h.max_frame_size()).map_err(|e| format!("{e:?}"))) {
+            Ok(r) if r.header == h => readers.push((b, r)),
+            Ok(_) => rc.blobs[b as usize].error = Some("archive header differs from the other blobs".into()),
+            Err(e) => rc.blobs[b as usize].error = Some(format!("open generation-{generation:016X}/frames/blob-{b:02X}.stash: {}", go_style(&e))),
         }
     }
-
-    // parity groups (§11.6): classify, rebuild lost DATA/PACKED members
-    let scratch = o.work_dir.clone().unwrap_or_else(std::env::temp_dir);
-    for g in disc.groups.values() {
-        rc.groups.total += 1;
-        if g.conflict {
-            rc.groups.conflicting += 1;
-            continue;
-        }
-        let missing: Vec<usize> = (0..g.members.len()).filter(|i| g.members[*i].is_none()).collect();
-        if missing.is_empty() {
-            rc.groups.intact += 1;
-            continue;
-        }
-        let missing_data = missing.iter().any(|i| *i < g.k);
-        if !missing_data {
-            rc.groups.degraded += 1;
-            continue;
-        }
-        let staged = if keyless {
-            Err(Error::Invalid)
-        } else {
-            crate::profile_recovery::recover_profile_discovered_staged(&h, rc.keys.as_ref(), g, &mut readers, &scratch, 1 << 20, budget)
-        };
-        match staged {
-            Ok(frames) if !frames.is_empty() => {
-                rc.groups.degraded += 1;
-                let cand = g.members.iter().flatten().any(|m| m.resync_candidate);
-                for s in frames {
-                    if s.index >= g.k {
-                        continue;
-                    }
-                    let slot = rc.rebuilt.len();
-                    rc.rebuilt.push(s.frame);
-                    rc.groups.rebuilt_frames += 1;
-                    found.push(Found { loc: FrameLoc::Rebuilt { slot }, source: Source::Rebuilt, candidate: cand || s.unverified_provenance, conflict: false });
-                }
-            }
-            _ => rc.groups.unrecoverable += 1,
-        }
-    }
-
-    // manifest labels (§11.2.2)
-    let mut committed = BTreeMap::new();
-    let mut live = None;
+    // manifest labels (§11.2.2), before the scan so frames can be labelled as found
     if o.no_manifest {
     } else if keyless {
         rc.manifest.error = Some("key required".into());
@@ -364,77 +316,247 @@ pub fn recover(dir: &Path, o: &RecoverOptions, limits: Limits) -> io::Result<Rec
         };
         let labels = crate::baseline::profile_json::manifest_labels(&gen_dir, &h, k, budget, limits.max_records);
         rc.manifest.records = labels.records;
-        committed = labels.committed;
+        rc.committed = labels.committed;
         match labels.live {
             Some(l) => {
                 rc.manifest.loaded = true;
-                live = Some(l);
+                rc.live = Some(l);
             }
             None => rc.manifest.error = Some(format!("{:?}", labels.error.unwrap_or(Error::Invalid))),
         }
     }
-
-    // extents of every frame (§11.4, §11.5)
-    let mut map: BTreeMap<(String, u64, [u8; 16]), Version> = BTreeMap::new();
-    let mut files: BTreeMap<u8, File> = BTreeMap::new();
-    for f in found {
-        let frame = match rc.frame_bytes(f.loc, &mut files) {
-            Ok(b) => b,
-            Err(_) => continue,
+    // streaming scan: every frame verified once, recorded into the tables
+    let mut groups = crate::kvtab::Table::new(cfg.clone())?; // gid → q k m conflict, members
+    let mut left = limits.max_records;
+    let mut work = u64::MAX / 4;
+    for (b, r) in readers.iter_mut() {
+        let b = *b;
+        let keys_copy = o.key.filter(|_| h.encrypted()).map(|k| derive_keys(&k, &h.archive_id));
+        let kref = keys_copy.as_ref();
+        let mut deferred = Vec::new(); // resynchronization candidates: re-read after the scan
+        let mut ncand = 0usize;
+        let mut err: Option<io::Error> = None;
+        let sum = {
+            let rcm = &mut rc;
+            let groups = &mut groups;
+            r.scan_recovery_each(left, work, |h, f| {
+                let t = decode_frame_tail(f)?.trailer;
+                if keyless && t.block_type != 1 { verify_keyless(h, f) } else { crate::profile_recovery::verify_member(h, kref, f, budget) }
+            }, |f, t, bytes| {
+                if err.is_some() { return Ok(()); }
+                if f.resync_candidate { ncand += 1; }
+                match bytes {
+                    Some(raw) => if let Err(e) = rcm.record_frame(groups, b, &f, t, raw) { err = Some(e); },
+                    None => deferred.push((f, t.clone())),
+                }
+                Ok(())
+            }).map_err(invalid)?
         };
-        let Ok(p) = parse(&h, rc.keys.as_ref(), &frame, budget) else { continue };
-        if p.t.block_type == 1 {
-            continue;
+        if let Some(e) = err { return Err(e); }
+        for (f, t) in deferred {
+            let raw = r.read_raw_at_bounded(f.record.physical_offset, h.max_frame_size()).map_err(invalid)?;
+            rc.record_frame(&mut groups, b, &f, &t, &raw)?;
         }
-        let ext = |offset: u64, length: u64| Extent { offset, length, source: f.source, loc: f.loc, hash: p.t.hash_payload, candidate: f.candidate };
-        if keyless {
-            if p.t.block_type == 2 {
-                rc.opaque_packed += 1;
-                continue;
-            }
-            let v = map.entry((String::new(), 0, p.t.object_id)).or_insert_with(|| Version { opaque: true, object_id: p.t.object_id, ..Default::default() });
-            if f.conflict {
-                v.conflict = true;
-            } else {
-                v.extents.push(ext(p.t.logical_offset, p.t.logical_length));
-            }
-            continue;
-        }
-        for (path, ver, off, len) in &p.entries {
-            let v = map.entry((path.clone(), *ver, [0; 16])).or_insert_with(|| Version { path: path.clone(), file_ver: *ver, ..Default::default() });
-            if f.conflict {
-                v.conflict = true;
-                continue;
-            }
-            if p.t.block_type == 2 {
-                if !v.extents.is_empty() && !v.packed {
-                    v.conflict = true;
-                }
-                v.packed = true;
-                v.extents.push(ext(0, *len));
-            } else {
-                if v.packed {
-                    v.conflict = true;
-                }
-                v.extents.push(ext(*off, *len));
-            }
-        }
+        left -= sum.frames;
+        work -= sum.resync_work_bytes;
+        let rep = &mut rc.blobs[b as usize];
+        rep.frames = sum.frames;
+        rep.damaged_regions = sum.damaged.len();
+        rep.damaged_bytes = sum.damaged.iter().map(|(a, z)| z - a).sum();
+        rep.unscanned = sum.unscanned_from.is_some();
+        rep.candidates = ncand;
     }
-    for (_, mut v) in map {
-        if !v.opaque {
-            if let Some(n) = committed.get(&(v.path.clone(), v.file_ver)) {
-                v.committed = true;
-                v.length_known = true;
-                v.length = *n;
-            }
-            if let Some(l) = &live {
-                v.current = l.get(&v.path) == Some(&v.file_ver);
-            }
-        }
-        finish(&mut v);
-        rc.versions.push(v);
+    // parity groups (§11.6): classify, rebuild lost DATA/PACKED members into the spool
+    let scratch = o.work_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let mut batch = Vec::new();
+    for x in groups.iter(&[])? {
+        let (k, v) = x?;
+        batch.push((u32::from_be_bytes(k[..4].try_into().unwrap()), v));
+        if batch.len() >= 1024 { rc.groups_batch(&mut batch, &mut readers, &scratch)?; }
     }
+    rc.groups_batch(&mut batch, &mut readers, &scratch)?;
     Ok(rc)
+}
+
+/// Group table value: quanta(4) k(1) m(1) conflict(1), then per member
+/// present(1) blob(1) offset(8) candidate(1).
+fn group_value(q: u32, k: u8, m: u8) -> Vec<u8> {
+    let mut v = q.to_le_bytes().to_vec();
+    v.extend_from_slice(&[k, m, 0]);
+    v.resize(7 + (k as usize + m as usize) * 11, 0);
+    v
+}
+
+impl Recovery {
+    fn spool_frame(&mut self, raw: &[u8]) -> io::Result<FrameLoc> {
+        if self.spool.is_none() {
+            let mut n = [0u8; 8];
+            File::open("/dev/urandom")?.read_exact(&mut n)?;
+            let p = std::env::temp_dir().join(format!("stash-recover-{}-{}.spool", std::process::id(), n.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+            let mut o = std::fs::OpenOptions::new();
+            o.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            self.spool = Some((o.open(&p)?, p));
+        }
+        let (f, _) = self.spool.as_mut().unwrap();
+        let off = f.seek(SeekFrom::End(0))?;
+        f.write_all(raw)?;
+        Ok(FrameLoc::Rebuilt { offset: off, len: raw.len() as u64 })
+    }
+
+    /// Record one validated frame: group membership and the extents it holds.
+    fn record_frame(&mut self, groups: &mut crate::kvtab::Table, b: u8, f: &crate::core::RecoveryFrame, t: &MasterTrailer, raw: &[u8]) -> io::Result<()> {
+        if t.group_id != 0 {
+            let key = t.group_id.to_be_bytes();
+            let mut v = groups.get(&key)?.unwrap_or_else(|| group_value(t.frame_quanta, t.group_k, t.group_m));
+            let i = 7 + t.group_index as usize * 11;
+            if u32::from_le_bytes(v[..4].try_into().unwrap()) != t.frame_quanta || v[4] != t.group_k || v[5] != t.group_m || f.overlap_conflict || i + 11 > v.len() || v[i] != 0 {
+                v[6] = 1;
+            } else {
+                v[i] = 1;
+                v[i + 1] = b;
+                v[i + 2..i + 10].copy_from_slice(&f.record.physical_offset.to_le_bytes());
+                v[i + 10] = u8::from(f.resync_candidate);
+            }
+            groups.put(&key, &v)?;
+        }
+        let source = if f.resync_candidate { Source::Resynced } else { Source::Scanned };
+        self.add_extents(FrameLoc::Blob { blob: b, offset: f.record.physical_offset }, source, f.resync_candidate, f.overlap_conflict, raw)
+    }
+
+    fn add_extents(&mut self, loc: FrameLoc, source: Source, candidate: bool, conflict: bool, raw: &[u8]) -> io::Result<()> {
+        let h = &self.header;
+        let Ok(p) = parse(h, self.keys.as_ref(), raw, self.budget) else { return Ok(()) };
+        if p.t.block_type == 1 {
+            return Ok(());
+        }
+        let mut items: Vec<(Vec<u8>, u64, u64, bool)> = vec![]; // vkey, offset, length, packed
+        if self.keyless {
+            if p.t.block_type == 2 {
+                self.opaque_packed += 1;
+                return Ok(());
+            }
+            items.push((vkey("", 0, &p.t.object_id), p.t.logical_offset, p.t.logical_length, false));
+        } else {
+            for (path, ver, off, len) in &p.entries {
+                if p.t.block_type == 2 { items.push((vkey(path, *ver, &[0; 16]), 0, *len, true)); } else { items.push((vkey(path, *ver, &[0; 16]), *off, *len, false)); }
+            }
+        }
+        for (vk, off, len, packed) in items {
+            let mut m = self.meta.get(&vk)?.unwrap_or_default();
+            if m.is_empty() {
+                m = vec![0, u8::from(self.keyless)];
+                m.extend_from_slice(&p.t.object_id);
+                self.n_versions += 1;
+            }
+            if conflict {
+                m[0] = 1;
+            } else {
+                let e = Extent { offset: off, length: len, source, loc, hash: p.t.hash_payload, candidate };
+                let mut k = vk.clone();
+                k.extend_from_slice(&off.to_be_bytes());
+                k.push(source as u8);
+                // duplicates of one (offset, source) keep the first frame found
+                if !self.ext.contains(&k)? { self.ext.put(&k, &enc_extent(&e, packed))?; }
+            }
+            self.meta.put(&vk, &m)?;
+        }
+        Ok(())
+    }
+
+    fn groups_batch(&mut self, batch: &mut Vec<(u32, Vec<u8>)>, readers: &mut [(u8, BlobReader<File>)], scratch: &Path) -> io::Result<()> {
+        for (id, v) in batch.drain(..) {
+            self.groups.total += 1;
+            let (q, k, m) = (u32::from_le_bytes(v[..4].try_into().unwrap()), v[4] as usize, v[5] as usize);
+            if v[6] != 0 {
+                self.groups.conflicting += 1;
+                continue;
+            }
+            let members: Vec<Option<crate::recovery::MemberLocation>> = (0..k + m).map(|i| {
+                let a = 7 + i * 11;
+                (v[a] != 0).then(|| crate::recovery::MemberLocation { blob: v[a + 1], offset: u64::from_le_bytes(v[a + 2..a + 10].try_into().unwrap()), resync_candidate: v[a + 10] != 0 })
+            }).collect();
+            if members.iter().all(Option::is_some) { self.groups.intact += 1; continue; }
+            if !members[..k].iter().any(Option::is_none) { self.groups.degraded += 1; continue; }
+            let g = crate::recovery::DiscoveredGroup { id, quanta: q, k, m, members, conflict: false };
+            let staged = if self.keyless { Err(Error::Invalid) } else {
+                crate::profile_recovery::recover_profile_discovered_staged(&self.header, self.keys.as_ref(), &g, readers, scratch, 1 << 20, self.budget)
+            };
+            match staged {
+                Ok(frames) if !frames.is_empty() => {
+                    self.groups.degraded += 1;
+                    let cand = g.members.iter().flatten().any(|m| m.resync_candidate);
+                    for mut s in frames {
+                        if s.index >= g.k { continue; }
+                        let mut raw = vec![];
+                        s.frame.seek(SeekFrom::Start(0))?;
+                        s.frame.read_to_end(&mut raw)?;
+                        let loc = self.spool_frame(&raw)?;
+                        self.groups.rebuilt_frames += 1;
+                        self.add_extents(loc, Source::Rebuilt, cand || s.unverified_provenance, false, &raw)?;
+                    }
+                }
+                _ => self.groups.unrecoverable += 1,
+            }
+        }
+        Ok(())
+    }
+
+    /// Every version found, streamed in listing order; `f` returns false to stop.
+    pub fn for_each(&self, mut f: impl FnMut(Version) -> io::Result<bool>) -> io::Result<()> {
+        for x in self.meta.iter(&[])? {
+            let (vk, m) = x?;
+            let z = vk.iter().position(|b| *b == 0).ok_or_else(|| invalid(Error::Invalid))?;
+            let path = String::from_utf8(vk[..z].to_vec()).map_err(|_| invalid(Error::Invalid))?;
+            let ver = u64::from_be_bytes(vk[z + 1..z + 9].try_into().unwrap());
+            let mut v = Version { path, file_ver: ver, opaque: m[1] != 0, object_id: m[2..18].try_into().unwrap(), conflict: m[0] != 0, ..Default::default() };
+            for e in self.ext.scan_prefix(&vk)? {
+                let (k, val) = e?;
+                let off = u64::from_be_bytes(k[vk.len()..vk.len() + 8].try_into().unwrap());
+                let (ext, packed) = dec_extent(off, k[vk.len() + 8], &val)?;
+                if packed { if !v.extents.is_empty() && !v.packed { v.conflict = true; } v.packed = true; } else if v.packed { v.conflict = true; }
+                v.extents.push(ext);
+            }
+            if !v.opaque {
+                if let Some(n) = self.committed.get(&crate::baseline::profile_json::label_key(&v.path, ver))? {
+                    v.committed = true;
+                    v.length_known = true;
+                    v.length = u64::from_le_bytes(n[..8].try_into().unwrap());
+                }
+                if let Some(l) = &self.live {
+                    v.current = l.version(&v.path)? == Some(ver);
+                }
+            }
+            finish(&mut v);
+            if !f(v)? { break; }
+        }
+        Ok(())
+    }
+
+    /// Go `Default`, streamed: the current complete versions when the whole
+    /// manifest loaded; otherwise, per path, the complete version with the
+    /// highest file_ver (possibly deleted or superseded: raw recovery cannot know).
+    pub fn for_each_default(&self, mut f: impl FnMut(Version) -> io::Result<bool>) -> io::Result<()> {
+        if self.manifest.loaded {
+            return self.for_each(|v| if v.current && v.complete { f(v) } else { Ok(true) });
+        }
+        let mut best: Option<Version> = None;
+        let mut go = true;
+        self.for_each(|v| {
+            if v.opaque || !v.complete { return Ok(true); }
+            if let Some(b) = &best {
+                if b.path != v.path {
+                    go = f(best.take().unwrap())?;
+                    if !go { return Ok(false); }
+                }
+            }
+            best = Some(v);
+            Ok(true)
+        })?;
+        if go { if let Some(b) = best { f(b)?; } }
+        Ok(())
+    }
 }
 
 /// Sort extents, drop duplicates (scanned over resynced over rebuilt), find
@@ -495,36 +617,32 @@ impl Recovery {
                 }
                 read_frame(files.get_mut(&blob).unwrap(), offset, &self.header)
             }
-            FrameLoc::Rebuilt { slot } => {
-                let mut f = &self.rebuilt[slot];
-                f.seek(SeekFrom::Start(0))?;
-                let mut b = vec![];
-                f.read_to_end(&mut b)?;
+            FrameLoc::Rebuilt { offset, len } => {
+                let (f, _) = self.spool.as_ref().ok_or_else(|| invalid(Error::Invalid))?;
+                let mut b = vec![0u8; usize::try_from(len).map_err(|_| invalid(Error::Overflow))?];
+                let mut f = f;
+                f.seek(SeekFrom::Start(offset))?;
+                f.read_exact(&mut b)?;
                 Ok(b)
             }
         }
     }
 
-    /// Every version found: by path, then file_ver (opaque ones first).
-    pub fn all(&self) -> &[Version] {
-        &self.versions
+    /// Every version found (materialized; `for_each` streams).
+    pub fn all(&self) -> Vec<Version> {
+        let mut v = vec![];
+        let _ = self.for_each(|x| { v.push(x); Ok(true) });
+        v
     }
     pub fn n_versions(&self) -> usize {
-        self.versions.len()
+        self.n_versions as usize
     }
 
-    /// Go `Default`: the current complete versions when the whole manifest
-    /// loaded; otherwise, per path, the complete version with the highest
-    /// file_ver (possibly deleted or superseded: raw recovery cannot know).
-    pub fn default_selection(&self) -> Vec<&Version> {
-        if self.manifest.loaded {
-            return self.versions.iter().filter(|v| v.current && v.complete).collect();
-        }
-        let mut best: BTreeMap<&str, &Version> = BTreeMap::new();
-        for v in self.versions.iter().filter(|v| v.complete && !v.opaque) {
-            best.insert(&v.path, v);
-        }
-        best.into_values().collect()
+    /// Go `Default` (materialized; `for_each_default` streams).
+    pub fn default_selection(&self) -> Vec<Version> {
+        let mut v = vec![];
+        let _ = self.for_each_default(|x| { v.push(x); Ok(true) });
+        v
     }
 
     fn payload_of(&self, v: &Version, e: &Extent, files: &mut BTreeMap<u8, File>) -> io::Result<Vec<u8>> {
@@ -563,9 +681,7 @@ impl Recovery {
         Ok(())
     }
 
-    /// Create a new archive in `dst` with the scanned archive's parameters and
-    /// write the selected versions into it as new versions of their paths.
-    pub fn salvage(&self, dst: &Path, sel: &[&Version], limits: Limits) -> io::Result<SalvageResult> {
+    fn salvage_target(&self, dst: &Path, limits: Limits) -> io::Result<archive::ArchiveWriter> {
         if self.keyless {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "salvage of an encrypted archive needs the key"));
         }
@@ -582,17 +698,38 @@ impl Recovery {
         }
         let _ = std::fs::remove_dir(dst);
         let (a, _) = Archive::create(dst, o, self.key, limits)?;
+        a.writer()
+    }
+
+    fn salvage_one(&self, w: &mut archive::ArchiveWriter, v: &Version, res: &mut SalvageResult) {
+        let mut r = VersionReader { rc: self, v, next: 0, buf: vec![], pos: 0, files: BTreeMap::new() };
+        match w.put_stream(&v.path, &mut r) {
+            Ok(_) => {
+                res.written += 1;
+                res.bytes += v.end;
+            }
+            Err(e) => res.failed.push((v.path.clone(), e.to_string())),
+        }
+    }
+
+    /// Create a new archive in `dst` with the scanned archive's parameters and
+    /// write the selected versions into it as new versions of their paths.
+    pub fn salvage(&self, dst: &Path, sel: &[Version], limits: Limits) -> io::Result<SalvageResult> {
+        let mut w = self.salvage_target(dst, limits)?;
         let mut res = SalvageResult::default();
         for v in sel {
-            let mut r = VersionReader { rc: self, v, next: 0, buf: vec![], pos: 0, files: BTreeMap::new() };
-            match a.put_stream(&v.path, &mut r) {
-                Ok(_) => {
-                    res.written += 1;
-                    res.bytes += v.end;
-                }
-                Err(e) => res.failed.push((v.path.clone(), e.to_string())),
-            }
+            self.salvage_one(&mut w, v, &mut res);
         }
+        w.close()?;
+        Ok(res)
+    }
+
+    /// `salvage` of the default selection, streamed (P3).
+    pub fn salvage_default(&self, dst: &Path, limits: Limits) -> io::Result<SalvageResult> {
+        let mut w = self.salvage_target(dst, limits)?;
+        let mut res = SalvageResult::default();
+        self.for_each_default(|v| { self.salvage_one(&mut w, &v, &mut res); Ok(true) })?;
+        w.close()?;
         Ok(res)
     }
 }

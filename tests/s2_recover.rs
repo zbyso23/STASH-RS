@@ -102,7 +102,7 @@ fn damaged_manifest_selects_newest_complete_version_and_keyless_scan_is_opaque()
     assert!(rc.keyless);
     assert!(rc.all().iter().all(|v| v.opaque && v.path.is_empty()));
     assert_eq!(rc.all().len(), 7);
-    assert!(rc.salvage(&tmp("keyless-out"), &rc.all().iter().collect::<Vec<_>>(), Limits::default()).is_err());
+    assert!(rc.salvage(&tmp("keyless-out"), &rc.all(), Limits::default()).is_err());
     // a wrong key is refused, not silently treated as keyless
     assert!(recover(&d, &RecoverOptions { key: Some([9; 32]), ..Default::default() }, Limits::default()).is_err());
     let _ = fs::remove_dir_all(&d);

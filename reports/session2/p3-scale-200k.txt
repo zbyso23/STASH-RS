@@ -14,3 +14,10 @@ compact                                          57.7 s 115.1 MiB        Go (def
 recover                                          4.2 s  227.7 MiB        Go: 5.1 s 220 MiB
 
 3000-file `put` of a directory: 154 s (before) -> 48 s (cheap cold start) -> 3.3 s (writer session); Go 2.0 s.
+
+P3d (2026-12-05 morning), same 200k archive, -memory-mib 64:
+compact (fast path: index-based Mark, one verification per frame, digest copy, blake3 readback)
+                                                 18.5 s   49.7 MiB        Go 12.3 s 453 MiB   (was 57.7 s 115 MiB)
+recover (streaming scan, kvtab tables, spool)    7.2 s    42.5 MiB        Go  5.1 s 220 MiB   (was 4.2 s 228 MiB)
+salvage (streamed default selection, 1 session)  166.9 s  51.9 MiB        Go 100.4 s 310 MiB; Go verify of the Rust result OK, 200,000 objects
+ls after compaction                              1.3 s    28.6 MiB

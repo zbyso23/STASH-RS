@@ -711,7 +711,7 @@ pub(crate) mod profile_json {
     #[cfg(feature="zstd-system")]
     mod graph;
     #[cfg(feature="zstd-system")]
-    pub(crate) use graph::{replay_profile_graph,replay_profile_history,hash_manifest_file,manifest_labels,ObjectMap};
+    pub(crate) use graph::{replay_profile_graph,replay_profile_history,hash_manifest_file,manifest_labels,label_key,ObjectMap};
 }
 
 /// Conservative explicit BASELINE repair. Verify every historical reference,

@@ -1,0 +1,45 @@
+fast -blobs3-parityxor-k2 none	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 92, rebuilt 0; parity recomputed 0
+fast -blobs3-parityxor-k2 delete-blob	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 61, rebuilt 15; parity recomputed 16
+fast -blobs3-parityxor-k2 delete-blob0	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 61, rebuilt 16; parity recomputed 15
+fast -blobs3-parityxor-k2 flip	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 91, rebuilt 0; parity recomputed 1
+fast -blobs3-parityxor-k2 truncate	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 91, rebuilt 0; parity recomputed 1
+fast -blobs4-parityrs-k2-m2-modefixed none	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 137, rebuilt 0; parity recomputed 0
+fast -blobs4-parityrs-k2-m2-modefixed delete-blob	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 103, rebuilt 13; parity recomputed 21
+fast -blobs4-parityrs-k2-m2-modefixed delete-blob0	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 104, rebuilt 12; parity recomputed 21
+fast -blobs4-parityrs-k2-m2-modefixed flip	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 136, rebuilt 0; parity recomputed 1
+fast -blobs4-parityrs-k2-m2-modefixed truncate	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 136, rebuilt 1; parity recomputed 0
+fast -blobs2-parityrs-k4-m2 none	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 135, rebuilt 0; parity recomputed 0
+fast -blobs2-parityrs-k4-m2 delete-blob	go=1 rs=1 go-verify(rs)=3 content=same	SAME	stash-rs compact: parity group 43 lost a DATA member that cannot be rebuilt; the generation is GC-blocked (SPEC §13.8)
+fast -blobs2-parityrs-k4-m2 delete-blob0	go=1 rs=1 go-verify(rs)=3 content=same	SAME	stash-rs compact: parity group 43 lost a DATA member that cannot be rebuilt; the generation is GC-blocked (SPEC §13.8)
+fast -blobs2-parityrs-k4-m2 flip	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 134, rebuilt 0; parity recomputed 1
+fast -blobs2-parityrs-k4-m2 truncate	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 134, rebuilt 0; parity recomputed 1
+secure -blobs3-parityxor-k2 none	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 92, rebuilt 0; parity recomputed 0
+secure -blobs3-parityxor-k2 delete-blob	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 61, rebuilt 15; parity recomputed 16
+secure -blobs3-parityxor-k2 delete-blob0	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 61, rebuilt 16; parity recomputed 15
+secure -blobs3-parityxor-k2 flip	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 91, rebuilt 0; parity recomputed 1
+secure -blobs3-parityxor-k2 truncate	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 91, rebuilt 0; parity recomputed 1
+secure -blobs4-parityrs-k2-m2-modefixed none	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 137, rebuilt 0; parity recomputed 0
+secure -blobs4-parityrs-k2-m2-modefixed delete-blob	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 103, rebuilt 13; parity recomputed 21
+secure -blobs4-parityrs-k2-m2-modefixed delete-blob0	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 104, rebuilt 12; parity recomputed 21
+secure -blobs4-parityrs-k2-m2-modefixed flip	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 136, rebuilt 0; parity recomputed 1
+secure -blobs4-parityrs-k2-m2-modefixed truncate	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 136, rebuilt 1; parity recomputed 0
+secure -blobs2-parityrs-k4-m2 none	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 135, rebuilt 0; parity recomputed 0
+secure -blobs2-parityrs-k4-m2 delete-blob	go=1 rs=1 go-verify(rs)=3 content=same	SAME	stash-rs compact: parity group 43 lost a DATA member that cannot be rebuilt; the generation is GC-blocked (SPEC §13.8)
+secure -blobs2-parityrs-k4-m2 delete-blob0	go=1 rs=1 go-verify(rs)=3 content=same	SAME	stash-rs compact: parity group 43 lost a DATA member that cannot be rebuilt; the generation is GC-blocked (SPEC §13.8)
+secure -blobs2-parityrs-k4-m2 flip	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 134, rebuilt 0; parity recomputed 1
+secure -blobs2-parityrs-k4-m2 truncate	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 134, rebuilt 0; parity recomputed 1
+baseline -blobs3-parityxor-k2 none	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 92, rebuilt 0; parity recomputed 0
+baseline -blobs3-parityxor-k2 delete-blob	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 61, rebuilt 15; parity recomputed 16
+baseline -blobs3-parityxor-k2 delete-blob0	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 61, rebuilt 16; parity recomputed 15
+baseline -blobs3-parityxor-k2 flip	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 91, rebuilt 0; parity recomputed 1
+baseline -blobs3-parityxor-k2 truncate	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 91, rebuilt 0; parity recomputed 1
+baseline -blobs4-parityrs-k2-m2-modefixed none	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 137, rebuilt 0; parity recomputed 0
+baseline -blobs4-parityrs-k2-m2-modefixed delete-blob	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 103, rebuilt 13; parity recomputed 21
+baseline -blobs4-parityrs-k2-m2-modefixed delete-blob0	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 104, rebuilt 12; parity recomputed 21
+baseline -blobs4-parityrs-k2-m2-modefixed flip	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 136, rebuilt 0; parity recomputed 1
+baseline -blobs4-parityrs-k2-m2-modefixed truncate	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 136, rebuilt 1; parity recomputed 0
+baseline -blobs2-parityrs-k4-m2 none	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 135, rebuilt 0; parity recomputed 0
+baseline -blobs2-parityrs-k4-m2 delete-blob	go=1 rs=1 go-verify(rs)=3 content=same	SAME	stash-rs compact: parity group 43 lost a DATA member that cannot be rebuilt; the generation is GC-blocked (SPEC §13.8)
+baseline -blobs2-parityrs-k4-m2 delete-blob0	go=1 rs=1 go-verify(rs)=3 content=same	SAME	stash-rs compact: parity group 43 lost a DATA member that cannot be rebuilt; the generation is GC-blocked (SPEC §13.8)
+baseline -blobs2-parityrs-k4-m2 flip	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 134, rebuilt 0; parity recomputed 1
+baseline -blobs2-parityrs-k4-m2 truncate	go=0 rs=0 go-verify(rs)=0 content=same	SAME	frames copied 134, rebuilt 0; parity recomputed 1

@@ -722,11 +722,10 @@ fn cmd_recover(f: &Flags, a: &[String]) -> Result<(), Failure> {
         writeln!(w, "groups     {}: {} intact, {} degraded, {} unrecoverable; {} frames rebuilt", g.total, g.intact, g.degraded, g.unrecoverable, g.rebuilt_frames)?;
         damaged |= g.degraded + g.unrecoverable > 0;
     }
-    let sel: Vec<&rescue::Version> = if f.bool("all") || rc.keyless { rc.all().iter().collect() } else { rc.default_selection() };
     writeln!(w)?;
     let mut rows: Vec<Vec<String>> = vec![vec!["VERSION".into(), "SIZE".into(), "STATE".into(), "PATH".into()]];
     let mut listed = 0usize;
-    for v in &sel {
+    let mut row = |v: rescue::Version| -> io::Result<bool> {
         listed += 1;
         let mut st = vec![];
         if v.complete {
@@ -749,7 +748,9 @@ fn cmd_recover(f: &Flags, a: &[String]) -> Result<(), Failure> {
             tab_block(&mut w, &rows)?; // the listing streams in blocks like Go's tabwriter flushes
             rows.clear();
         }
-    }
+        Ok(true)
+    };
+    if f.bool("all") || rc.keyless { rc.for_each(&mut row)?; } else { rc.for_each_default(&mut row)?; }
     tab_block(&mut w, &rows)?;
     writeln!(w, "{listed} of {} versions listed", rc.n_versions())?;
     if rc.opaque_packed > 0 {
@@ -764,8 +765,7 @@ fn cmd_recover(f: &Flags, a: &[String]) -> Result<(), Failure> {
 
 fn cmd_salvage(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let rc = scan(f, &a[0])?;
-    let sel = rc.default_selection();
-    let res = rc.salvage(Path::new(&a[1]), &sel, limits(f)?)?;
+    let res = rc.salvage_default(Path::new(&a[1]), limits(f)?)?;
     println!("salvaged {} versions, {}, into {}", res.written, size(res.bytes), a[1]);
     for (p, e) in &res.failed {
         println!("FAILED {p}: {e}");

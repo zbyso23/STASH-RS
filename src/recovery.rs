@@ -205,12 +205,22 @@ pub(crate) fn discover_with<R:Read+Seek>(readers:&mut [(u8,BlobReader<R>)],max_r
         if *blob >= h.blob_count || !seen.insert(*blob) || r.header != h {
             return Err(Error::Invalid);
         }
-        let scan = r.scan_recovery_with(left, remaining,&mut verify)?;
+        // P3: one verification per frame; the trailer comes from the scan
+        let mut tr = BTreeMap::new();
+        let scan = {
+            let mut frames = Vec::new();
+            let sum = r.scan_recovery_each(left, remaining, &mut verify, |f, t, _| {
+                tr.insert(f.record.physical_offset, t.clone());
+                frames.push(f);
+                Ok(())
+            })?;
+            frames.sort_by_key(|f: &core::RecoveryFrame| f.record.physical_offset);
+            core::RecoveryScan { frames, damaged: sum.damaged, unscanned_from: sum.unscanned_from, resync_work_bytes: sum.resync_work_bytes }
+        };
         left -= scan.frames.len();
         remaining -= scan.resync_work_bytes;
         for f in &scan.frames {
-            let bytes = r.read_raw_at_bounded(f.record.physical_offset,h.max_frame_size())?;
-            let t = verify(&h,&bytes)?;
+            let t = tr.remove(&f.record.physical_offset).ok_or(Error::Invalid)?;
             if t.group_id == 0 {
                 continue;
             }

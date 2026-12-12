@@ -163,21 +163,27 @@ pub(crate) fn hash_manifest_file(reader:&mut impl Read,size:u64,hash_id:u8,max_l
 /// records applied before it.
 pub(crate) struct ManifestLabels {
     pub records: usize,
-    pub committed: BTreeMap<(String, u64), u64>,
-    pub live: Option<BTreeMap<String, u64>>,
+    /// `path NUL file_ver(BE)` → committed length (kvtab, P3)
+    pub committed: crate::kvtab::Table,
+    /// live state when the whole graph loaded
+    pub live: Option<ObjectMap>,
     pub error: Option<Error>,
 }
+pub(crate) fn label_key(path:&str,ver:u64)->Vec<u8>{let mut k=path.as_bytes().to_vec();k.push(0);k.extend_from_slice(&ver.to_be_bytes());k}
 pub(crate) fn manifest_labels(generation: &Path, header: &Header, keys: &Keys, budget: usize, max: usize) -> ManifestLabels {
-    let mut committed = BTreeMap::new();
     let mut records = 0usize;
     let mut from_source = false;
+    let fail=|e:Error,committed|ManifestLabels { records: 0, committed, live: None, error: Some(e) };
+    let mut committed = match table(budget) { Ok(t) => t, Err(_) => return fail(Error::Overflow, crate::kvtab::Table::memory()) };
     let mut chain = match ManifestChain::new(&header.archive_id, header.generation_id, "manifest.jsonl") {
         Ok(c) => c,
-        Err(e) => return ManifestLabels { records: 0, committed, live: None, error: Some(e) },
+        Err(e) => return fail(e, committed),
     };
+    let mut st = match DiskStore::new(budget) { Ok(s) => s, Err(e) => return fail(e, committed) };
     let r = (|| {
         let mut source = Graph::open(generation, header, keys, &mut chain, budget, max)?;
-        replay_fields_history(
+        replay_fields_with(
+            &mut st,
             max,
             || {
                 from_source = true;
@@ -188,15 +194,12 @@ pub(crate) fn manifest_labels(generation: &Path, header: &Header, keys: &Keys, b
                 }
                 Ok(n)
             },
-            |p, v| {
-                committed.insert((p.to_string(), v.ver), v.loc.iter().map(|l| l.len).sum::<u64>());
-                Ok(())
-            },
+            |p, v| committed.put(&label_key(p, v.ver), &v.loc.iter().map(|l| l.len).sum::<u64>().to_le_bytes()).map_err(io),
             false,
         )
     })();
     match r {
-        Ok(rep) => ManifestLabels { records, committed, live: Some(rep.live.into_iter().map(|(p, v)| (p, v.ver)).collect()), error: None },
+        Ok(_) => ManifestLabels { records, committed, live: Some(st.objects), error: None },
         Err(e) => {
             // the record that failed to apply is not counted
             let records = if from_source { records } else { records.saturating_sub(1) };
@@ -204,7 +207,6 @@ pub(crate) fn manifest_labels(generation: &Path, header: &Header, keys: &Keys, b
         }
     }
 }
-
 
 // ---- P3: bounded-memory replay state (SPEC §16.1)
 

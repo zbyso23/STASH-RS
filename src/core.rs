@@ -390,6 +390,14 @@ pub struct RecoveryFrame {
     pub resync_candidate: bool,
     pub overlap_conflict: bool,
 }
+/// Result of a streaming scan (frames went to the callback).
+#[derive(Debug)]
+pub struct RecoveryScanSummary {
+    pub frames: usize,
+    pub damaged: Vec<(u64,u64)>,
+    pub unscanned_from: Option<u64>,
+    pub resync_work_bytes: u64,
+}
 #[derive(Debug)]
 pub struct RecoveryScan {
     pub frames: Vec<RecoveryFrame>,
@@ -416,20 +424,32 @@ impl<R: Read + Seek> BlobReader<R> {
         self.scan_recovery_with(max_records,max_resync_work,|h,b|Ok(verify_store(b,h)?.trailer))
     }
     /// Shared recovery scanner, with profile-specific full verification.
-    pub(crate) fn scan_recovery_with(&mut self,max_records:usize,max_resync_work:u64,mut verify:impl FnMut(&Header,&[u8])->Result<MasterTrailer>)->Result<RecoveryScan>{
+    pub(crate) fn scan_recovery_with(&mut self,max_records:usize,max_resync_work:u64,verify:impl FnMut(&Header,&[u8])->Result<MasterTrailer>)->Result<RecoveryScan>{
+        let mut frames=Vec::new();
+        let sum=self.scan_recovery_each(max_records,max_resync_work,verify,|f,_,_|{frames.try_reserve(1).map_err(|_| Error::Overflow)?;frames.push(f);Ok(())})?;
+        frames.sort_by_key(|f:&RecoveryFrame|f.record.physical_offset);
+        Ok(RecoveryScan{frames,damaged:sum.damaged,unscanned_from:sum.unscanned_from,resync_work_bytes:sum.resync_work_bytes})
+    }
+    /// P3: streaming raw scan (§11.2.1). Each validated frame is passed to `emit`
+    /// once its overlap status is final, with its trailer and, when emitted at
+    /// once (outside a resynchronized region), its bytes. Only resynchronization
+    /// candidates whose end lies ahead of the scan position are held back.
+    pub(crate) fn scan_recovery_each(&mut self,max_records:usize,max_resync_work:u64,mut verify:impl FnMut(&Header,&[u8])->Result<MasterTrailer>,mut emit:impl FnMut(RecoveryFrame,&MasterTrailer,Option<&[u8]>)->Result<()>)->Result<RecoveryScanSummary>{
         let h=&self.header;
-        let mut report=RecoveryScan{frames:Vec::new(),damaged:Vec::new(),unscanned_from:None,resync_work_bytes:0};
+        let mut sum=RecoveryScanSummary{frames:0,damaged:Vec::new(),unscanned_from:None,resync_work_bytes:0};
         let step=if h.mode==1 {h.max_frame_size()} else {QUANTUM};
         let mut off=64u64; let mut covered=off; let mut resync=false;
-        let mut active:Vec<(usize,u64)>=Vec::new();
+        let mut pending:Vec<(RecoveryFrame,MasterTrailer,u64)>=Vec::new();
         while off<self.size {
-            if report.frames.len()>=max_records {report.unscanned_from=Some(off);break;}
+            // pending candidates that end at or before the scan position are final
+            let mut k=0;while k<pending.len(){if pending[k].2<=off{let (f,t,_)=pending.swap_remove(k);emit(f,&t,None)?;}else{k+=1;}}
+            if sum.frames>=max_records {sum.unscanned_from=Some(off);break;}
             if resync {
-                let left=max_resync_work-report.resync_work_bytes;
-                if left<16 {report.unscanned_from=Some(off);break;}
-                report.resync_work_bytes+=16;
+                let left=max_resync_work-sum.resync_work_bytes;
+                if left<16 {sum.unscanned_from=Some(off);break;}
+                sum.resync_work_bytes+=16;
                 match self.prefix_size_at(off) {
-                    Ok(n)=>{if n>max_resync_work-report.resync_work_bytes {report.unscanned_from=Some(off);break;} report.resync_work_bytes+=n;},
+                    Ok(n)=>{if n>max_resync_work-sum.resync_work_bytes {sum.unscanned_from=Some(off);break;} sum.resync_work_bytes+=n;},
                     Err(_)=>{off=off.checked_add(step).ok_or(Error::Overflow)?;continue;}
                 }
             }
@@ -437,23 +457,22 @@ impl<R: Read + Seek> BlobReader<R> {
             match candidate{
                 Ok((b,t))=>{
                     let end=off.checked_add(b.len() as u64).ok_or(Error::Overflow)?;
-                    if off>covered {report.damaged.try_reserve(1).map_err(|_| Error::Overflow)?;report.damaged.push((covered,off));}
+                    if off>covered {sum.damaged.try_reserve(1).map_err(|_| Error::Overflow)?;sum.damaged.push((covered,off));}
                     covered=covered.max(end);
-                    active.retain(|&(_,e)|e>off);
-                    let conflict=!active.is_empty();
-                    for &(i,_) in &active {report.frames[i].overlap_conflict=true;}
-                    let i=report.frames.len();
-                    report.frames.try_reserve(1).map_err(|_| Error::Overflow)?;
-                    report.frames.push(RecoveryFrame{record:IndexRecord{frame_hash:t.hash_payload,physical_offset:off,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal},resync_candidate:resync,overlap_conflict:conflict});
-                    if resync {active.try_reserve(1).map_err(|_| Error::Overflow)?;active.push((i,end));off=off.checked_add(step).ok_or(Error::Overflow)?;} else {off=end;}
+                    let mut conflict=false;
+                    for p in pending.iter_mut(){if p.2>off{p.0.overlap_conflict=true;conflict=true;}}
+                    let f=RecoveryFrame{record:IndexRecord{frame_hash:t.hash_payload,physical_offset:off,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal},resync_candidate:resync,overlap_conflict:conflict};
+                    sum.frames+=1;
+                    if resync {pending.try_reserve(1).map_err(|_| Error::Overflow)?;pending.push((f,t,end));off=off.checked_add(step).ok_or(Error::Overflow)?;} else {emit(f,&t,Some(&b))?;off=end;}
                 },
                 Err(Error::Overflow)=>return Err(Error::Overflow),
                 Err(_)=>{resync=true;off=off.checked_add(step).ok_or(Error::Overflow)?;}
             }
         }
-        let scanned=report.unscanned_from.unwrap_or(self.size).min(self.size);
-        if covered<scanned {report.damaged.try_reserve(1).map_err(|_| Error::Overflow)?;report.damaged.push((covered,scanned));}
-        Ok(report)
+        for (f,t,_) in pending.drain(..){emit(f,&t,None)?;}
+        let scanned=sum.unscanned_from.unwrap_or(self.size).min(self.size);
+        if covered<scanned {sum.damaged.try_reserve(1).map_err(|_| Error::Overflow)?;sum.damaged.push((covered,scanned));}
+        Ok(sum)
     }
 }
 use std::{

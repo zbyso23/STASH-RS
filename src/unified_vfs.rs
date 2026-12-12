@@ -63,6 +63,16 @@ impl UnifiedSnapshot {
             Self::Advanced(s) => s.extents(path),
         }
     }
+    /// Number of live objects.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Baseline(s) => s.list().len(),
+            Self::Advanced(s) => s.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// Live objects under `prefix` in path order, streamed (P3). `f` returns
     /// false to stop.
     pub fn walk(&self, prefix: &str, f: impl FnMut(ObjectInfo) -> io::Result<bool>) -> io::Result<()> {

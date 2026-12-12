@@ -1366,8 +1366,8 @@ impl ProfileWriter{
         let r=&mut self.m.replay;
         r.records=r.records.saturating_add(batches+2);r.extent_records=r.extent_records.saturating_add(n);r.last_seq=s;
         r.max_ver=Some(r.max_ver.map_or(ver,|v|v.max(ver)));r.applied_max.insert(path.to_string(),ver)?;
-        r.metadata_used=r.metadata_used.saturating_add(128*(batches+2)+path.len()*3+64*n);
         r.objects.insert(path,ver,&locv)?;
+        self.bound_index()?;
         Ok(ver)
     }
     /// Commit removal of the current version of `path`.
@@ -1377,6 +1377,14 @@ impl ProfileWriter{
         self.m.preflight(1,0,path)?;self.start()?;
         let s=self.next_seq()?;self.m.record(&mut self.journal,s,"DEL",&format!("{{\"path\":{},\"file_ver\":\"{ver}\"}}",quoted(path)))?;self.journal.sync_all()?;
         let r=&mut self.m.replay;r.records=r.records.saturating_add(1);r.last_seq=s;r.objects.remove(path)?;Ok(())
+    }
+    /// P3: the session's new index records are merged into the index files
+    /// every 65,536 records, so a long session keeps bounded memory.
+    fn bound_index(&mut self)->io::Result<()>{
+        if self.m.blobs.iter().map(|b|b.index.len()).sum::<usize>()<65536{return Ok(());}
+        self.m.publish_index()?;
+        for b in 0..self.m.h.blob_count{let base=load_index(&self.m.g,&self.m.h,&self.m.keys,b,self.m.max,self.m.budget)?;let st=&mut self.m.blobs[b as usize];st.base=base;st.index.clear();}
+        Ok(())
     }
     /// Current version of `path` in this session.
     pub fn version(&self,path:&str)->Option<u64>{self.m.replay.objects.version(path).ok().flatten()}
@@ -1482,6 +1490,120 @@ fn profile_mark_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,m
     let frames:Vec<_>=all.into_iter().enumerate().filter_map(|(i,f)|chosen.contains(&i).then_some(f)).collect();
     Ok((snap,blobs,frames,groups.keys().copied().collect()))
 }
+/// P3d fast Mark for a healthy generation: live extents are resolved through the
+/// manifest object map and the on-disk index (no raw scan), every planned frame
+/// is read and fully verified once (hash, metadata, AEAD, decompression) and its
+/// BLAKE3 digest is kept; the copy compares digests instead of verifying again.
+/// All plan state is in kvtab tables (bounded memory). `None`: something does
+/// not resolve cleanly (missing/damaged frame, incomplete group, unreadable
+/// blob) and the repairing Mark must be used instead.
+struct FastPlan{snap:ProfileSnapshot,plan:crate::kvtab::Table,frames:usize,groups_max:u64,ord_max:BTreeMap<u8,u64>}
+fn profile_mark_fast(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Option<FastPlan>>{
+    let Ok(snap)=ProfileSnapshot::open_under_writer_gate(dir,profile,dek,budget,max_records) else{return Ok(None)};
+    let h=snap.h.clone();let keys=derive_keys(dek,&h.archive_id);
+    let g=dir.join(format!("generation-{:016X}",h.generation_id));
+    let frame_budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
+    let mut readers=Vec::new();
+    for b in 0..h.blob_count{match File::open(g.join(format!("frames/blob-{b:02X}.stash"))).ok().and_then(|f|crate::core::BlobReader::open(f,h.max_frame_size()).ok()){Some(r) if r.header==h=>readers.push(r),_=>return Ok(None)}}
+    let mut plan=crate::kvtab::Table::new(scratch_cfg(budget))?;
+    let key=|b:u8,off:u64|{let mut k=vec![b];k.extend_from_slice(&off.to_be_bytes());k};
+    // verify a frame once; remember (record, digest)
+    let mut add=|plan:&mut crate::kvtab::Table,readers:&mut Vec<crate::core::BlobReader<File>>,b:u8,r:&IndexRecord|->io::Result<bool>{
+        let k=key(b,r.physical_offset);if plan.contains(&k)?{return Ok(true);}
+        let Ok(raw)=readers[b as usize].read_raw_at_bounded(r.physical_offset,h.max_frame_size()) else{return Ok(false)};
+        let Ok(t)=crate::profile_recovery::verify_member(&h,Some(&keys),&raw,frame_budget) else{return Ok(false)};
+        if (t.hash_payload,t.frame_ordinal,t.frame_quanta,t.block_type)!=(r.frame_hash,r.frame_ordinal,r.frame_quanta,r.block_type){return Ok(false);}
+        let mut v=r.encode().map_err(err)?.to_vec();v.extend_from_slice(blake3::hash(&raw).as_bytes());plan.put(&k,&v)?;Ok(true)
+    };
+    for o in snap.objects.iter()?{
+        let (path,ver,locs)=o?;
+        for (b,hash,off,len) in &locs{
+            let cands=snap.indices[*b as usize].candidates(hash)?;
+            let mut pick=None;
+            if cands.len()==1{pick=Some(cands[0].clone());}else{
+                for c in &cands{
+                    let Ok(raw)=readers[*b as usize].read_raw_at_bounded(c.physical_offset,h.max_frame_size()) else{continue};
+                    let entries:Vec<(String,u64,u64,u64)>=if h.encrypted(){let Ok(o)=open_frame(&h,&keys,&raw,frame_budget) else{continue};let m=crate::crypto::SecretBytes::new(o.metadata);decode_entries(&m).map_err(err)?.iter().map(|e|(e.path.to_string(),e.file_ver,e.offset,e.length)).collect()}else{let Ok(p)=parse_plain_frame(&raw,&h) else{continue};p.entries.iter().map(|e|(e.path.to_string(),e.file_ver,e.offset,e.length)).collect()};
+                    if entries.iter().any(|(p,v,o2,l)|*p==path&&*v==ver&&(c.block_type==2&&*l==*len&&*off==0||*o2==*off&&*l==*len)){pick=Some(c.clone());break;}
+                }
+            }
+            let Some(r)=pick else{return Ok(None)};
+            if !add(&mut plan,&mut readers,*b,&r)?{return Ok(None);}
+        }
+    }
+    // parity: every member of every live group (§7.3.1); group fields from frame tails
+    let mut groups_max=0u64;
+    if h.parity_scheme!=0{
+        let mut members=crate::kvtab::Table::new(scratch_cfg(budget))?; // gid|index -> blob|offset|record
+        let mut live=crate::kvtab::Table::new(scratch_cfg(budget))?;    // gid -> k|m
+        for b in 0..h.blob_count{
+            let mut recs=Vec::new();
+            let flush=|recs:&mut Vec<IndexRecord>,readers:&mut Vec<crate::core::BlobReader<File>>,members:&mut crate::kvtab::Table,live:&mut crate::kvtab::Table,plan:&crate::kvtab::Table|->io::Result<bool>{
+                for r in recs.drain(..){
+                    let Ok(raw)=readers[b as usize].read_raw_at_bounded(r.physical_offset,h.max_frame_size()) else{return Ok(false)};
+                    let Ok(t)=decode_frame_tail(&raw).map(|t|t.trailer) else{return Ok(false)};
+                    if t.group_id==0{continue;}
+                    let mut k=t.group_id.to_be_bytes().to_vec();k.push(t.group_index);
+                    let mut v=vec![b];v.extend_from_slice(&r.physical_offset.to_be_bytes());v.extend_from_slice(&r.encode().map_err(err)?);
+                    if members.contains(&k)?{return Ok(false);}members.put(&k,&v)?;
+                    if plan.contains(&key(b,r.physical_offset))?{live.put(&t.group_id.to_be_bytes(),&[t.group_k,t.group_m])?;}
+                }
+                Ok(true)
+            };
+            let mut ok=true;
+            snap.indices[b as usize].for_each_sorted(|r|{recs.push(r);if recs.len()>=4096&&ok{ok=flush(&mut recs,&mut readers,&mut members,&mut live,&plan)?;}Ok(())})?;
+            if ok{ok=flush(&mut recs,&mut readers,&mut members,&mut live,&plan)?;}
+            if !ok{return Ok(None);}
+        }
+        let mut gids=Vec::new();for x in live.iter(&[])?{let (k,v)=x?;gids.push((u32::from_be_bytes(k[..4].try_into().unwrap()),v[0],v[1]));if gids.len()>=4096{for (gid,k,m) in gids.drain(..){if !add_group(&mut plan,&members,&mut readers,gid,k,m,&mut add)?{return Ok(None);}groups_max=groups_max.max(u64::from(gid));}}}
+        for (gid,k,m) in gids{if !add_group(&mut plan,&members,&mut readers,gid,k,m,&mut add)?{return Ok(None);}groups_max=groups_max.max(u64::from(gid));}
+    }
+    let mut frames=0usize;let mut ord_max=BTreeMap::new();
+    for x in plan.iter(&[])?{let (k,v)=x?;frames+=1;let r=IndexRecord::decode(&v[..64],&h).map_err(err)?;let e=ord_max.entry(k[0]).or_insert(0u64);*e=(*e).max(r.frame_ordinal+1);}
+    Ok(Some(FastPlan{snap,plan,frames,groups_max,ord_max}))
+}
+/// Add all k+m members of a live group; false when one is missing or invalid.
+fn add_group(plan:&mut crate::kvtab::Table,members:&crate::kvtab::Table,readers:&mut Vec<crate::core::BlobReader<File>>,gid:u32,k:u8,m:u8,add:&mut dyn FnMut(&mut crate::kvtab::Table,&mut Vec<crate::core::BlobReader<File>>,u8,&IndexRecord)->io::Result<bool>)->io::Result<bool>{
+    let mut n=0usize;
+    for x in members.scan_prefix(&gid.to_be_bytes())?{
+        let (_,v)=x?;let b=v[0];
+        let r=IndexRecord::decode(&v[9..73],&readers[b as usize].header.clone()).map_err(err)?;
+        if !add(plan,readers,b,&r)?{return Ok(false);}n+=1;
+    }
+    Ok(n==usize::from(k)+usize::from(m))
+}
+/// Copy the fast plan (P3d): digests instead of a second verification; each
+/// destination blob and index file is read back whole and its BLAKE3 compared.
+fn copy_fast(h:&Header,g:&Path,source:&Path,plan:&crate::kvtab::Table,budget:usize)->io::Result<u64>{
+    let mut bytes=0u64;
+    for b in 0..h.blob_count{
+        let mut src=crate::core::BlobReader::open(File::open(source.join(format!("frames/blob-{b:02X}.stash")))?,h.max_frame_size()).map_err(err)?;
+        let path=g.join(format!("frames/blob-{b:02X}.stash"));
+        let f=OpenOptions::new().create_new(true).write(true).open(&path)?;
+        let mut w=std::io::BufWriter::with_capacity(1<<20,&f);let mut digest=blake3::Hasher::new();
+        let hb=h.encode().map_err(err)?;w.write_all(&hb)?;digest.update(&hb);
+        let mut idx=crate::kvtab::Table::new(scratch_cfg(budget))?;let mut off=64u64;let mut n=0u64;
+        for x in plan.scan_prefix(&[b])?{
+            let (_,v)=x?;let mut r=IndexRecord::decode(&v[..64],h).map_err(err)?;
+            let raw=src.read_raw_at_bounded(r.physical_offset,h.max_frame_size()).map_err(err)?;
+            if blake3::hash(&raw).as_bytes()[..]!=v[64..96]{return Err(io::Error::new(io::ErrorKind::InvalidData,"source frame changed during compaction"));}
+            w.write_all(&raw)?;digest.update(&raw);
+            r.physical_offset=off;off+=raw.len() as u64;bytes+=raw.len() as u64;n+=1;
+            let mut k=r.frame_hash.to_vec();k.extend_from_slice(&r.physical_offset.to_be_bytes());idx.put(&k,&r.encode().map_err(err)?)?;
+        }
+        w.flush()?;drop(w);f.sync_all()?;drop(f);
+        let want=digest.finalize();
+        if readback(&path)?!=want{return Err(io::Error::new(io::ErrorKind::InvalidData,"destination blob read back differently"));}
+        let ip=g.join(format!("index/blob-{b:02X}.idx"));let f=OpenOptions::new().create_new(true).write(true).open(&ip)?;
+        let mut w=std::io::BufWriter::with_capacity(1<<20,&f);let mut digest=blake3::Hasher::new();
+        let ih=IndexHeader{generation_id:h.generation_id,archive_id:h.archive_id,blob_ordinal:b,hash_id:h.hash_id,record_count:n}.encode().map_err(err)?;w.write_all(&ih)?;digest.update(&ih);
+        for x in idx.iter(&[])?{let (_,v)=x?;w.write_all(&v)?;digest.update(&v);}
+        w.flush()?;drop(w);f.sync_all()?;drop(f);
+        if readback(&ip)?!=digest.finalize(){return Err(io::Error::new(io::ErrorKind::InvalidData,"destination index read back differently"));}
+    }
+    Ok(bytes)
+}
+fn readback(p:&Path)->io::Result<blake3::Hash>{let mut h=blake3::Hasher::new();let mut f=std::io::BufReader::with_capacity(1<<20,File::open(p)?);std::io::copy(&mut f,&mut h)?;Ok(h.finalize())}
 /// Result of the repairing Mark (P2, Go compactor `group`): which source frames
 /// to copy, which reconstructed frames to add, per destination blob.
 use std::collections::BTreeMap;
@@ -1622,18 +1744,49 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
 fn stage_profile_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{stage_profile_release(dir,profile,dek,budget,max_records,&mut |_|Ok(()))}
 fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,release:&mut dyn FnMut(&Path)->io::Result<()>)->io::Result<crate::sweep::StagedGeneration>{
     use crate::sweep as s;
-    let RepairPlan{snap,readers:mut blobs,frames,groups,rebuilt,recomputed,new_ordinals}=profile_mark_repairing(dir,profile,dek,budget,max_records)?;
-    let h=snap.h.clone();let source=dir.join(format!("generation-{:016X}",h.generation_id));let keys=derive_keys(dek,&h.archive_id);
-    let mut lines=0usize;for o in snap.objects.iter()?{let (_,_,ls)=o?;lines=lines.checked_add(s::lines(ls.len())).ok_or_else(bad)?;}if lines>max_records{return Err(bad())}
-    let (dest,g)=s::reserve(dir,&h)?;s::write_alloc(&g,&dest,2,0,lines as u64+1)?;for b in 0..h.blob_count{let a=s::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),&h,3,b)?;let limit=a.reserved_through.max(new_ordinals.get(&b).copied().unwrap_or(0));if frames.iter().any(|f|f.dest_blob==b&&f.record.frame_ordinal>=limit){return Err(bad())}s::write_alloc(&g,&dest,3,b,limit)?;}if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;if groups.iter().any(|id|u64::from(*id)>=a.reserved_through){return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through)?;}s::sync(&g.join("alloc"))?;s::sync(&g)?;
+    // P3d: the fast path for a healthy generation, the repairing Mark otherwise
+    let fast=profile_mark_fast(dir,profile,dek,budget,max_records)?;
+    let repair=if fast.is_none(){Some(profile_mark_repairing(dir,profile,dek,budget,max_records)?)}else{None};
+    let (h,objects)=match(&fast,&repair){(Some(f),_)=>(f.snap.h.clone(),&f.snap.objects),(None,Some(r))=>(r.snap.h.clone(),&r.snap.objects),_=>return Err(bad())};
+    let source=dir.join(format!("generation-{:016X}",h.generation_id));let keys=derive_keys(dek,&h.archive_id);
+    let mut lines=0usize;for o in objects.iter()?{let (_,_,ls)=o?;lines=lines.checked_add(s::lines(ls.len())).ok_or_else(bad)?;}if lines>max_records{return Err(bad())}
+    let (dest,g)=s::reserve(dir,&h)?;s::write_alloc(&g,&dest,2,0,lines as u64+1)?;
+    for b in 0..h.blob_count{
+        let a=s::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),&h,3,b)?;
+        let limit=match(&fast,&repair){(Some(f),_)=>{if f.ord_max.get(&b).copied().unwrap_or(0)>a.reserved_through{return Err(bad())}a.reserved_through}(None,Some(r))=>{let limit=a.reserved_through.max(r.new_ordinals.get(&b).copied().unwrap_or(0));if r.frames.iter().any(|f|f.dest_blob==b&&f.record.frame_ordinal>=limit){return Err(bad())}limit}_=>unreachable!()};
+        s::write_alloc(&g,&dest,3,b,limit)?;
+    }
+    if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;let gmax=match(&fast,&repair){(Some(f),_)=>f.groups_max,(None,Some(r))=>r.groups.iter().map(|g|u64::from(*g)).max().unwrap_or(0),_=>0};if gmax>=a.reserved_through{return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through)?;}
+    s::sync(&g.join("alloc"))?;s::sync(&g)?;
     release(&g)?;
-    let bytes=s::copy_frames_planned(&dest,&g,&mut blobs,&frames,budget as u64,|h,b|crate::profile_recovery::verify_member(h,Some(&keys),b,budget))?;
-    let mut journal=OpenOptions::new().create_new(true).write(true).open(g.join("manifest.jsonl"))?;let mut chain=ManifestChain::new(&h.archive_id,dest.generation_id,"manifest.jsonl").map_err(err)?;let mut seq=1u64;
-    for o in snap.objects.iter()?{let (p,v,ls)=o?;let (p,v)=(&p,&v);let loc:Vec<_>=ls.iter().map(|(b,hash,off,len)|format!("[{b},\"{}\",\"{off}\",\"{len}\"]",hex(hash))).collect();s::manifest_records(p,*v,&loc,|op,fields|{let line=if h.encrypted(){chain.seal_record(&keys,seq,&format!("{op}_ENC"),fields,budget).map_err(err)?}else{format!("{{\"seq\":\"{seq}\",\"op\":\"{op}\",{}\n",&fields[1..]).into_bytes()};if line.len()>budget||line.len()>1048577{return Err(bad())}journal.write_all(&line)?;seq+=1;Ok(())})?;}journal.sync_all()?;s::finish(&g)?;
-    let mut check=ProfileSnapshot::open_generation(dir,Root{generation_id:dest.generation_id,archive_id:dest.archive_id},profile,dek,budget,max_records)?;
-    if !check.objects.same_as(&snap.objects)?{return Err(bad())}
-    for o in check.list(){check.read_range(&o.path,0,o.length,io::sink())?;}
-    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:frames.len()-rebuilt-recomputed,copied_bytes:bytes,rebuilt_frames:rebuilt,recomputed_parity:recomputed})
+    let (bytes,copied,rebuilt,recomputed)=match repair{
+        None=>{let f=fast.as_ref().unwrap();(copy_fast(&dest,&g,&source,&f.plan,budget)?,f.frames,0,0)}
+        Some(r)=>{let RepairPlan{readers:mut blobs,frames,rebuilt,recomputed,..}=r;let n=frames.len();(s::copy_frames_planned(&dest,&g,&mut blobs,&frames,budget as u64,|h,b|crate::profile_recovery::verify_member(h,Some(&keys),b,budget))?,n-rebuilt-recomputed,rebuilt,recomputed)}
+    };
+    let objects=match &fast{Some(f)=>&f.snap.objects,None=>return stage_finish_repair(dir,profile,dek,budget,max_records,&h,&dest,&g,&keys,bytes,copied,rebuilt,recomputed)};
+    write_manifest_and_check(dir,profile,dek,budget,max_records,&h,&dest,&g,&keys,objects)?;
+    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:copied,copied_bytes:bytes,rebuilt_frames:rebuilt,recomputed_parity:recomputed})
+}
+#[allow(clippy::too_many_arguments)]
+fn stage_finish_repair(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,h:&Header,dest:&Header,g:&Path,keys:&crate::crypto::Keys,bytes:u64,copied:usize,rebuilt:usize,recomputed:usize)->io::Result<crate::sweep::StagedGeneration>{
+    // the repairing Mark's manifest source (opened again: the plan was consumed)
+    let src=repair_source(dir,profile,dek,budget,max_records)?;
+    write_manifest_and_check(dir,profile,dek,budget,max_records,h,dest,g,keys,&src.objects)?;
+    Ok(crate::sweep::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:copied,copied_bytes:bytes,rebuilt_frames:rebuilt,recomputed_parity:recomputed})
+}
+/// Destination manifest (same live state, compacted records), then an
+/// independent open of the destination: manifest graph, index structure and the
+/// object map must equal the source's. Frame data was verified when marked and
+/// compared byte for byte (digests) when copied.
+#[allow(clippy::too_many_arguments)]
+fn write_manifest_and_check(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,h:&Header,dest:&Header,g:&Path,keys:&crate::crypto::Keys,objects:&profile_json::ObjectMap)->io::Result<()>{
+    use crate::sweep as s;
+    let mut journal=std::io::BufWriter::with_capacity(1<<20,OpenOptions::new().create_new(true).write(true).open(g.join("manifest.jsonl"))?);let mut chain=ManifestChain::new(&h.archive_id,dest.generation_id,"manifest.jsonl").map_err(err)?;let mut seq=1u64;
+    for o in objects.iter()?{let (p,v,ls)=o?;let loc:Vec<_>=ls.iter().map(|(b,hash,off,len)|format!("[{b},\"{}\",\"{off}\",\"{len}\"]",hex(hash))).collect();s::manifest_records(&p,v,&loc,|op,fields|{let line=if h.encrypted(){chain.seal_record(keys,seq,&format!("{op}_ENC"),fields,budget).map_err(err)?}else{format!("{{\"seq\":\"{seq}\",\"op\":\"{op}\",{}\n",&fields[1..]).into_bytes()};if line.len()>budget||line.len()>1048577{return Err(bad())}journal.write_all(&line)?;seq+=1;Ok(())})?;}
+    let journal=journal.into_inner().map_err(|e|e.into_error())?;journal.sync_all()?;s::finish(g)?;
+    let check=ProfileSnapshot::open_generation(dir,Root{generation_id:dest.generation_id,archive_id:dest.archive_id},profile,dek,budget,max_records)?;
+    if !check.objects.same_as(objects)?{return Err(bad())}
+    Ok(())
 }
 
 /// Offline STANDARD compaction; no concurrent delta window.
