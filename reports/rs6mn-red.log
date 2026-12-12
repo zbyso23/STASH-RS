@@ -1,0 +1,24 @@
+   Compiling stash-zstd v0.1.0 (/tmp/rs/stash-rs/crates/zstd)
+   Compiling stash-aead v0.1.0 (/tmp/rs/stash-rs/crates/aead)
+   Compiling stash-sha-ni v0.1.0 (/tmp/rs/stash-rs/crates/sha-ni)
+   Compiling stash-rs v0.1.0 (/tmp/rs/stash-rs)
+error[E0432]: unresolved import `stash_rs::profiles::ProfileSnapshot`
+ --> tests/rs6mn.rs:2:60
+  |
+2 | use stash_rs::profiles::{create_profile_snapshot, Profile, ProfileSnapshot};
+  |                                                            ^^^^^^^^^^^^^^^ no `ProfileSnapshot` in `profiles`
+
+error[E0432]: unresolved import `stash_rs::unified_vfs`
+ --> tests/rs6mn.rs:3:15
+  |
+3 | use stash_rs::unified_vfs::{UnifiedSnapshot, ArchiveProfile};
+  |               ^^^^^^^^^^^ could not find `unified_vfs` in `stash_rs`
+
+error[E0432]: unresolved import `stash_rs::profile_recovery`
+ --> tests/rs6mn.rs:4:15
+  |
+4 | use stash_rs::profile_recovery::verify_member;
+  |               ^^^^^^^^^^^^^^^^ could not find `profile_recovery` in `stash_rs`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs6mn") due to 3 previous errors

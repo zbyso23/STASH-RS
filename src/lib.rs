@@ -24,3 +24,9 @@ pub mod fast;
 pub mod secure;
 #[cfg(all(feature="crypto-system",feature="zstd-system"))]
 pub mod profiles;
+#[cfg(all(feature="crypto-system",feature="zstd-system"))]
+pub mod unified_vfs;
+#[cfg(all(feature="crypto-system",feature="zstd-system"))]
+pub mod profile_recovery;
+#[cfg(all(feature="crypto-system",feature="zstd-system"))]
+mod profile_packed;

@@ -1,0 +1,12 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs/stash-rs)
+error[E0432]: unresolved imports `stash_rs::profile_recovery::build_profile_group`, `stash_rs::profile_recovery::discover_profile`, `stash_rs::profile_recovery::recover_profile_discovered_staged`
+   --> tests/rs6mn.rs:324:36
+    |
+324 | ...s::{profile_recovery::{build_profile_group,discover_profile,recover_profile_discovered_staged},recovery::DataMember,core::BlobRe...
+    |                           ^^^^^^^^^^^^^^^^^^^ ^^^^^^^^^^^^^^^^ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `recover_profile_discovered_staged` in `profile_recovery`
+    |                           |                   |
+    |                           |                   no `discover_profile` in `profile_recovery`
+    |                           no `build_profile_group` in `profile_recovery`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs6mn") due to 1 previous error

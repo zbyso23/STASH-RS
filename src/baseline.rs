@@ -461,7 +461,7 @@ pub fn list_children(dir:&Path,prefix:&str,budget:u64,max_records:usize)->Result
     let objects=list_objects(dir,budget,max_records)?;
     children_from(objects.iter().map(|o|o.path.as_str()),prefix)
 }
-fn children_from<'a>(paths:impl Iterator<Item=&'a str>,prefix:&str)->Result<Vec<ChildInfo>> {
+pub(crate) fn children_from<'a>(paths:impl Iterator<Item=&'a str>,prefix:&str)->Result<Vec<ChildInfo>> {
     if !prefix.is_empty(){validate_path(prefix.as_bytes())?;}
     let prefix=if prefix.is_empty(){String::new()}else{format!("{prefix}/")};
     let mut children=BTreeSet::new();

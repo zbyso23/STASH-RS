@@ -1,0 +1,25 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs/stash-rs)
+error[E0432]: unresolved import `stash_rs::profiles::create_profile_snapshot_stream`
+  --> tests/rs6mn.rs:46:6
+   |
+46 |  use stash_rs::profiles::create_profile_snapshot_stream;
+   |      ^^^^^^^^^^^^^^^^^^^^------------------------------
+   |                          |
+   |                          no `create_profile_snapshot_stream` in `profiles`
+   |
+help: a similar name exists in the module
+   |
+46 -  use stash_rs::profiles::create_profile_snapshot_stream;
+46 +  use stash_rs::profiles::create_profile_snapshot;
+   |
+
+error[E0432]: unresolved import `stash_rs::profile_recovery::recover_profile_group`
+  --> tests/rs6mn.rs:59:17
+   |
+59 |  use stash_rs::{profile_recovery::recover_profile_group,parity::canonical_shard_wire,wire::*};
+   |                 ^^^^^^^^^^^^^^^^^^---------------------
+   |                                   |
+   |                                   no `recover_profile_group` in `profile_recovery`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs6mn") due to 2 previous errors

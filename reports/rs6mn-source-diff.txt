@@ -1,0 +1,36 @@
+Base: STASH-RS_RS6I-6J_20261204183858.zip
+SHA256: 852ad8d943931a71f92a26d746ce5ab2df5e5d6b600c5afa9b33b57c72646d78
+Removed: []
+Modified:
+README.md
+docs/ROADMAP.md
+src/baseline.rs
+src/core.rs
+src/fast.rs
+src/lib.rs
+src/profiles.rs
+src/recovery.rs
+Added:
+reports/rs6mn-budget-green.log
+reports/rs6mn-budget-red.log
+reports/rs6mn-debug.log
+reports/rs6mn-disk-green.log
+reports/rs6mn-disk-red.log
+reports/rs6mn-fast.log
+reports/rs6mn-final-debug.log
+reports/rs6mn-final-release.log
+reports/rs6mn-final-scalar-debug.log
+reports/rs6mn-final-scalar-release.log
+reports/rs6mn-green.log
+reports/rs6mn-green2.log
+reports/rs6mn-packed-green.log
+reports/rs6mn-packed-red.log
+reports/rs6mn-red.log
+reports/rs6mn-red2.log
+reports/rs6mn-release.log
+reports/rs6mn-targeted-final.log
+src/profile_packed.rs
+src/profile_recovery.rs
+src/unified_vfs.rs
+tests/rs6mn.rs
+All original tests unchanged.

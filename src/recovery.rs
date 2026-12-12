@@ -167,6 +167,12 @@ pub fn discover<R: Read + Seek>(
     max_records: usize,
     work: u64,
 ) -> Result<Discovery> {
+    let h=&readers.first().ok_or(Error::Invalid)?.1.header;
+    if h.hash_id!=2||h.codec_id!=0||h.encrypted(){return Err(Error::Unsupported)}
+    discover_with(readers,max_records,work,|h,b|Ok(core::verify_store(b,h)?.trailer))
+}
+/// Shared discovery; the verifier must check the complete stored frame.
+pub(crate) fn discover_with<R:Read+Seek>(readers:&mut [(u8,BlobReader<R>)],max_records:usize,work:u64,mut verify:impl FnMut(&Header,&[u8])->Result<MasterTrailer>)->Result<Discovery>{
     let h = readers.first().ok_or(Error::Invalid)?.1.header.clone();
     let mut seen = BTreeSet::new();
     let mut left = max_records;
@@ -179,12 +185,12 @@ pub fn discover<R: Read + Seek>(
         if *blob >= h.blob_count || !seen.insert(*blob) || r.header != h {
             return Err(Error::Invalid);
         }
-        let scan = r.scan_recovery(left, remaining)?;
+        let scan = r.scan_recovery_with(left, remaining,&mut verify)?;
         left -= scan.frames.len();
         remaining -= scan.resync_work_bytes;
         for f in &scan.frames {
-            let bytes = r.read_at(f.record.physical_offset)?;
-            let t = core::verify_store(&bytes, &h)?.trailer;
+            let bytes = r.read_raw_at_bounded(f.record.physical_offset,h.max_frame_size())?;
+            let t = verify(&h,&bytes)?;
             if t.group_id == 0 {
                 continue;
             }
@@ -418,6 +424,10 @@ pub fn recover_discovered_staged<R: Read + Seek>(
     h: &Header, g: &DiscoveredGroup, readers: &mut [(u8, BlobReader<R>)],
     scratch_dir: &std::path::Path, stripe: usize, budget: usize,
 ) -> Result<Vec<StagedFrame>> {
+    recover_discovered_staged_with(h,g,readers,scratch_dir,stripe,budget,1,|h,b|Ok(core::verify_store(b,h)?.trailer))
+}
+#[cfg(unix)]
+pub(crate) fn recover_discovered_staged_with<R:Read+Seek>(h:&Header,g:&DiscoveredGroup,readers:&mut[(u8,BlobReader<R>)],scratch_dir:&std::path::Path,stripe:usize,budget:usize,frame_multiplier:usize,mut verify:impl FnMut(&Header,&[u8])->Result<MasterTrailer>)->Result<Vec<StagedFrame>>{
     use std::io::{SeekFrom, Write};
     h.validate()?;
     h.check_quanta(g.quanta)?;
@@ -425,7 +435,7 @@ pub fn recover_discovered_staged<R: Read + Seek>(
     if g.conflict || g.id == 0 || g.k > h.parity_k as usize || g.m != h.parity_m as usize || g.members.len() != g.k + g.m {return Err(Error::Invalid);}
     let size = usize::try_from(u64::from(g.quanta)*QUANTUM).map_err(|_| Error::Overflow)?;
     let len = usize::try_from(parity_shard_len(g.quanta)?).map_err(|_| Error::Overflow)?;
-    if size.checked_add(len).ok_or(Error::Overflow)? > budget || stripe == 0 || stripe.checked_mul(g.k+1).ok_or(Error::Overflow)? > budget {return Err(Error::Overflow);}
+    if size.checked_mul(frame_multiplier).and_then(|n|n.checked_add(len)).ok_or(Error::Overflow)? > budget || stripe == 0 || stripe.checked_mul(g.k+1).ok_or(Error::Overflow)? > budget {return Err(Error::Overflow);}
     let mut inputs = Vec::new();
     let mut missing = BTreeMap::new();
     for (i,loc) in g.members.iter().enumerate() {
@@ -433,13 +443,13 @@ pub fn recover_discovered_staged<R: Read + Seek>(
             let r = readers.iter_mut().find(|(b,_)| *b == loc.blob).ok_or(Error::Invalid)?;
             if &r.1.header != h {return Err(Error::Invalid);}
             // Avoid reading an unexpectedly large frame under this group's budget.
-            let f = r.1.read_at_bounded(loc.offset, size as u64)?;
-            let p = core::verify_store(&f,h)?;
-            let t = p.trailer;
+            let f = r.1.read_raw_at_bounded(loc.offset, size as u64)?;
+            let t = verify(h,&f)?;
             if t.group_id != g.id || t.frame_quanta != g.quanta || t.group_index as usize != i || t.group_k as usize != g.k || t.group_m as usize != g.m {return Err(Error::Invalid);}
             let mut s = scratch(scratch_dir)?;
-            if i < g.k {s.write_all(&parity::canonical_shard(&f,h,len)?).map_err(|_| Error::Invalid)?;}
-            else {s.write_all(p.payload).map_err(|_| Error::Invalid)?;}
+            if (t.block_type==1)!=(i>=g.k){return Err(Error::Invalid);}
+            if i < g.k {s.write_all(&parity::canonical_shard_wire(&f,h,len)?).map_err(|_| Error::Invalid)?;}
+            else {s.write_all(f.get(16..16+len).ok_or(Error::Invalid)?).map_err(|_| Error::Invalid)?;}
             inputs.push((i,s));
         } else if i < g.k {missing.insert(i,scratch(scratch_dir)?);}
     }
@@ -452,9 +462,9 @@ pub fn recover_discovered_staged<R: Read + Seek>(
     for (i,mut s) in missing {
         s.seek(SeekFrom::Start(0)).map_err(|_|Error::Invalid)?;
         let mut shard = vec![0;len];s.read_exact(&mut shard).map_err(|_|Error::Truncated)?;
-        let frame = parity::restore_frame(&shard,h,g.quanta,size)?;
-        let t = core::verify_store(&frame,h)?.trailer;
-        if t.group_id != g.id || t.group_index as usize != i || t.group_k as usize != g.k || t.group_m as usize != g.m {return Err(Error::Invalid);}
+        let frame = parity::restore_frame_wire(&shard,h,g.quanta,size)?;
+        let t = verify(h,&frame)?;
+        if t.group_id != g.id || t.frame_quanta!=g.quanta || t.block_type==1 || t.group_index as usize != i || t.group_k as usize != g.k || t.group_m as usize != g.m {return Err(Error::Invalid);}
         let mut f = scratch(scratch_dir)?;
         f.write_all(&frame).and_then(|_|f.seek(SeekFrom::Start(0))).map_err(|_|Error::Invalid)?;
         result.push(StagedFrame{index:i,frame:f,unverified_provenance:true});

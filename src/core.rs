@@ -325,6 +325,12 @@ impl<R: Read + Seek> BlobReader<R> {
         self.read_at_bounded(offset, self.budget)
     }
     pub(crate) fn read_at_bounded(&mut self, offset: u64, budget: u64) -> Result<Vec<u8>> {
+        let b=self.read_raw_at_bounded(offset,budget)?;
+        verify_store(&b,&self.header)?;
+        Ok(b)
+    }
+    /// Internal bounded physical read. Callers must fully verify before using bytes.
+    pub(crate) fn read_raw_at_bounded(&mut self, offset: u64, budget: u64) -> Result<Vec<u8>> {
         if !on_frame_grid(offset) {
             return Err(Error::Invalid);
         }
@@ -349,7 +355,6 @@ impl<R: Read + Seek> BlobReader<R> {
         self.reader
             .read_exact(&mut b[16..])
             .map_err(|_| Error::Truncated)?;
-        verify_store(&b, &self.header)?;
         Ok(b)
     }
 }
@@ -408,6 +413,11 @@ impl<R: Read + Seek> BlobReader<R> {
     pub fn scan_recovery(&mut self,max_records:usize,max_resync_work:u64)->Result<RecoveryScan>{
         let h=&self.header;
         if h.hash_id!=2 || h.codec_id!=0 || h.encrypted() {return Err(Error::Unsupported);}
+        self.scan_recovery_with(max_records,max_resync_work,|h,b|Ok(verify_store(b,h)?.trailer))
+    }
+    /// Shared recovery scanner, with profile-specific full verification.
+    pub(crate) fn scan_recovery_with(&mut self,max_records:usize,max_resync_work:u64,mut verify:impl FnMut(&Header,&[u8])->Result<MasterTrailer>)->Result<RecoveryScan>{
+        let h=&self.header;
         let mut report=RecoveryScan{frames:Vec::new(),damaged:Vec::new(),unscanned_from:None,resync_work_bytes:0};
         let step=if h.mode==1 {h.max_frame_size()} else {QUANTUM};
         let mut off=64u64; let mut covered=off; let mut resync=false;
@@ -423,9 +433,9 @@ impl<R: Read + Seek> BlobReader<R> {
                     Err(_)=>{off=off.checked_add(step).ok_or(Error::Overflow)?;continue;}
                 }
             }
-            match self.read_at(off){
-                Ok(b)=>{
-                    let t=decode_frame_tail(&b)?.trailer;
+            let candidate=self.read_raw_at_bounded(off,self.budget).and_then(|b|{let t=verify(&self.header,&b)?;Ok((b,t))});
+            match candidate{
+                Ok((b,t))=>{
                     let end=off.checked_add(b.len() as u64).ok_or(Error::Overflow)?;
                     if off>covered {report.damaged.try_reserve(1).map_err(|_| Error::Overflow)?;report.damaged.push((covered,off));}
                     covered=covered.max(end);

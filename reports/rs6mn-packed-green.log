@@ -1,0 +1,16 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.19s
+     Running tests/rs6mn.rs (target/debug/build/stash-rs/4970c2af7cb4f959/out/rs6mn-4970c2af7cb4f959)
+
+running 8 tests
+test fast_group_recovery_and_limits ... ok
+test baseline_unified ... ok
+test secure_group_recovery ... ok
+test profile_member_gate ... ok
+test writer_rejects_unreadable_metadata_budget ... ok
+test packed_snapshot_and_range ... ok
+test ranges_and_inventory ... ok
+test stream_create_and_reject_wrong_length ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+

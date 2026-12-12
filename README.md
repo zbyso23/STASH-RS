@@ -72,3 +72,18 @@ SHA-256 uses the supplied optimized scalar and optional native x86-64 SHA-NI imp
 
 ### RS.6I–J fresh profile subset
 Enable `crypto-system,zstd-system` to use `profiles::{create_profile_snapshot,extract_profile,Profile}`. Fresh single-blob DATA snapshots only (FAST or SECURE); indexed extraction returns an owned byte vector. The supplied key is used for SECURE; use a random 256-bit DEK in real deployments. Do not use this as a production encrypted archive system yet. See roadmap for limitations. Benchmark: `bash tools/rs6-minibench.sh`.
+
+### RS.6M–6N checkpoint (branch from RS.6I–6J)
+
+With `crypto-system,zstd-system`, `unified_vfs::UnifiedSnapshot` offers common
+read-only stat/list/children/read_range methods. Use
+`profiles::create_profile_snapshot_stream` for exact-length fresh streams and
+`profiles::create_profile_packed_snapshot` for explicit small-object packing.
+`profile_recovery` provides profile-aware group construction, verification,
+raw discovery, reconstruction and Unix disk staging. Low-level SECURE group
+construction requires caller-reserved nonce identifiers; it is not a durable
+archive writer. See `docs/ROADMAP.md` for limits and merge requirements.
+
+**Important:** this checkpoint is based on the last released RS.6I–6J ZIP,
+not the unavailable unpublished RS.6K–6L working tree. Merge carefully; it
+must not replace any surviving authenticated transaction/append changes.
