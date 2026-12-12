@@ -1,0 +1,69 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+ --> tests/wire_frame_gate.rs:8:11
+  |
+8 |     let d=parse_plain_frame(DATA,&h).unwrap();
+  |           ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:11:11
+   |
+11 |     let p=parse_plain_frame(PACKED,&h).unwrap(); assert_eq!(p.logical_length,13); assert_eq!(p.entries.len(),3);
+   |           ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:12:16
+   |
+12 |     assert_eq!(parse_plain_frame(include_bytes!("vectors/data_zero_length_frame.bin"),&h).unwrap().payload.len(),0);
+   |                ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:17:38
+   |
+17 |     for n in 0..DATA.len() { assert!(parse_plain_frame(&DATA[..n],&h).is_err()); }
+   |                                      ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:18:47
+   |
+18 |     let mut b=DATA.to_vec(); b[0]^=1; assert!(parse_plain_frame(&b,&h).is_err());
+   |                                               ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:19:41
+   |
+19 |     b=DATA.to_vec(); b[5016]=1; assert!(parse_plain_frame(&b,&h).is_err());
+   |                                         ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:20:56
+   |
+20 |     b=DATA.to_vec(); let n=b.len(); b[n-1]^=1; assert!(parse_plain_frame(&b,&h).is_err());
+   |                                                        ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:21:83
+   |
+21 |     b=DATA.to_vec(); b[..16].copy_from_slice(&encode_prefix(1).unwrap()); assert!(parse_plain_frame(&b,&h).is_err());
+   |                                                                                   ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:24:86
+   |
+24 |     b=DATA.to_vec(); b[n-replacement.len()..].copy_from_slice(&replacement); assert!(parse_plain_frame(&b,&h).is_err());
+   |                                                                                      ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:29:22
+   |
+29 |     assert!(matches!(parse_plain_frame(include_bytes!("vectors/enc_data_store_frame.bin"),&h),Err(Error::Unsupported)));
+   |                      ^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parse_plain_frame` in this scope
+  --> tests/wire_frame_gate.rs:41:20
+   |
+41 |         assert_eq!(parse_plain_frame(&b,&h).is_ok(),pad>=112);
+   |                    ^^^^^^^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "wire_frame_gate") due to 11 previous errors

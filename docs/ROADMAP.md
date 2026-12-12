@@ -34,3 +34,9 @@
 - Go corpus checks accept/reject and canonical bytes or values, not exact error class. Rust checks logical range overflow and empty DATA placement early, per specification; isolated Go trailer validation does not include those early checks.
 - Wire golden JSON is labeled R10 + Erratum E1; additional original frame and seal fixtures supplement coverage. Encrypted golden tests validate only opaque envelope geometry and CRC, not AEAD/key correctness.
 - CRC32C remains bitwise; performance optimization deferred. Index readers/durability, 64 MiB production memory policy, payload hash/object identity and complete frame parsing deferred to later phases.
+
+## RS.1F follow-up — structural frame gate
+- New borrowed `parse_plain_frame` API integrates prefix, exact physical length, reverse tail CRC, header agreement, zero padding, entry decoding and placement. Rejects encrypted DATA/PACKED rather than treating ciphertext as plaintext. PARITY is structurally supported, not reconstructed.
+- Added four tests, including all 8192 strict truncations of a golden DATA frame, metadata mutation with valid recalculated CRC, prefix disagreement, encrypted rejection and parity padding 111/112/113 bytes. RED compile failure observed; GREEN 4/4; full debug/release 34/34. Live Go regression regenerated all previous corpora with Go 1.23.2 and bundled x/text 0.16.0, unchanged. No new Go differential cases for integrated gate.
+- Strict nonzero-padding rejection is an intentional implementation choice consistent with SPEC recommendation. No payload hash verification, object identity, decompression or full streaming memory policy yet. Exact Go dependencies and WIRE-001 remain open.
+- RS.2 planning correction: BASELINE uses SHA-256 (hash_id 2), STORE; BLAKE3 is for FAST, not necessary for BASELINE (SPEC §§5, 6.5).

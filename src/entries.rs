@@ -122,3 +122,48 @@ pub fn validate_entry_placement(
         _ => Err(Error::Invalid),
     }
 }
+
+/// Structurally checked plaintext frame. Payload bytes are NOT hash-verified,
+/// decompressed or authenticated. This is a borrowed, in-memory wire API;
+/// streaming resource limits and object identity belong to the archive layer.
+#[derive(Debug)]
+pub struct PlainWireFrame<'a> {
+    pub trailer: crate::wire::MasterTrailer,
+    pub payload: &'a [u8],
+    pub entries: Vec<Entry<'a>>,
+    pub logical_length: u64,
+}
+/// Validate prefix, physical size, outer CRC, context, zero padding and entries
+/// as one operation. Encrypted DATA/PACKED cannot enter the plaintext parser.
+pub fn parse_plain_frame<'a>(
+    frame: &'a [u8],
+    h: &crate::wire::Header,
+) -> Result<PlainWireFrame<'a>> {
+    use crate::wire::{decode_frame_tail, decode_prefix, layout, QUANTUM};
+    let q = decode_prefix(frame, h)?;
+    if frame.len() as u64 != u64::from(q) * QUANTUM {
+        return Err(Error::Invalid);
+    }
+    let tail = decode_frame_tail(frame)?;
+    tail.validate_context(h, q)?;
+    if h.encrypted() && tail.trailer.block_type != 1 {
+        return Err(Error::Unsupported);
+    }
+    let l = layout(q, u64::from(tail.trailer.data_len), tail.body.len() as u64)?;
+    if tail.trailer.group_id != 0 && tail.trailer.block_type != 1 && l.padding_len < 112 {
+        return Err(Error::Invalid);
+    }
+    let payload_end = usize::try_from(l.payload_end).map_err(|_| Error::Overflow)?;
+    let pre_start = usize::try_from(l.pretrailer_start).map_err(|_| Error::Overflow)?;
+    if frame[payload_end..pre_start].iter().any(|&b| b != 0) {
+        return Err(Error::Invalid);
+    }
+    let entries = decode_entries(&tail.body[..tail.body.len() - 4])?;
+    let logical_length = validate_entry_placement(&entries, &tail.trailer, h)?;
+    Ok(PlainWireFrame {
+        trailer: tail.trailer,
+        payload: &frame[16..payload_end],
+        entries,
+        logical_length,
+    })
+}

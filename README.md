@@ -27,3 +27,6 @@ export RUSTDOCFLAGS="--sysroot /path/to/rust"
 
 ## Scope
 Header, geometry, prefix, trailer, reverse tail parser, outer CRC, plaintext entry lists, canonical Unicode paths, root, allocator-state and index codecs. Context validation covers frame geometry, group fields, basic placement and bounded index counts. Opaque encrypted tails can be checked for structure and CRC, not authenticated. No complete archive read/write, payload hash validation, compression, AEAD, durable allocation, manifest, recovery, or complete index reader yet. See roadmap and spec coverage. No format changes; original Go ZIP untouched.
+
+### RS.1F follow-up
+`wire::parse_plain_frame` performs integrated structural validation of an already buffered plaintext frame. Returned payload is borrowed and **not cryptographically verified**. See `docs/ROADMAP.md` and `reports/RS1F-followup-*.log`. RS.2 will add payload hashing and streaming I/O.
