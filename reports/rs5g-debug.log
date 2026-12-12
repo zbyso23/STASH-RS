@@ -1,0 +1,247 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.23s
+     Running unittests src/lib.rs (target/debug/build/stash-rs/50e220bfb7b918e9/out/stash_rs-50e220bfb7b918e9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/archive_core.rs (target/debug/build/stash-rs/62b533b777733eca/out/archive_core-62b533b777733eca)
+
+running 9 tests
+test golden ... ok
+test blob_bounds ... ok
+test invalid_object_identity_and_torn_blob ... ok
+test baseline_snapshot ... ok
+test manifest_and_reconstruction ... ok
+test manifest_negative_and_policy ... ok
+test go_sha_differential ... ok
+test sha_vectors ... ok
+test incremental_hash ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/archive_hardening.rs (target/debug/build/stash-rs/54c431e1da1b64fd/out/archive_hardening-54c431e1da1b64fd)
+
+running 11 tests
+test append_damaged_tail_never_truncates ... ok
+test committed_manifest_torn_tail_and_packed ... ok
+test fixed_frame_metadata_must_fit ... ok
+test clean_append_and_allocator_rollback ... ok
+test packed_golden_writer ... ok
+test recovery_grid_budget_and_provenance ... ok
+test append_fault_after_durable_frames_skips_version ... ok
+test streaming_failure_unpublished ... ok
+test multiblob_snapshot_append_and_header_consistency ... ok
+test crc32c_table_against_bitwise_reference ... ok
+test streaming_snapshot ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/archive_tail_repair.rs (target/debug/build/stash-rs/ec949c0a991242b4/out/archive_tail_repair-ec949c0a991242b4)
+
+running 2 tests
+test corruption_or_writer_lock_never_changes_manifest ... ok
+test repair_only_proven_manifest_tail_then_append ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/context_differential.rs (target/debug/build/stash-rs/3d0c8c4d3e3512be/out/context_differential-3d0c8c4d3e3512be)
+
+running 3 tests
+test go_geometry_trailer_tail_context ... ok
+test go_and_independent_unicode_path_entries ... ok
+test unicode_every_scalar_go_and_spec ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.58s
+
+     Running tests/differential.rs (target/debug/build/stash-rs/5932107db579adea/out/differential-5932107db579adea)
+
+running 1 test
+test go_wire_corpus ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/foundation.rs (target/debug/build/stash-rs/7af12b8d042ca4ef/out/foundation-7af12b8d042ca4ef)
+
+running 6 tests
+test every_truncation_rejected ... ok
+test every_prefix_single_bit_corruption_rejected ... ok
+test all_path_lengths_round_trip ... ok
+test geometry_boundaries ... ok
+test exhaustive_two_byte_leb128 ... ok
+test deterministic_parser_smoke ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/golden.rs (target/debug/build/stash-rs/edf1ab407d3baf26/out/golden-edf1ab407d3baf26)
+
+running 2 tests
+test invalid ... ok
+test golden ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/primitives.rs (target/debug/build/stash-rs/5295ea203bf704ef/out/primitives-5295ea203bf704ef)
+
+running 4 tests
+test checked_boundaries ... ok
+test all_encoder_inputs ... ok
+test go_primitive_corpus ... ok
+test incremental_crc ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/record_differential.rs (target/debug/build/stash-rs/9a7fe58dcf6dc08c/out/record_differential-9a7fe58dcf6dc08c)
+
+running 1 test
+test go_record_corpus ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+
+     Running tests/rs4_transactions.rs (target/debug/build/stash-rs/e8e775ae3870de58/out/rs4_transactions-e8e775ae3870de58)
+
+running 6 tests
+test commit_visibility ... ok
+test duplicate_extent_sequence_ignored ... ok
+test delete_is_logical ... ok
+test cold_start_aborts_before_append ... ok
+test unknown_or_reused_transaction_rejected ... ok
+test ignored_transactions ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/rs4b_writer_vfs.rs (target/debug/build/stash-rs/200826c29f565001/out/rs4b_writer_vfs-200826c29f565001)
+
+running 8 tests
+test delete_record_budget_fails_before_mutation ... ok
+test incomplete_input_does_not_publish_transaction ... ok
+test transaction_abort_before_commit ... ok
+test vfs_children_and_range ... ok
+test transaction_record_budget_fails_before_mutation ... ok
+test transaction_batches_and_extract ... ok
+test vfs_range_crosses_extents ... ok
+test vfs_snapshot_is_stable_across_append_delete ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/rs4c_graph.rs (target/debug/build/stash-rs/d11f2ef1e9ee6d6b/out/rs4c_graph-d11f2ef1e9ee6d6b)
+
+running 4 tests
+test graph_read_and_write_refusal ... ok
+test linked_symlink_is_rejected ... ok
+test graph_interleaved_and_no_cross_file_transaction ... ok
+test graph_integrity_and_seq ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/rs5_disaster.rs (target/debug/build/stash-rs/e17705a254af2690/out/rs5_disaster-e17705a254af2690)
+
+running 7 tests
+test conflicting_members_rejected ... ok
+test salvage_observed_bytes ... ok
+test stripe_reconstruction ... ok
+test versions_not_live_state ... ok
+test damaged_member_and_budget ... ok
+test durable_parity_snapshot ... ok
+test group_writer_and_blob_loss ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/rs5_hardening.rs (target/debug/build/stash-rs/d88ce82e0e3478ef/out/rs5_hardening-d88ce82e0e3478ef)
+
+running 2 tests
+test reject_inconsistent_surviving_shards ... ok
+test parity_snapshot_multiframe ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/rs5_parity.rs (target/debug/build/stash-rs/af72e5f9b55dfb7a/out/rs5_parity-af72e5f9b55dfb7a)
+
+running 4 tests
+test limits ... ok
+test golden_matrix ... ok
+test golden_groups ... ok
+test golden_codes ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.64s
+
+     Running tests/sha_backend.rs (target/debug/build/stash-rs/e90075d2cbe4d9ea/out/sha_backend-e90075d2cbe4d9ea)
+
+running 2 tests
+test backend_selection ... ok
+test backend_equivalence ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/structured_golden.rs (target/debug/build/stash-rs/f685b56b434ab7e6/out/structured_golden-f685b56b434ab7e6)
+
+running 2 tests
+test structured_fixed_vectors ... ok
+test structured_frame_tail_vectors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_context_bounds.rs (target/debug/build/stash-rs/aca21e38fe341c94/out/wire_context_bounds-aca21e38fe341c94)
+
+running 2 tests
+test index_count_and_identity ... ok
+test placement_and_allocator_context ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_entries.rs (target/debug/build/stash-rs/08bffd482b735d99/out/wire_entries-08bffd482b735d99)
+
+running 2 tests
+test entry_codec_exact_and_bounded ... ok
+test canonical_paths_independent_vectors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_frame_gate.rs (target/debug/build/stash-rs/40e7e9fb0ec5fa88/out/wire_frame_gate-40e7e9fb0ec5fa88)
+
+running 4 tests
+test encryption_is_not_plaintext ... ok
+test parity_padding_boundary ... ok
+test plaintext_golden_gate ... ok
+test structural_gate_rejects_bad_inputs ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_fuzz.rs (target/debug/build/stash-rs/760607876a6fdaf4/out/wire_fuzz-760607876a6fdaf4)
+
+running 3 tests
+test every_crc_bound_root_and_allocator_bit ... ok
+test max_entry_count_and_path_boundaries ... ok
+test arbitrary_and_seeded_decoder_fuzz ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/wire_geometry.rs (target/debug/build/stash-rs/39d9b6f52839dd99/out/wire_geometry-39d9b6f52839dd99)
+
+running 1 test
+test header_identity_and_bounds ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_records.rs (target/debug/build/stash-rs/d9271ddbf7264710/out/wire_records-d9271ddbf7264710)
+
+running 2 tests
+test records_golden ... ok
+test crc_bound_records ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_tail.rs (target/debug/build/stash-rs/754ca61093a1de94/out/wire_tail-754ca61093a1de94)
+
+running 1 test
+test trailer_golden_and_validation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples/minibench.rs (target/debug/build/stash-rs/b33996bf50e5e99c/out/minibench-b33996bf50e5e99c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

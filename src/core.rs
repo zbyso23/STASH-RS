@@ -770,13 +770,32 @@ pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],bud
     h.validate().map_err(invalid)?;
     if h.parity_scheme==0||h.hash_id!=2||h.codec_id!=0||h.encrypted()||objects.is_empty(){return Err(invalid(Error::Unsupported));}
     let k=h.parity_k as usize;let m=h.parity_m as usize;
-    let groups=objects.len().div_ceil(k);
-    if groups>256 || (k+m).div_ceil(h.blob_count as usize)>m{return Err(invalid(Error::Invalid));}
+    if (k+m).div_ceil(h.blob_count as usize)>m{return Err(invalid(Error::Invalid));}
     let q=h.max_frame_quanta;let size=usize::try_from(h.max_frame_size()).map_err(|_|invalid(Error::Overflow))?;
     let shard=usize::try_from(parity_shard_len(q).map_err(invalid)?).map_err(|_|invalid(Error::Overflow))?;
-    if (size+shard).checked_mul(k+m).ok_or_else(||invalid(Error::Overflow))?>budget{return Err(invalid(Error::Overflow));}
+    if size.checked_add(shard).and_then(|v|v.checked_mul(k+m)).ok_or_else(||invalid(Error::Overflow))?>budget{return Err(invalid(Error::Overflow));}
     let mut paths=std::collections::BTreeSet::new();
-    for (p,b) in objects {validate_path(p.as_bytes()).map_err(invalid)?;if !paths.insert(*p){return Err(invalid(Error::Invalid));}let body=encode_entries(&[Entry{path:p,offset:0,length:b.len() as u64,file_ver:1}]).map_err(invalid)?;if b.len().checked_add(body.len()+232).ok_or_else(||invalid(Error::Overflow))?>size{return Err(invalid(Error::Overflow));}}
+    let mut parts=Vec::new();
+    for (i,(p,b)) in objects.iter().enumerate() {
+        validate_path(p.as_bytes()).map_err(invalid)?;
+        if !paths.insert(*p){return Err(invalid(Error::Invalid));}
+        let ver=i as u64+1;
+        let body=encode_entries(&[Entry{path:p,offset:0,length:0,file_ver:ver}]).map_err(invalid)?;
+        let cap=size.checked_sub(body.len()+232).ok_or_else(||invalid(Error::Overflow))?;
+        let chunk=cap/4096*4096;
+        if b.len()>cap && chunk==0{return Err(invalid(Error::Overflow));}
+        let mut off=0;
+        let mut count=0;
+        loop {
+            let n=if b.len()-off<=cap{b.len()-off}else{chunk};
+            if parts.len()>=1_000_000 || count>=4096{return Err(invalid(Error::Overflow));}
+            parts.push(DataMember{path:p,file_ver:ver,offset:off as u64,ordinal:0,payload:&b[off..off+n]});
+            count+=1;off+=n;if off==b.len(){break;}
+        }
+    }
+    let groups=parts.len().div_ceil(k);
+    if groups>=u32::MAX as usize{return Err(invalid(Error::Overflow));}
+    let mut locations=vec![String::new();objects.len()];
     fs::create_dir(dir)?;
     let g=dir.join("generation-0000000000000000");fs::create_dir(dir.join("alloc"))?;fs::create_dir(&g)?;
     for d in ["alloc","frames","index","submanifests"]{fs::create_dir(g.join(d))?;}
@@ -787,17 +806,18 @@ pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],bud
     let mut blobs=Vec::new();let hb=h.encode().map_err(invalid)?;
     for i in 0..h.blob_count{let mut b=OpenOptions::new().write(true).create_new(true).open(g.join(format!("frames/blob-{i:02X}.stash")))?;b.write_all(&hb)?;blobs.push(b);}
     let mut manifest=OpenOptions::new().write(true).create_new(true).open(g.join("manifest.jsonl"))?;
-    let mut ord=0u64;let mut ver=1u64;
-    for (gi,chunk) in objects.chunks(k).enumerate(){
-        let members:Vec<_>=chunk.iter().map(|(p,b)|{let d=DataMember{path:p,file_ver:ver,offset:0,ordinal:ord,payload:b};ver+=1;ord+=1;d}).collect();
+    let mut ord=0u64;
+    for (gi,chunk) in parts.chunks_mut(k).enumerate(){
+        for d in chunk.iter_mut(){d.ordinal=ord;ord+=1;}
         let parity_ord:Vec<_>=(ord..ord+m as u64).collect();ord+=m as u64;
-        let built=build_data_group(&h,gi as u32+1,q,&members,&parity_ord,budget).map_err(invalid)?;
+        let built=build_data_group(&h,gi as u32+1,q,chunk,&parity_ord,budget).map_err(invalid)?;
         for (f,&b) in built.frames.iter().zip(&built.blobs){blobs[b as usize].write_all(f)?;}
-        for b in &blobs{b.sync_all()?;}sync_dir(&g.join("frames"))?;
-        for (i,d) in members.iter().enumerate(){let v=d.file_ver;writeln!(manifest,"{{\"seq\":\"{v}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{v}\",\"loc\":[[{},\"{}\",\"0\",\"{}\"]]}}",json_string(d.path),built.blobs[i],hex(&sha256(d.payload)),d.payload.len())?;}
-        manifest.sync_all()?;
+        for (i,d) in chunk.iter().enumerate(){let loc=&mut locations[d.file_ver as usize-1];if !loc.is_empty(){loc.push(',');}loc.push_str(&format!("[{},\"{}\",\"{}\",\"{}\"]",built.blobs[i],hex(&sha256(d.payload)),d.offset,d.payload.len()));}
     }
-    for i in 0..h.blob_count{let mut r=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash")))?,h.max_frame_size()).map_err(invalid)?;let records=r.scan_index(objects.len()+groups*m).map_err(invalid)?;let mut idx=OpenOptions::new().write(true).create_new(true).open(g.join(format!("index/blob-{i:02X}.idx")))?;idx.write_all(&IndexHeader{generation_id:0,archive_id:h.archive_id,blob_ordinal:i,hash_id:2,record_count:records.len() as u64}.encode().map_err(invalid)?)?;for r in records{idx.write_all(&r.encode().map_err(invalid)?)?;}idx.sync_all()?;}
+    for b in &blobs{b.sync_all()?;}sync_dir(&g.join("frames"))?;
+    for (i,((path,_),loc)) in objects.iter().zip(&locations).enumerate(){let v=i+1;let line=format!("{{\"seq\":\"{v}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{v}\",\"loc\":[{loc}]}}\n",json_string(path));if line.len()>1048576{return Err(invalid(Error::Overflow));}manifest.write_all(line.as_bytes())?;}
+    manifest.sync_all()?;
+    for i in 0..h.blob_count{let mut r=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash")))?,h.max_frame_size()).map_err(invalid)?;let records=r.scan_index(parts.len()+groups*m).map_err(invalid)?;let mut idx=OpenOptions::new().write(true).create_new(true).open(g.join(format!("index/blob-{i:02X}.idx")))?;idx.write_all(&IndexHeader{generation_id:0,archive_id:h.archive_id,blob_ordinal:i,hash_id:2,record_count:records.len() as u64}.encode().map_err(invalid)?)?;for r in records{idx.write_all(&r.encode().map_err(invalid)?)?;}idx.sync_all()?;}
     for d in ["alloc","frames","index","submanifests"]{sync_dir(&g.join(d))?;}sync_dir(&g)?;sync_dir(dir)?;
     durable_new(&dir.join("root.tmp"),&Root{generation_id:0,archive_id:h.archive_id}.encode())?;fs::rename(dir.join("root.tmp"),dir.join("root.current"))?;sync_dir(dir)?;
     if let Some(parent)=dir.parent(){sync_dir(if parent.as_os_str().is_empty(){Path::new(".")}else{parent})?;}Ok(())

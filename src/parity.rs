@@ -142,9 +142,6 @@ impl Code {
             return Err(Error::Invalid);
         }
         check_budget(len, n - have.len(), budget)?;
-        if have.len() == n {
-            return Ok(());
-        }
         let use_rows = &have[..self.k];
         let inv = invert(
             &use_rows
@@ -156,6 +153,16 @@ impl Code {
             .iter()
             .map(|&i| shards[i].as_ref().unwrap().as_slice())
             .collect();
+        // A valid individual hash does not establish membership in a codeword.
+        // Check all redundant survivors before mutating any missing shard.
+        for &i in &have[self.k..] {
+            let row = product(&self.matrix[i], &inv);
+            let actual = shards[i].as_ref().unwrap();
+            for j in 0..len {
+                let expected = row.iter().zip(&src).fold(0, |v, (&c, b)| v ^ mul(c, b[j]));
+                if actual[j] != expected { return Err(Error::Invalid); }
+            }
+        }
         let recovered: Vec<_> = shards
             .iter()
             .enumerate()

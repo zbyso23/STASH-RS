@@ -1,0 +1,10 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.72s
+     Running tests/rs5_hardening.rs (target/debug/build/stash-rs/d88ce82e0e3478ef/out/rs5_hardening-d88ce82e0e3478ef)
+
+running 2 tests
+test reject_inconsistent_surviving_shards ... ok
+test parity_snapshot_multiframe ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
