@@ -57,3 +57,6 @@ SHA-256 uses the supplied optimized scalar and optional native x86-64 SHA-NI imp
 - `baseline::VfsSnapshot::open(dir, frame_budget, max_records)` captures a logical snapshot during a quiescent open. `generation_id()`, `manifest_length()`, `stat(path)`, `list()`, `children(prefix)`, `read_range(path, offset, length, writer)` use that snapshot, not subsequent manifest changes. Drop/reopen for refresh. Not a FUSE mount or reader lease. Callers must discard partial output on error.
 - `baseline::list_children` and `baseline::extract_range` are one-shot helpers.
 - Read-only linked manifests are merged in global sequence order using streaming SHA-256 verification and one lookahead line per active cursor. Writer operations still reject LINK_MANIFEST graphs. Limits and unresolved conformance items are in `docs/ROADMAP.md`.
+
+### RS.5 parity core
+`parity::Code` implements XOR and systematic Reed–Solomon; `parity::recover_group` reconstructs verified missing DATA/PACKED frames without modifying inputs. See `docs/RS5.md` for limits and golden-vector discrepancy. Run `bash tools/rs5-go.sh /path/to/STASH-master.zip` for isolated original Go parity comparison.

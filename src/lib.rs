@@ -11,3 +11,5 @@ mod entries;
 mod unicode15_tables;
 pub mod core;
 pub mod baseline;
+
+pub mod parity;

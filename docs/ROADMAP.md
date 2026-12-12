@@ -78,3 +78,9 @@ Current regression: 43 tests passed in debug and 43 in release; 0 defined doctes
 | RS.4F | Local regression passed | 76 tests each in default debug/release and no-default-features debug/release; no defined doctests; original test files retained; no new Go differential corpus |
 
 Remaining: full graph writer and linked cold-start aborts, durable cross-process reader leases, coherent opening during concurrent writer/compaction, global RAM budget including replay state, complete allocation rollback checks for all write paths, automatic transaction selection for oversized simple ADD/fresh snapshots, failure during physical manifest write (explicit repair/cold-start needed), torn blob repair, full Go cross-archive conformance. Graph reader trusts immutable linked files and a quiescent trusted archive tree; symlink checks are not a defense against concurrent adversarial directory replacement. The 128 active cursor cap may reject a legal large graph with a resource error. File/directory name collisions are exposed as two distinct logical entries, not resolved for FUSE. No atomic rename implemented. SHA-256 unchanged from previous release.
+
+## RS.5 checkpoint — parity core (partial)
+- RS.5A XOR/GF(256)/systematic RS: local golden PASS; isolated Go oracle PASS.
+- RS.5B canonical shard and byte reconstruction: PASS on six groups, strict rejection of invalid zero-length nonzero-offset golden member.
+- RS.5C verified group recovery in memory: PASS on five conforming groups, no blob mutation.
+- RS.5D–F open: parity writer, raw multi-blob discovery, object/version reconstruction without manifest, stripe memory budget, compaction repair and full interoperability. Existing RS.2–4 caveats unchanged.

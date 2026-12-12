@@ -1,0 +1,47 @@
+   Compiling stash-sha-ni v0.1.0 (/tmp/rs5/stash-rs/crates/sha-ni)
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+    Finished `release` profile [optimized] target(s) in 3.15s
+     Running tests/rs5_parity.rs (target/release/build/stash-rs/ebedc28eb17c1036/out/rs5_parity-ebedc28eb17c1036)
+
+running 4 tests
+test limits ... ok
+test golden_matrix ... ok
+test golden_groups ... FAILED
+test golden_codes ... ok
+
+failures:
+
+---- golden_groups stdout ----
+
+thread 'golden_groups' (15838) panicked at tests/rs5_parity.rs:7:623:
+called `Result::unwrap()` on an `Err` value: Invalid
+stack backtrace:
+   0:     0x56353e58d171 - <<std[487760b4f280168c]::sys::backtrace::BacktraceLock>::print::DisplayBacktrace as core[dae7ea8d17805511]::fmt::Display>::fmt
+   1:     0x56353e5a183a - core[dae7ea8d17805511]::fmt::write
+   2:     0x56353e59138c - <alloc[446d15fa658b091b]::vec::Vec<u8> as core[dae7ea8d17805511]::io::write::Write>::write_fmt
+   3:     0x56353e5695e6 - std[487760b4f280168c]::panicking::default_hook::{closure#0}
+   4:     0x56353e585809 - std[487760b4f280168c]::panicking::default_hook
+   5:     0x56353e512c20 - test[b4d16315c834bd4f]::test_main_inner::{closure#0}
+   6:     0x56353e5859c2 - std[487760b4f280168c]::panicking::panic_with_hook
+   7:     0x56353e569692 - std[487760b4f280168c]::panicking::panic_handler::{closure#0}
+   8:     0x56353e5623a9 - std[487760b4f280168c]::sys::backtrace::__rust_end_short_backtrace::<std[487760b4f280168c]::panicking::panic_handler::{closure#0}, !>
+   9:     0x56353e56a29d - __rustc[488137f9e312a25f]::rust_begin_unwind
+  10:     0x56353e5a1f6c - core[dae7ea8d17805511]::panicking::panic_fmt
+  11:     0x56353e5a1d42 - core[dae7ea8d17805511]::result::unwrap_failed
+  12:     0x56353e50421d - <rs5_parity[44bc94b043d41b50]::golden_groups::{closure#0} as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+  13:     0x56353e50606b - test[b4d16315c834bd4f]::__rust_begin_short_backtrace::<core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>, fn() -> core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>>
+  14:     0x56353e513245 - test[b4d16315c834bd4f]::run_test::{closure#0}
+  15:     0x56353e50cb34 - std[487760b4f280168c]::sys::backtrace::__rust_begin_short_backtrace::<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>
+  16:     0x56353e5162d2 - <std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1} as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+  17:     0x56353e58c9cf - <std[487760b4f280168c]::sys::thread::unix::Thread>::new::thread_start
+  18:     0x7fba217deb7b - <unknown>
+  19:     0x7fba2185c7f8 - <unknown>
+  20:                0x0 - <unknown>
+
+
+failures:
+    golden_groups
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+error: test failed, to rerun pass `--test rs5_parity`
