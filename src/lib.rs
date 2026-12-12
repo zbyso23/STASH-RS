@@ -13,3 +13,4 @@ pub mod core;
 pub mod baseline;
 
 pub mod parity;
+pub mod recovery;

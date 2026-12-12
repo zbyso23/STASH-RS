@@ -358,7 +358,7 @@ fn open_blobs(dir:&Path,budget:u64)->Result<(Root,std::path::PathBuf,Vec<BlobRea
     let blob=BlobReader::open(File::open(g.join("frames/blob-00.stash")).map_err(|_|Error::Truncated)?,budget)?;
     let h=&blob.header;
     if h.archive_id!=root.archive_id || h.generation_id!=root.generation_id{return Err(Error::Invalid);}
-    if h.mode!=0||h.hash_id!=2||h.codec_id!=0||h.parity_scheme!=0||h.encrypted(){return Err(Error::Unsupported);}
+    if h.hash_id!=2||h.codec_id!=0||h.encrypted(){return Err(Error::Unsupported);}
     let h=h.clone();let mut blobs=vec![blob];
     for i in 1..h.blob_count{let b=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash"))).map_err(|_|Error::Truncated)?,budget)?;if b.header!=h{return Err(Error::Invalid);}blobs.push(b);}
     Ok((root,g,blobs))
@@ -411,7 +411,7 @@ fn extract_impl(dir:&Path,path:&str,budget:u64,max_records:usize,mut out:impl Wr
 pub(crate) struct AppendInspection {pub header:Header,pub generation:std::path::PathBuf,pub last_seq:u64,pub max_ver:Option<u64>,pub next_ordinals:Vec<u64>,pub records:usize,pub manifest_records:usize,pub extent_records:usize,pub open:Vec<String>,pub live:BTreeMap<String,u64>}
 pub(crate) fn inspect_append(dir:&Path,budget:u64,max_records:usize)->Result<AppendInspection>{
     let (root,g,mut blobs)=open_blobs(dir,budget)?;
-    if root.generation_id!=0{return Err(Error::Unsupported);}
+    if root.generation_id!=0 || blobs[0].header.parity_scheme!=0 || blobs[0].header.mode!=0{return Err(Error::Unsupported);}
     let indices=scan_blobs(&mut blobs,max_records)?;
     let state=replay(BufReader::new(File::open(g.join("manifest.jsonl")).map_err(|_|Error::Truncated)?),max_records,false,|path,v|{for l in &v.loc{let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())})?;
     let mut max_ver=state.max_ver;let mut next_ordinals=Vec::new();let mut records=0;
@@ -426,6 +426,7 @@ pub(crate) fn inspect_append(dir:&Path,budget:u64,max_records:usize)->Result<App
 /// Verify every committed ADD against intact blobs before returning the safe manifest boundary.
 pub(crate) fn inspect_manifest_tail(dir:&Path,budget:u64,max_records:usize)->Result<(std::path::PathBuf,u64)> {
     let (_,g,mut blobs)=open_blobs(dir,budget)?;
+    if blobs[0].header.parity_scheme!=0 || blobs[0].header.mode!=0{return Err(Error::Unsupported);}
     let indices=scan_blobs(&mut blobs,max_records)?;
     let path=g.join("manifest.jsonl");
     let state=replay(BufReader::new(File::open(&path).map_err(|_|Error::Truncated)?),max_records,true,|path,v| {

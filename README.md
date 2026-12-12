@@ -60,3 +60,6 @@ SHA-256 uses the supplied optimized scalar and optional native x86-64 SHA-NI imp
 
 ### RS.5 parity core
 `parity::Code` implements XOR and systematic Reed–Solomon; `parity::recover_group` reconstructs verified missing DATA/PACKED frames without modifying inputs. See `docs/RS5.md` for limits and golden-vector discrepancy. Run `bash tools/rs5-go.sh /path/to/STASH-master.zip` for isolated original Go parity comparison.
+
+### RS.5D–5F experimental recovery
+`core::create_parity_snapshot` creates a fresh single-frame-per-object STORE parity archive. `recovery::discover` inventories parity groups from supplied blobs, `recover_discovered` reconstructs missing DATA frames in memory, and `inventory_versions` / `salvage_version` report/export observed bytes of explicit versions (not committed/live or guaranteed complete). `parity::Code::reconstruct_stripes` provides bounded stripe arithmetic for verified canonical input streams. See `docs/RS5.md` for limits and provenance rules.

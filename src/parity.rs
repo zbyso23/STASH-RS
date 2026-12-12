@@ -330,3 +330,68 @@ pub fn recover_group(
     }
     Ok(result)
 }
+
+impl Code {
+    /// Reconstruct absent canonical shards in bounded stripes. Inputs must be
+    /// independently verified, stable, and positioned at their start. Output
+    /// is staging only: callers must validate whole reconstructed frames before
+    /// publication. An I/O error can leave partial staging output.
+    pub fn reconstruct_stripes<R: std::io::Read + std::io::Seek>(
+        &self,
+        inputs: &mut [(usize, R)],
+        len: u64,
+        stripe: usize,
+        budget: usize,
+        mut emit: impl FnMut(usize, u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        use std::io::SeekFrom;
+        let n = self.k + self.m;
+        if inputs.len() < self.k || inputs.len() > n || stripe == 0 {
+            return Err(Error::Invalid);
+        }
+        check_budget(stripe, self.k + 1, budget)?;
+        let mut present = [false; 256];
+        for (i, r) in inputs.iter_mut() {
+            if *i >= n || present[*i] {
+                return Err(Error::Invalid);
+            }
+            present[*i] = true;
+            if r.seek(SeekFrom::End(0)).map_err(|_| Error::Truncated)? != len {
+                return Err(Error::Invalid);
+            }
+            r.seek(SeekFrom::Start(0)).map_err(|_| Error::Truncated)?;
+        }
+        let inv = invert(
+            &inputs[..self.k]
+                .iter()
+                .map(|(i, _)| self.matrix[*i].clone())
+                .collect::<Vec<_>>(),
+        )?;
+        let rows: Vec<_> = (0..n)
+            .filter(|&i| !present[i])
+            .map(|i| (i, product(&self.matrix[i], &inv)))
+            .collect();
+        let mut buf = vec![vec![0; stripe]; self.k];
+        let mut out = vec![0; stripe];
+        let mut off = 0;
+        while off < len {
+            let take = (len - off).min(stripe as u64) as usize;
+            for ((_, r), b) in inputs.iter_mut().zip(&mut buf) {
+                r.read_exact(&mut b[..take]).map_err(|_| Error::Truncated)?;
+            }
+            for (i, row) in &rows {
+                out[..take].fill(0);
+                for (&c, b) in row.iter().zip(&buf) {
+                    if c != 0 {
+                        for (d, &v) in out[..take].iter_mut().zip(&b[..take]) {
+                            *d ^= mul(c, v);
+                        }
+                    }
+                }
+                emit(*i, off, &out[..take])?;
+            }
+            off += take as u64;
+        }
+        Ok(())
+    }
+}

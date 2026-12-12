@@ -1,0 +1,34 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+error[E0432]: unresolved import `stash_rs::recovery`
+ --> tests/rs5_disaster.rs:1:27
+  |
+1 | use stash_rs::{parity::*, recovery::*, wire::*};
+  |                           ^^^^^^^^ could not find `recovery` in `stash_rs`
+
+error[E0599]: no method named `reconstruct_stripes` found for struct `stash_rs::parity::Code` in the current scope
+   --> tests/rs5_disaster.rs:8:347
+    |
+  8 | ...all[4].clone()))];let mut output=vec![Vec::new();5];c.reconstruct_stripes(&mut inputs,101,7,28,|i,off,b|{assert_eq!(off,output[i...
+    |                                                          ^^^^^^^^^^^^^^^^^^^
+    |
+help: there is a method `reconstruct` with a similar name, but with different arguments
+   --> src/parity.rs:127:5
+    |
+127 |     pub fn reconstruct(&self, shards: &mut [Option<Vec<u8>>], budget: usize) -> Result<()> {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `reconstruct_stripes` found for struct `stash_rs::parity::Code` in the current scope
+   --> tests/rs5_disaster.rs:8:543
+    |
+  8 | ...put[1],all[1]);assert_eq!(output[2],all[2]);assert!(c.reconstruct_stripes(&mut inputs,101,7,27,|_,_,_|Ok(())).is_err());}
+    |                                                          ^^^^^^^^^^^^^^^^^^^
+    |
+help: there is a method `reconstruct` with a similar name, but with different arguments
+   --> src/parity.rs:127:5
+    |
+127 |     pub fn reconstruct(&self, shards: &mut [Option<Vec<u8>>], budget: usize) -> Result<()> {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Some errors have detailed explanations: E0432, E0599.
+For more information about an error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs5_disaster") due to 3 previous errors

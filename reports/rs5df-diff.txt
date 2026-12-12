@@ -1,0 +1,8 @@
+stash-rs/README.md
+stash-rs/docs/ROADMAP.md
+stash-rs/docs/RS5.md
+stash-rs/src/baseline.rs
+stash-rs/src/core.rs
+stash-rs/src/lib.rs
+stash-rs/src/parity.rs
+No missing original files; prior tests unchanged.

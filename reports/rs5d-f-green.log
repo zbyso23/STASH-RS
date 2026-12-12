@@ -1,0 +1,12 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.39s
+     Running tests/rs5_disaster.rs (target/debug/build/stash-rs/e17705a254af2690/out/rs5_disaster-e17705a254af2690)
+
+running 4 tests
+test stripe_reconstruction ... ok
+test conflicting_members_rejected ... ok
+test versions_not_live_state ... ok
+test group_writer_and_blob_loss ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

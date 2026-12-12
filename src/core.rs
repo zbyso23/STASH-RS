@@ -400,13 +400,13 @@ impl<R: Read + Seek> BlobReader<R> {
         frame_end(offset,q,self.size)?;
         Ok(u64::from(q)*QUANTUM)
     }
-    /// Read-only recovery inventory (§11.2.1), VARIABLE plaintext SHA-256/STORE,
-    /// no parity. After a fault probe every grid position, including the inside
+    /// Read-only recovery inventory (§11.2.1), plaintext SHA-256/STORE. After a fault probe every grid position, including the inside
     /// of valid candidates. Never claim these bytes are committed objects.
     pub fn scan_recovery(&mut self,max_records:usize,max_resync_work:u64)->Result<RecoveryScan>{
         let h=&self.header;
-        if h.mode!=0 || h.hash_id!=2 || h.codec_id!=0 || h.encrypted() || h.parity_scheme!=0 {return Err(Error::Unsupported);}
+        if h.hash_id!=2 || h.codec_id!=0 || h.encrypted() {return Err(Error::Unsupported);}
         let mut report=RecoveryScan{frames:Vec::new(),damaged:Vec::new(),unscanned_from:None,resync_work_bytes:0};
+        let step=if h.mode==1 {h.max_frame_size()} else {QUANTUM};
         let mut off=64u64; let mut covered=off; let mut resync=false;
         let mut active:Vec<(usize,u64)>=Vec::new();
         while off<self.size {
@@ -417,7 +417,7 @@ impl<R: Read + Seek> BlobReader<R> {
                 report.resync_work_bytes+=16;
                 match self.prefix_size_at(off) {
                     Ok(n)=>{if n>max_resync_work-report.resync_work_bytes {report.unscanned_from=Some(off);break;} report.resync_work_bytes+=n;},
-                    Err(_)=>{off=off.checked_add(QUANTUM).ok_or(Error::Overflow)?;continue;}
+                    Err(_)=>{off=off.checked_add(step).ok_or(Error::Overflow)?;continue;}
                 }
             }
             match self.read_at(off){
@@ -432,10 +432,10 @@ impl<R: Read + Seek> BlobReader<R> {
                     let i=report.frames.len();
                     report.frames.try_reserve(1).map_err(|_| Error::Overflow)?;
                     report.frames.push(RecoveryFrame{record:IndexRecord{frame_hash:t.hash_payload,physical_offset:off,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal},resync_candidate:resync,overlap_conflict:conflict});
-                    if resync {active.try_reserve(1).map_err(|_| Error::Overflow)?;active.push((i,end));off=off.checked_add(QUANTUM).ok_or(Error::Overflow)?;} else {off=end;}
+                    if resync {active.try_reserve(1).map_err(|_| Error::Overflow)?;active.push((i,end));off=off.checked_add(step).ok_or(Error::Overflow)?;} else {off=end;}
                 },
                 Err(Error::Overflow)=>return Err(Error::Overflow),
-                Err(_)=>{resync=true;off=off.checked_add(QUANTUM).ok_or(Error::Overflow)?;}
+                Err(_)=>{resync=true;off=off.checked_add(step).ok_or(Error::Overflow)?;}
             }
         }
         let scanned=report.unscanned_from.unwrap_or(self.size).min(self.size);
@@ -759,4 +759,46 @@ pub fn delete_object(dir:&Path,path:&str,budget:u64,max_records:usize)->io::Resu
  let seq=inspected.last_seq.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
  let mut f=OpenOptions::new().append(true).open(inspected.generation.join("manifest.jsonl"))?;
  writeln!(f,"{{\"seq\":\"{seq}\",\"op\":\"DEL\",\"path\":{},\"file_ver\":\"{ver}\"}}",json_string(path))?;f.sync_all()?;Ok(())
+}
+
+/// Fresh parity-protected snapshot, one DATA frame per object. Whole-object
+/// inputs are borrowed; group buffers are bounded, metadata separately limited.
+/// No append support. Reject configurations unable to tolerate one blob loss.
+pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],budget:usize)->io::Result<()> {
+    use crate::recovery::{build_data_group,DataMember};
+    h.generation_id=0;File::open("/dev/urandom")?.read_exact(&mut h.archive_id)?;
+    h.validate().map_err(invalid)?;
+    if h.parity_scheme==0||h.hash_id!=2||h.codec_id!=0||h.encrypted()||objects.is_empty(){return Err(invalid(Error::Unsupported));}
+    let k=h.parity_k as usize;let m=h.parity_m as usize;
+    let groups=objects.len().div_ceil(k);
+    if groups>256 || (k+m).div_ceil(h.blob_count as usize)>m{return Err(invalid(Error::Invalid));}
+    let q=h.max_frame_quanta;let size=usize::try_from(h.max_frame_size()).map_err(|_|invalid(Error::Overflow))?;
+    let shard=usize::try_from(parity_shard_len(q).map_err(invalid)?).map_err(|_|invalid(Error::Overflow))?;
+    if (size+shard).checked_mul(k+m).ok_or_else(||invalid(Error::Overflow))?>budget{return Err(invalid(Error::Overflow));}
+    let mut paths=std::collections::BTreeSet::new();
+    for (p,b) in objects {validate_path(p.as_bytes()).map_err(invalid)?;if !paths.insert(*p){return Err(invalid(Error::Invalid));}let body=encode_entries(&[Entry{path:p,offset:0,length:b.len() as u64,file_ver:1}]).map_err(invalid)?;if b.len().checked_add(body.len()+232).ok_or_else(||invalid(Error::Overflow))?>size{return Err(invalid(Error::Overflow));}}
+    fs::create_dir(dir)?;
+    let g=dir.join("generation-0000000000000000");fs::create_dir(dir.join("alloc"))?;fs::create_dir(&g)?;
+    for d in ["alloc","frames","index","submanifests"]{fs::create_dir(g.join(d))?;}
+    for (p,kind,limit) in [(dir.join("alloc/generation.alloc"),0,1),(dir.join("alloc/filever.alloc"),1,objects.len() as u64+1),(g.join("alloc/groups.alloc"),4,groups as u64+1)]{
+        durable_new(&p,&AllocState{kind,blob_ordinal:0,generation_id:0,reserved_through:limit,archive_id:h.archive_id}.encode().map_err(invalid)?)?;
+    }
+    sync_dir(&dir.join("alloc"))?;sync_dir(&g.join("alloc"))?;sync_dir(&g)?;sync_dir(dir)?;
+    let mut blobs=Vec::new();let hb=h.encode().map_err(invalid)?;
+    for i in 0..h.blob_count{let mut b=OpenOptions::new().write(true).create_new(true).open(g.join(format!("frames/blob-{i:02X}.stash")))?;b.write_all(&hb)?;blobs.push(b);}
+    let mut manifest=OpenOptions::new().write(true).create_new(true).open(g.join("manifest.jsonl"))?;
+    let mut ord=0u64;let mut ver=1u64;
+    for (gi,chunk) in objects.chunks(k).enumerate(){
+        let members:Vec<_>=chunk.iter().map(|(p,b)|{let d=DataMember{path:p,file_ver:ver,offset:0,ordinal:ord,payload:b};ver+=1;ord+=1;d}).collect();
+        let parity_ord:Vec<_>=(ord..ord+m as u64).collect();ord+=m as u64;
+        let built=build_data_group(&h,gi as u32+1,q,&members,&parity_ord,budget).map_err(invalid)?;
+        for (f,&b) in built.frames.iter().zip(&built.blobs){blobs[b as usize].write_all(f)?;}
+        for b in &blobs{b.sync_all()?;}sync_dir(&g.join("frames"))?;
+        for (i,d) in members.iter().enumerate(){let v=d.file_ver;writeln!(manifest,"{{\"seq\":\"{v}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{v}\",\"loc\":[[{},\"{}\",\"0\",\"{}\"]]}}",json_string(d.path),built.blobs[i],hex(&sha256(d.payload)),d.payload.len())?;}
+        manifest.sync_all()?;
+    }
+    for i in 0..h.blob_count{let mut r=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash")))?,h.max_frame_size()).map_err(invalid)?;let records=r.scan_index(objects.len()+groups*m).map_err(invalid)?;let mut idx=OpenOptions::new().write(true).create_new(true).open(g.join(format!("index/blob-{i:02X}.idx")))?;idx.write_all(&IndexHeader{generation_id:0,archive_id:h.archive_id,blob_ordinal:i,hash_id:2,record_count:records.len() as u64}.encode().map_err(invalid)?)?;for r in records{idx.write_all(&r.encode().map_err(invalid)?)?;}idx.sync_all()?;}
+    for d in ["alloc","frames","index","submanifests"]{sync_dir(&g.join(d))?;}sync_dir(&g)?;sync_dir(dir)?;
+    durable_new(&dir.join("root.tmp"),&Root{generation_id:0,archive_id:h.archive_id}.encode())?;fs::rename(dir.join("root.tmp"),dir.join("root.current"))?;sync_dir(dir)?;
+    if let Some(parent)=dir.parent(){sync_dir(if parent.as_os_str().is_empty(){Path::new(".")}else{parent})?;}Ok(())
 }

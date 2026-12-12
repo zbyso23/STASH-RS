@@ -1,0 +1,15 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+error[E0425]: cannot find function `salvage_version` in this scope
+ --> tests/rs5_disaster.rs:9:147
+  |
+9 | ...00000).unwrap();let mut out=Vec::new();let v=salvage_version(&h,g.frames.iter().map(|f|(f.as_slice(),true)),"a",3,10,&mut out).unw...
+  |                                                 ^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `salvage_version` in this scope
+ --> tests/rs5_disaster.rs:9:347
+  |
+9 | ...wn_committed);let mut out=Vec::new();assert!(salvage_version(&h,[(&g.frames[0][..],false),(&g.frames[0][..],false)],"a",1,10,&mut ...
+  |                                                 ^^^^^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs5_disaster") due to 2 previous errors

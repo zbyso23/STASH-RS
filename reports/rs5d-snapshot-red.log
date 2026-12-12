@@ -1,0 +1,20 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+error[E0425]: cannot find function `create_parity_snapshot` in module `stash_rs::core`
+   --> tests/rs5_disaster.rs:11:274
+    |
+ 11 | ...[..]),("d",&b""[..])];stash_rs::core::create_parity_snapshot(&dir,h,&objects,100000).unwrap();let g=dir.join("generation-0000000...
+    |                                          ^^^^^^^^^^^^^^^^^^^^^^ not found in `stash_rs::core`
+    |
+note: similarly named function `create_snapshot` defined here
+   --> src/core.rs:520:1
+    |
+520 | pub fn create_snapshot(dir: &Path, max_quanta: u32, objects: &[(&str, &[u8])]) -> io::Result<()> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+ 11 - #[test] fn durable_parity_snapshot(){use std::fs;let dir=std::env::temp_dir().join(format!("stash-rs5-{}",std::process::id()));let _=fs::remove_dir_all(&dir);let h=header(0);let objects=[("a",&b"abc"[..]),("b",&b"def"[..]),("c",&b"ghi"[..]),("d",&b""[..])];stash_rs::core::create_parity_snapshot(&dir,h,&objects,100000).unwrap();let g=dir.join("generation-0000000000000000");let a=AllocState::decode(&fs::read(g.join("alloc/groups.alloc")).unwrap()).unwrap();assert_eq!(a.reserved_through,3);let mut out=Vec::new();stash_rs::baseline::extract(&dir,"b",8192,100,&mut out).unwrap();assert_eq!(out,b"def");assert!(stash_rs::core::delete_object(&dir,"b",8192,100).is_err());fs::remove_file(g.join("manifest.jsonl")).unwrap();fs::remove_file(g.join("frames/blob-00.stash")).unwrap();let mut readers:Vec<_>=(1..3).map(|i|(i,stash_rs::core::BlobReader::open(fs::File::open(g.join(format!("frames/blob-{i:02X}.stash"))).unwrap(),8192).unwrap())).collect();let inv=discover(&mut readers,100,100000).unwrap();assert_eq!(inv.groups.len(),2);let h=readers[0].1.header.clone();let restored=recover_discovered(&h,&inv.groups[&1],&mut readers,100000).unwrap();assert!(restored[0].is_some());fs::remove_dir_all(dir).unwrap();}
+ 11 + #[test] fn durable_parity_snapshot(){use std::fs;let dir=std::env::temp_dir().join(format!("stash-rs5-{}",std::process::id()));let _=fs::remove_dir_all(&dir);let h=header(0);let objects=[("a",&b"abc"[..]),("b",&b"def"[..]),("c",&b"ghi"[..]),("d",&b""[..])];stash_rs::core::create_snapshot(&dir,h,&objects,100000).unwrap();let g=dir.join("generation-0000000000000000");let a=AllocState::decode(&fs::read(g.join("alloc/groups.alloc")).unwrap()).unwrap();assert_eq!(a.reserved_through,3);let mut out=Vec::new();stash_rs::baseline::extract(&dir,"b",8192,100,&mut out).unwrap();assert_eq!(out,b"def");assert!(stash_rs::core::delete_object(&dir,"b",8192,100).is_err());fs::remove_file(g.join("manifest.jsonl")).unwrap();fs::remove_file(g.join("frames/blob-00.stash")).unwrap();let mut readers:Vec<_>=(1..3).map(|i|(i,stash_rs::core::BlobReader::open(fs::File::open(g.join(format!("frames/blob-{i:02X}.stash"))).unwrap(),8192).unwrap())).collect();let inv=discover(&mut readers,100,100000).unwrap();assert_eq!(inv.groups.len(),2);let h=readers[0].1.header.clone();let restored=recover_discovered(&h,&inv.groups[&1],&mut readers,100000).unwrap();assert!(restored[0].is_some());fs::remove_dir_all(dir).unwrap();}
+    |
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs5_disaster") due to 1 previous error
