@@ -1,0 +1,40 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs1bf)
+error[E0433]: cannot find type `MasterTrailer` in this scope
+ --> tests/wire_tail.rs:4:69
+  |
+4 |  let b=include_bytes!("vectors/sentinel_master_trailer.bin"); let t=MasterTrailer::decode(b).unwrap(); assert_eq!(&t.encode().unwrap(...
+  |                                                                     ^^^^^^^^^^^^^ use of undeclared type `MasterTrailer`
+
+error[E0425]: cannot find function `decode_tail` in this scope
+ --> tests/wire_tail.rs:5:79
+  |
+5 |  let frame=include_bytes!("vectors/xor_k1_m1_min_parity_frame.bin"); let tail=decode_tail(frame,4096).unwrap(); assert_eq!(tail.body....
+  |                                                                               ^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `tail_len` in this scope
+ --> tests/wire_tail.rs:6:13
+  |
+6 |  assert_eq!(tail_len(&frame[3996..],4096),Ok(108)); assert_eq!(decode_tail(&frame[3988..],4096).unwrap(),tail);
+  |             ^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `decode_tail` in this scope
+ --> tests/wire_tail.rs:6:64
+  |
+6 |  assert_eq!(tail_len(&frame[3996..],4096),Ok(108)); assert_eq!(decode_tail(&frame[3988..],4096).unwrap(),tail);
+  |                                                                ^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `decode_tail` in this scope
+ --> tests/wire_tail.rs:9:78
+  |
+9 |  for i in 3988..4096 {for bit in 0..8 {let mut f=*frame;f[i]^=1<<bit;assert!(decode_tail(&f,4096).is_err(),"{i}:{bit}");}}
+  |                                                                              ^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `decode_tail` in this scope
+  --> tests/wire_tail.rs:10:27
+   |
+10 |  for n in 0..108 {assert!(decode_tail(&frame[4096-n..],4096).is_err());}
+   |                           ^^^^^^^^^^^ not found in this scope
+
+Some errors have detailed explanations: E0425, E0433.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "wire_tail") due to 6 previous errors

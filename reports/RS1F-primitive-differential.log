@@ -1,0 +1,11 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running tests/primitives.rs (target/debug/build/stash-rs/ffd37e60c29e8e66/out/primitives-ffd37e60c29e8e66)
+
+running 4 tests
+test checked_boundaries ... ok
+test all_encoder_inputs ... ok
+test go_primitive_corpus ... ok
+test incremental_crc ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+

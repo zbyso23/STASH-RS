@@ -1,0 +1,57 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs1bf)
+error[E0433]: cannot find type `Root` in this scope
+ --> tests/wire_records.rs:4:121
+  |
+4 | ...ectors/generation_zero_root.bin")] {assert_eq!(&Root::decode(b).unwrap().encode(),b);}
+  |                                                    ^^^^ use of undeclared type `Root`
+
+error[E0433]: cannot find type `AllocState` in this scope
+ --> tests/wire_records.rs:5:266
+  |
+5 | ...ors/kind4_alloc_state.bin")] {assert_eq!(&AllocState::decode(b).unwrap().encode().unwrap(),b);}
+  |                                              ^^^^^^^^^^ use of undeclared type `AllocState`
+
+error[E0433]: cannot find type `IndexHeader` in this scope
+ --> tests/wire_records.rs:6:72
+  |
+6 |  let b=include_bytes!("vectors/sentinel_index_header.bin");assert_eq!(&IndexHeader::decode(b).unwrap().encode().unwrap(),b);
+  |                                                                        ^^^^^^^^^^^ use of undeclared type `IndexHeader`
+
+error[E0433]: cannot find type `IndexRecord` in this scope
+ --> tests/wire_records.rs:7:176
+  |
+7 | ...chive_header.bin")).unwrap();assert_eq!(&IndexRecord::decode(b,&h).unwrap().encode().unwrap(),b);
+  |                                             ^^^^^^^^^^^ use of undeclared type `IndexRecord`
+
+error[E0433]: cannot find type `IndexHeader` in this scope
+ --> tests/wire_records.rs:8:12
+  |
+8 |  let mut x=IndexHeader::decode(include_bytes!("vectors/sentinel_index_header.bin")).unwrap();x.record_count=u64::MAX;assert_eq!(x.fil...
+  |            ^^^^^^^^^^^ use of undeclared type `IndexHeader`
+
+error[E0433]: cannot find type `Root` in this scope
+  --> tests/wire_records.rs:13:63
+   |
+13 |  for bit in 0..512 {let mut b=*r;b[bit/8]^=1<<(bit%8);assert!(Root::decode(&b).is_err());let mut b=*a;b[bit/8]^=1<<(bit%8);assert!(A...
+   |                                                               ^^^^ use of undeclared type `Root`
+
+error[E0433]: cannot find type `AllocState` in this scope
+  --> tests/wire_records.rs:13:132
+   |
+13 | ...et mut b=*a;b[bit/8]^=1<<(bit%8);assert!(AllocState::decode(&b).is_err());}
+   |                                             ^^^^^^^^^^ use of undeclared type `AllocState`
+
+error[E0433]: cannot find type `Root` in this scope
+  --> tests/wire_records.rs:14:26
+   |
+14 |  for n in 0..64 {assert!(Root::decode(&r[..n]).is_err());assert!(AllocState::decode(&a[..n]).is_err());}
+   |                          ^^^^ use of undeclared type `Root`
+
+error[E0433]: cannot find type `AllocState` in this scope
+  --> tests/wire_records.rs:14:66
+   |
+14 |  for n in 0..64 {assert!(Root::decode(&r[..n]).is_err());assert!(AllocState::decode(&a[..n]).is_err());}
+   |                                                                  ^^^^^^^^^^ use of undeclared type `AllocState`
+
+For more information about this error, try `rustc --explain E0433`.
+error: could not compile `stash-rs` (test "wire_records") due to 9 previous errors

@@ -1,0 +1,14 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs1bf)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.12s
+     Running tests/context_differential.rs (target/debug/build/stash-rs/8d0b5bab5090f250/out/context_differential-8d0b5bab5090f250)
+
+running 3 tests
+Go contextual wire comparisons: 30557
+test go_geometry_trailer_tail_context ... ok
+Path/entry cases: 33590; documented strict NFC vs stream-safe Go differences: 3
+test go_and_independent_unicode_path_entries ... ok
+Unicode scalar comparisons: 1112064
+test unicode_every_scalar_go_and_spec ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+

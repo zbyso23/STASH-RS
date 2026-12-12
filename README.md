@@ -1,13 +1,29 @@
-# STASH-RS — RS.0 / partial RS.1
-Independent Rust implementation of STASH 2.0 R11, wire 0x0006.
-Source reference: STASH-master commit 5d731f5c3250ad3bbfc804009c640fe46df7498b.
-No external dependencies, no unsafe. Rust 2021.
-Implemented: archive header, frame prefix, scalar CRC32C, geometry, canonical path-length LEB128.
-Golden fixtures copied from Go repository's independent generator output. Tests cover header, prefix and path lengths; other fixtures retained for later work.
-Run `cargo test --offline`. Rust/Cargo unavailable in authoring environment; compilation and tests NOT verified. Not an archive reader/writer yet. Next: root, allocator, trailer, index and pre-trailer structures; corruption tests. No format changes intended.
+# STASH-RS — RS.1B–RS.1F / Wire Laboratory
+Independent Rust implementation of STASH 2.0 R11, wire `0x0006`.
+Reference: user-supplied STASH-master.zip, SHA-256 `0043e2594fa08b532a0d07129051583914061b5f30282f47a45349e370d53bae`.
+Rust 2021, standard library only, `#![forbid(unsafe_code)]`.
 
-## Differential laboratory (RS.0B)
+## Run offline
 
-Run `bash tools/test.sh` (offline Rust). To regenerate and verify the reference corpus, run `bash tools/differential.sh /path/to/STASH-master.zip` with Go, Rust and unzip available. See docs/RS0B.md and reports/ for scope and actual results.
+```sh
+bash tools/test.sh
+```
 
-RS.1A: `bash tools/primitive-differential.sh /path/STASH-master.zip` checks the new Go corpus. See docs/RS1A.md.
+All 30 Rust tests passed in debug and release on Rust 1.100.1, with no ignored tests; doctests ran but none are defined. The test corpus is included and requires neither Go nor Python at runtime. To regenerate and verify the live Go oracle (unmodified reference functions copied into isolated modules):
+
+```sh
+bash tools/verify-wire.sh /path/to/STASH-master.zip
+```
+
+The context oracle uses the Unicode 15.0 normalization package bundled with the local Go toolchain; it reports its dependency version explicitly. Exact STASH `x/text v0.20.0` and the complete Go archivator remain unavailable offline. See `docs/RS1B-F.md` and `docs/UNICODE.md` for the three observed strict-NFC versus stream-safe discrepancies.
+
+For an offline Rust installation whose executable symlink cannot locate its sysroot automatically, set `PATH`, `RUSTFLAGS` and `RUSTDOCFLAGS` using the local installed toolchain prefix:
+
+```sh
+export PATH="/path/to/rust/bin:$PATH"
+export RUSTFLAGS="--sysroot /path/to/rust"
+export RUSTDOCFLAGS="--sysroot /path/to/rust"
+```
+
+## Scope
+Header, geometry, prefix, trailer, reverse tail parser, outer CRC, plaintext entry lists, canonical Unicode paths, root, allocator-state and index codecs. Context validation covers frame geometry, group fields, basic placement and bounded index counts. Opaque encrypted tails can be checked for structure and CRC, not authenticated. No complete archive read/write, payload hash validation, compression, AEAD, durable allocation, manifest, recovery, or complete index reader yet. See roadmap and spec coverage. No format changes; original Go ZIP untouched.

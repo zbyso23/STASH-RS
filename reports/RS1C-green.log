@@ -1,0 +1,9 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs1bf)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.37s
+     Running tests/wire_tail.rs (target/debug/build/stash-rs/0e6b4c8eb4592f32/out/wire_tail-0e6b4c8eb4592f32)
+
+running 1 test
+test trailer_golden_and_validation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

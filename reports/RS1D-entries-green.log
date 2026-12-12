@@ -1,0 +1,10 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs1bf)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.68s
+     Running tests/wire_entries.rs (target/debug/build/stash-rs/795f09456a4a15d2/out/wire_entries-795f09456a4a15d2)
+
+running 2 tests
+test entry_codec_exact_and_bounded ... ok
+test canonical_paths_independent_vectors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,98 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs1bf)
+error[E0599]: no method named `same_archive` found for struct `stash_rs::wire::Header` in the current scope
+ --> tests/wire_geometry.rs:5:62
+  |
+5 |  let mut other=h.clone(); other.generation_id=123; assert!(h.same_archive(&other)); other.flags=1; assert!(!h.same_archive(&other));
+  |                                                              ^^^^^^^^^^^^ method not found in `stash_rs::wire::Header`
+
+error[E0599]: no method named `same_archive` found for struct `stash_rs::wire::Header` in the current scope
+ --> tests/wire_geometry.rs:5:111
+  |
+5 |  let mut other=h.clone(); other.generation_id=123; assert!(h.same_archive(&other)); other.flags=1; assert!(!h.same_archive(&other));
+  |                                                                                                               ^^^^^^^^^^^^ method not found in `stash_rs::wire::Header`
+
+error[E0599]: no method named `max_frame_size` found for struct `stash_rs::wire::Header` in the current scope
+ --> tests/wire_geometry.rs:6:15
+  |
+6 |  assert_eq!(h.max_frame_size(),4194304); assert!(!h.encrypted()); assert!(other.encrypted());
+  |               ^^^^^^^^^^^^^^ method not found in `stash_rs::wire::Header`
+
+error[E0599]: no method named `encrypted` found for struct `stash_rs::wire::Header` in the current scope
+ --> tests/wire_geometry.rs:6:53
+  |
+6 |  assert_eq!(h.max_frame_size(),4194304); assert!(!h.encrypted()); assert!(other.encrypted());
+  |                                                     ^^^^^^^^^ method not found in `stash_rs::wire::Header`
+
+error[E0599]: no method named `encrypted` found for struct `stash_rs::wire::Header` in the current scope
+ --> tests/wire_geometry.rs:6:81
+  |
+6 |  assert_eq!(h.max_frame_size(),4194304); assert!(!h.encrypted()); assert!(other.encrypted());
+  |                                                                                 ^^^^^^^^^ method not found in `stash_rs::wire::Header`
+
+error[E0599]: no variant, associated function, or constant named `LegacyVersion` found for enum `stash_rs::wire::Error` in the current scope
+ --> tests/wire_geometry.rs:7:135
+  |
+7 | ...ode(&b),Err(Error::LegacyVersion));}
+  |                       ^^^^^^^^^^^^^ variant, associated function, or constant not found in `stash_rs::wire::Error`
+
+error[E0425]: cannot find function `on_frame_grid` in this scope
+ --> tests/wire_geometry.rs:8:10
+  |
+8 |  assert!(on_frame_grid(64)); assert!(!on_frame_grid(63)); assert!(!on_frame_grid(4096)); assert!(on_frame_grid(4160));
+  |          ^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `on_frame_grid` in this scope
+ --> tests/wire_geometry.rs:8:39
+  |
+8 |  assert!(on_frame_grid(64)); assert!(!on_frame_grid(63)); assert!(!on_frame_grid(4096)); assert!(on_frame_grid(4160));
+  |                                       ^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `on_frame_grid` in this scope
+ --> tests/wire_geometry.rs:8:68
+  |
+8 |  assert!(on_frame_grid(64)); assert!(!on_frame_grid(63)); assert!(!on_frame_grid(4096)); assert!(on_frame_grid(4160));
+  |                                                                    ^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `on_frame_grid` in this scope
+ --> tests/wire_geometry.rs:8:98
+  |
+8 |  assert!(on_frame_grid(64)); assert!(!on_frame_grid(63)); assert!(!on_frame_grid(4096)); assert!(on_frame_grid(4160));
+  |                                                                                                  ^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parity_shard_len` in this scope
+ --> tests/wire_geometry.rs:9:13
+  |
+9 |  assert_eq!(parity_shard_len(1),Ok(3972));assert_eq!(parity_shard_len(MAX_QUANTA),Ok(4294967172)); assert!(parity_shard_len(0).is_err...
+  |             ^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parity_shard_len` in this scope
+ --> tests/wire_geometry.rs:9:54
+  |
+9 |  assert_eq!(parity_shard_len(1),Ok(3972));assert_eq!(parity_shard_len(MAX_QUANTA),Ok(4294967172)); assert!(parity_shard_len(0).is_err...
+  |                                                      ^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `parity_shard_len` in this scope
+ --> tests/wire_geometry.rs:9:108
+  |
+9 | ...ard_len(MAX_QUANTA),Ok(4294967172)); assert!(parity_shard_len(0).is_err());
+  |                                                 ^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0609]: no field `payload_start` on type `stash_rs::wire::Layout`
+  --> tests/wire_geometry.rs:10:49
+   |
+10 |  let l=layout(1,3972,8).unwrap(); assert_eq!((l.payload_start,l.pretrailer_len,l.padding_len),(16,8,0));
+   |                                                 ^^^^^^^^^^^^^ unknown field
+   |
+   = note: available fields are: `frame_size`, `payload_end`, `padding_len`, `pretrailer_start`, `trailer_start`
+
+error[E0609]: no field `pretrailer_len` on type `stash_rs::wire::Layout`
+  --> tests/wire_geometry.rs:10:65
+   |
+10 |  let l=layout(1,3972,8).unwrap(); assert_eq!((l.payload_start,l.pretrailer_len,l.padding_len),(16,8,0));
+   |                                                                 ^^^^^^^^^^^^^^ unknown field
+   |
+   = note: available fields are: `frame_size`, `payload_end`, `padding_len`, `pretrailer_start`, `trailer_start`
+
+Some errors have detailed explanations: E0425, E0599, E0609.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "wire_geometry") due to 15 previous errors

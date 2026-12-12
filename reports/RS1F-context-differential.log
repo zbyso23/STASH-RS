@@ -1,0 +1,17 @@
+Go: go version go1.26.11 linux/amd64; Unicode oracle dependency: x/text v0.32.0 (toolchain bundled, NOT exact original v0.20.0)
+ok  	stash/internal/wire	0.008s
+ok  	stash/internal/checked	0.002s
+ok  	stash/internal/canonpath	0.004s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running tests/context_differential.rs (target/debug/build/stash-rs/8d0b5bab5090f250/out/context_differential-8d0b5bab5090f250)
+
+running 3 tests
+Path/entry cases: 33590; documented strict NFC vs stream-safe Go differences: 3
+test go_and_independent_unicode_path_entries ... ok
+Go contextual wire comparisons: 30557
+test go_geometry_trailer_tail_context ... ok
+Unicode scalar comparisons: 1112064
+test unicode_every_scalar_go_and_spec ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+

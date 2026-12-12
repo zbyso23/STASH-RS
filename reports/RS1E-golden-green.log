@@ -1,0 +1,27 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs1bf)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.14s
+     Running tests/context_differential.rs (target/debug/build/stash-rs/8d0b5bab5090f250/out/context_differential-8d0b5bab5090f250)
+
+running 3 tests
+test go_and_independent_unicode_path_entries ... ok
+test go_geometry_trailer_tail_context ... ok
+test unicode_every_scalar_go_and_spec ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.76s
+
+     Running tests/structured_golden.rs (target/debug/build/stash-rs/5878e517f9f793ed/out/structured_golden-5878e517f9f793ed)
+
+running 2 tests
+test structured_fixed_vectors ... ok
+test structured_frame_tail_vectors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_context_bounds.rs (target/debug/build/stash-rs/cbd1ec69d86523f4/out/wire_context_bounds-cbd1ec69d86523f4)
+
+running 2 tests
+test index_count_and_identity ... ok
+test placement_and_allocator_context ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

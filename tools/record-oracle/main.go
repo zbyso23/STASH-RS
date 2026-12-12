@@ -1,0 +1,10 @@
+package main
+import("fmt";"stash/internal/wire";"encoding/binary")
+func main(){
+ h:=wire.ArchiveHeader{HashID:1,BlobCount:2,MaxFrameQuanta:16};
+ r:=wire.Root{GenerationID:123,ArchiveID:[32]byte{1,2}};a:=wire.AllocState{Kind:3,BlobOrdinal:1,GenerationID:123,ReservedThrough:999,ArchiveID:r.ArchiveID};x:=wire.IndexHeader{GenerationID:123,ArchiveID:r.ArchiveID,HashID:1,BlobOrdinal:1,RecordCount:9};i:=wire.IndexRecord{PhysicalOffset:64,FrameQuanta:1,FrameOrdinal:7};t:=wire.MasterTrailer{HashID:1,FrameQuanta:1,ObjectID:[16]byte{1},DataLen:9,LogicalLength:9};
+ ab,_:=a.AppendBinary(nil);xb,_:=x.AppendBinary(nil);ib,_:=i.AppendBinary(nil);tb,_:=t.AppendBinary(nil)
+ for _,s:=range []struct{op string;b []byte}{{"root",r.AppendBinary(nil)},{"alloc",ab},{"index_header",xb},{"index_record",ib},{"trailer",tb}} {for pos:=range s.b {for j:=0;j<256;j++ {b:=append([]byte(nil),s.b...);b[pos]=byte(j);var out []byte;var e error;switch s.op {case "root":v,err:=wire.DecodeRoot(b);e=err;if e==nil{out=v.AppendBinary(nil)};case "alloc":v,err:=wire.DecodeAllocState(b);e=err;if e==nil{out,e=v.AppendBinary(nil)};case "index_header":v,err:=wire.DecodeIndexHeader(b);e=err;if e==nil{out,e=v.AppendBinary(nil)};case "index_record":v,err:=wire.DecodeIndexRecord(b,&h);e=err;if e==nil{out,e=v.AppendBinary(nil)};case "trailer":v,err:=wire.DecodeMasterTrailer(b);e=err;if e==nil{out,e=v.AppendBinary(nil)}};if e!=nil{fmt.Printf("%s\t%x\tERR\n",s.op,b)}else{fmt.Printf("%s\t%x\t%x\n",s.op,b,out)}}}}
+ // CRC-resealed mutations: exercise semantic validation rather than only CRC rejection.
+ for _,s:=range []struct{op string;b []byte;off int}{{"root",r.AppendBinary(nil),56},{"alloc",ab,12}} {for pos:=range s.b {if pos>=s.off&&pos<s.off+4{continue};for j:=0;j<256;j++ {b:=append([]byte(nil),s.b...);clear(b[s.off:s.off+4]);b[pos]=byte(j);binary.LittleEndian.PutUint32(b[s.off:],wire.CRC32C(b));var out []byte;var e error;if s.op=="root"{v,err:=wire.DecodeRoot(b);e=err;if e==nil{out=v.AppendBinary(nil)}}else{v,err:=wire.DecodeAllocState(b);e=err;if e==nil{out,e=v.AppendBinary(nil)}};if e!=nil{fmt.Printf("%s\t%x\tERR\n",s.op,b)}else{fmt.Printf("%s\t%x\t%x\n",s.op,b,out)}}}}
+}

@@ -1,3 +1,11 @@
 #![forbid(unsafe_code)]
-pub mod wire;
 pub mod checked;
+pub mod wire;
+
+mod tail;
+
+mod records;
+
+mod canonpath;
+mod entries;
+mod unicode15_tables;
