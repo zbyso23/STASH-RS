@@ -1,0 +1,29 @@
+   Compiling stash-aead v0.1.0 (/tmp/rs6/stash-rs/crates/aead)
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+    Finished `release` profile [optimized] target(s) in 7.16s
+    Finished `release` profile [optimized] target(s) in 0.01s
+     Running `target/release/examples/rs6_minibench`
+operation,size,ns_per_op
+sha256,4096,3235.80
+blake3,4096,18483.52
+hmac,4096,3236.33
+gcm_seal,4096,1302.33
+gcm_open,4096,1213.94
+zstd_encode,4096,19313.26
+zstd_decode,4096,14804.60
+sha256,65536,52039.86
+blake3,65536,301678.71
+hmac,65536,51012.25
+gcm_seal,65536,9564.07
+gcm_open,65536,7025.82
+zstd_encode,65536,46814.04
+zstd_decode,65536,36386.57
+operation,size,ns_per_op
+sha256,4096,3232.67
+hmac,4096,4017.27
+gcm_seal,4096,2375.45
+gcm_open,4096,2119.98
+sha256,65536,48838.34
+hmac,65536,53679.85
+gcm_seal,65536,24225.46
+gcm_open,65536,21588.49

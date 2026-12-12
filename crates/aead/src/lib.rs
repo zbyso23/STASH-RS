@@ -110,3 +110,7 @@ pub fn equal(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
         && unsafe { CRYPTO_memcmp(a.as_ptr().cast(), b.as_ptr().cast(), a.len()) == 0 }
 }
+/// Erase this particular live buffer; does not promise erasure of prior copies.
+pub fn cleanse(bytes: &mut [u8]) {
+    unsafe { OPENSSL_cleanse(bytes.as_mut_ptr().cast(), bytes.len()) }
+}

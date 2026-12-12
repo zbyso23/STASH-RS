@@ -209,3 +209,208 @@ pub fn verify_key_check(dek: &[u8; 32], id: &[u8; 32], stored: &[u8]) -> Result<
     }
     Ok(())
 }
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let x = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i > c.len() {
+                '='
+            } else {
+                B64[((x >> (18 - 6 * i)) & 63) as usize] as char
+            });
+        }
+    }
+    out
+}
+fn b64_decode(s: &str) -> Result<Vec<u8>> {
+    if s.len() % 4 != 0 {
+        return Err(Error::Invalid);
+    }
+    let mut out = Vec::new();
+    for c in s.as_bytes().chunks_exact(4) {
+        let mut x = 0u32;
+        let mut count = 0;
+        for &b in c {
+            x <<= 6;
+            if b != b'=' {
+                x |= B64.iter().position(|&v| v == b).ok_or(Error::Invalid)? as u32;
+                count += 1;
+            }
+        }
+        if count < 2 {
+            return Err(Error::Invalid);
+        }
+        out.push((x >> 16) as u8);
+        if count > 2 {
+            out.push((x >> 8) as u8);
+        }
+        if count > 3 {
+            out.push(x as u8);
+        }
+    }
+    if b64_encode(&out) != s {
+        return Err(Error::Invalid);
+    }
+    Ok(out)
+}
+/// Per-file authenticated chain. Low-level writer requires externally reserved seq.
+/// No tail freshness guarantee; LINK_MANIFEST is deliberately unsupported here.
+pub struct ManifestChain {
+    id: [u8; 32],
+    generation: u64,
+    prev: [u8; 32],
+    last: u64,
+}
+impl ManifestChain {
+    pub fn new(id: &[u8; 32], generation: u64, path: &str) -> Result<Self> {
+        manifest_nonce(generation, 0)?;
+        validate_path(path.as_bytes())?;
+        if path != "manifest.jsonl" && !path.starts_with("submanifests/") {
+            return Err(Error::Invalid);
+        }
+        let mut seed = id.to_vec();
+        seed.extend_from_slice(path.as_bytes());
+        Ok(Self {
+            id: *id,
+            generation,
+            prev: sha256(&seed),
+            last: 0,
+        })
+    }
+    pub fn open_record(
+        &mut self,
+        keys: &Keys,
+        line: &[u8],
+        budget: usize,
+    ) -> Result<(u64, String, Vec<u8>)> {
+        let raw = line.strip_suffix(b"\n").ok_or(Error::Truncated)?;
+        if raw.len() > 1048576 || line.len() > budget || raw.contains(&b'\n') {
+            return Err(Error::Overflow);
+        }
+        let (seq, op, enc) = crate::baseline::profile_json::envelope(raw)?;
+        if seq <= self.last {
+            return Err(Error::Invalid);
+        }
+        let plain = open_manifest(
+            keys,
+            &self.id,
+            self.generation,
+            seq,
+            &op,
+            &b64_decode(&enc)?,
+            budget,
+        )?;
+        crate::baseline::profile_json::check_prev(&plain, &crate::core::hex(&self.prev), &op)?;
+        self.prev = sha256(raw);
+        self.last = seq;
+        Ok((seq, op, plain))
+    }
+    /// `fields` is a JSON object without seq/op/prev. Caller reserves seq durably.
+    pub fn seal_record(
+        &mut self,
+        keys: &Keys,
+        seq: u64,
+        op: &str,
+        fields: &str,
+        budget: usize,
+    ) -> Result<Vec<u8>> {
+        if seq <= self.last || fields.len() > 1048576 || fields.len() > budget {
+            return Err(Error::Invalid);
+        }
+        let body = fields.strip_suffix('}').ok_or(Error::Invalid)?;
+        let plain = format!("{body},\"prev\":\"{}\"}}", crate::core::hex(&self.prev));
+        crate::baseline::profile_json::check_prev(
+            plain.as_bytes(),
+            &crate::core::hex(&self.prev),
+            op,
+        )?;
+        let nonce = manifest_nonce(self.generation, seq)?;
+        let aad = manifest_aad(&self.id, self.generation, seq, op)?;
+        let stored_len = plain.len().checked_add(28).ok_or(Error::Overflow)?;
+        let encoded_len = stored_len.div_ceil(3) * 4;
+        if encoded_len + 100 > budget || encoded_len + 100 > 1048576 {
+            return Err(Error::Overflow);
+        }
+        self.last = seq;
+        let stored = seal(&keys.manifest, &nonce, &aad, plain.as_bytes(), budget)?;
+        let line = format!(
+            "{{\"seq\":\"{seq}\",\"op\":\"{op}\",\"enc\":\"{}\"}}\n",
+            b64_encode(&stored)
+        );
+        self.prev = sha256(&line.as_bytes()[..line.len() - 1]);
+        Ok(line.into_bytes())
+    }
+}
+/// Low-level STORE DATA writer; caller must reserve nonce before calling.
+pub(crate) fn build_secure_data(
+    h: &Header,
+    keys: &Keys,
+    path: &str,
+    ver: u64,
+    offset: u64,
+    ordinal: u64,
+    data: &[u8],
+    budget: usize,
+) -> Result<Vec<u8>> {
+    h.validate()?;
+    if !h.encrypted() || h.hash_id != 2 || h.codec_id != 0 || h.parity_scheme != 0 {
+        return Err(Error::Unsupported);
+    }
+    let meta = encode_entries(&[Entry {
+        path,
+        offset,
+        length: data.len() as u64,
+        file_ver: ver,
+    }])?;
+    let total = 176u64
+        .checked_add(data.len() as u64)
+        .and_then(|n| n.checked_add(meta.len() as u64))
+        .ok_or(Error::Overflow)?;
+    let q = if h.mode == 1 {
+        h.max_frame_quanta
+    } else {
+        u32::try_from(total.div_ceil(QUANTUM)).map_err(|_| Error::Overflow)?
+    };
+    h.check_quanta(q)?;
+    let size = u64::from(q) * QUANTUM;
+    if size < total || size > budget as u64 {
+        return Err(Error::Overflow);
+    }
+    let mut t = MasterTrailer {
+        hash_id: 2,
+        codec_id: 0,
+        block_type: 0,
+        group_id: 0,
+        group_index: 0,
+        group_k: 0,
+        group_m: 0,
+        data_len: u32::try_from(data.len().checked_add(28).ok_or(Error::Overflow)?)
+            .map_err(|_| Error::Overflow)?,
+        frame_quanta: q,
+        object_id: object_id(keys, path, ver)?,
+        logical_offset: offset,
+        logical_length: data.len() as u64,
+        frame_ordinal: ordinal,
+        hash_payload: [0; 32],
+    };
+    t.validate(h, q)?;
+    let aad = frame_aad(h, &t)?;
+    let nonce = frame_nonce(h.generation_id, 0, ordinal)?;
+    let payload = seal(&keys.frame, &nonce, &aad, data, budget)?;
+    let body = seal(&keys.pretrailer, &nonce, &aad, &meta, budget)?;
+    t.hash_payload = sha256(&payload);
+    let tail = encode_tail(&body, &t)?;
+    let n = size as usize;
+    let mut frame = Vec::new();
+    frame.try_reserve_exact(n).map_err(|_| Error::Overflow)?;
+    frame.resize(n, 0);
+    frame[..16].copy_from_slice(&encode_prefix(q)?);
+    frame[16..16 + payload.len()].copy_from_slice(&payload);
+    frame[n - tail.len()..].copy_from_slice(&tail);
+    Ok(frame)
+}

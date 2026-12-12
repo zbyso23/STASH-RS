@@ -1,0 +1,12 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+    Finished `release` profile [optimized] target(s) in 6.77s
+     Running tests/rs6_finalize.rs (target/release/build/stash-rs/01c4cdd281558f16/out/rs6_finalize-01c4cdd281558f16)
+
+running 4 tests
+test chain_rejects_reorder_and_cross_file ... ok
+test chain_strict_envelope ... ok
+test secure_snapshot_tampering ... ok
+test profile_roundtrip ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

@@ -69,3 +69,6 @@ SHA-256 uses the supplied optimized scalar and optional native x86-64 SHA-NI imp
 
 ### Experimental SECURE primitives (RS.6E–6H)
 `cargo test --offline --features crypto-system,zstd-system` requires system libcrypto and libzstd. `secure::open_frame` authenticates stored payload and metadata; it returns compressed bytes for compressed frames. `secure::open_manifest` authenticates a decoded envelope, not the JSON or chain. `secure::seal` is a low-level primitive, not a nonce allocator: never call with repeated key/nonce. Do not use this checkpoint as a production encrypted archive writer. See docs/ROADMAP.md.
+
+### RS.6I–J fresh profile subset
+Enable `crypto-system,zstd-system` to use `profiles::{create_profile_snapshot,extract_profile,Profile}`. Fresh single-blob DATA snapshots only (FAST or SECURE); indexed extraction returns an owned byte vector. The supplied key is used for SECURE; use a random 256-bit DEK in real deployments. Do not use this as a production encrypted archive system yet. See roadmap for limitations. Benchmark: `bash tools/rs6-minibench.sh`.

@@ -22,3 +22,5 @@ pub mod crypto;
 pub mod fast;
 #[cfg(feature="crypto-system")]
 pub mod secure;
+#[cfg(all(feature="crypto-system",feature="zstd-system"))]
+pub mod profiles;

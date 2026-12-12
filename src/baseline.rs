@@ -619,3 +619,27 @@ impl VfsSnapshot {
         }Ok(())
     }
 }
+
+// Shared strict JSON parser for the encrypted envelope and fresh profile reader.
+#[cfg(feature="crypto-system")]
+pub(crate) mod profile_json {
+    use super::*;
+    pub(crate) fn envelope(line:&[u8])->Result<(u64,String,String)> {
+        let mut m=fields(line)?;let seq=decimal(pop(&mut m,"seq")?)?;let op=string(pop(&mut m,"op")?)?;let enc=string(pop(&mut m,"enc")?)?;
+        if !m.is_empty()||seq==0{return Err(Error::Invalid)} Ok((seq,op,enc))
+    }
+    fn fields(line:&[u8])->Result<BTreeMap<String,J>> {let mut p=Parser{b:line,i:0};let J::O(m)=p.value(0)? else{return Err(Error::Invalid)};p.ws();if p.i!=line.len(){return Err(Error::Invalid)} Ok(m)}
+    pub(crate) fn check_prev(line:&[u8],expected:&str,op:&str)->Result<()> {
+        let mut m=fields(line)?;if string(pop(&mut m,"prev")?)?!=expected{return Err(Error::Invalid)};
+        if let Some(ts)=m.remove("ts"){decimal(ts)?;}
+        match op {
+          "ADD_ENC"|"DEL_ENC"|"ADD_BEGIN_ENC"=>{let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;decimal(pop(&mut m,"file_ver")?)?;if op=="ADD_ENC"{validate_locations(&mut parse_loc(pop(&mut m,"loc")?)?)?;}if op=="ADD_BEGIN_ENC"{tx_id(pop(&mut m,"tx_id")?)?;}},
+          "ADD_EXTENT_ENC"|"ADD_COMMIT_ENC"|"ADD_ABORT_ENC"=>{tx_id(pop(&mut m,"tx_id")?)?;if op=="ADD_EXTENT_ENC"{number(pop(&mut m,"extent_sequence")?)?;parse_loc(pop(&mut m,"loc")?)?;}if op=="ADD_COMMIT_ENC"{number(pop(&mut m,"extent_record_count")?)?;number(pop(&mut m,"extent_count")?)?;}},
+          _=>return Err(Error::Unsupported)
+        } if !m.is_empty(){return Err(Error::Invalid)} Ok(())
+    }
+    #[cfg(feature="zstd-system")]
+    pub(crate) fn plain_seq(line:&[u8])->Result<u64>{decimal(pop(&mut fields(line)?,"seq")?)}
+    #[cfg(feature="zstd-system")]
+    pub(crate) fn add(line:&[u8],encrypted:bool)->Result<(String,u64,Vec<(u8,[u8;32],u64,u64)>)>{let mut m=fields(line)?;if encrypted{pop(&mut m,"prev")?;}else{if string(pop(&mut m,"op")?)?!="ADD"{return Err(Error::Unsupported)} decimal(pop(&mut m,"seq")?)?;}let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;let ver=decimal(pop(&mut m,"file_ver")?)?;let mut loc=parse_loc(pop(&mut m,"loc")?)?;validate_locations(&mut loc)?;if let Some(ts)=m.remove("ts"){decimal(ts)?;}if !m.is_empty(){return Err(Error::Invalid)}Ok((path,ver,loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))}
+}

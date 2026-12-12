@@ -1,0 +1,18 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+error[E0432]: unresolved imports `stash_rs::profiles`, `stash_rs::secure::ManifestChain`
+ --> tests/rs6_finalize.rs:2:16
+  |
+2 | use stash_rs::{profiles::{create_profile_snapshot,extract_profile,Profile},secure::{ManifestChain,seal,manifest_aad,manifest_nonce},c...
+  |                ^^^^^^^^ could not find `profiles` in `stash_rs`                     ^^^^^^^^^^^^^ no `ManifestChain` in `secure`
+
+warning: unused imports: `manifest_aad`, `manifest_nonce`, and `seal`
+ --> tests/rs6_finalize.rs:2:99
+  |
+2 | use stash_rs::{profiles::{create_profile_snapshot,extract_profile,Profile},secure::{ManifestChain,seal,manifest_aad,manifest_nonce},c...
+  |                                                                                                   ^^^^ ^^^^^^^^^^^^ ^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+For more information about this error, try `rustc --explain E0432`.
+warning: `stash-rs` (test "rs6_finalize") generated 1 warning
+error: could not compile `stash-rs` (test "rs6_finalize") due to 1 previous error; 1 warning emitted

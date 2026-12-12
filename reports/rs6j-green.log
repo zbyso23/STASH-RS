@@ -1,0 +1,20 @@
+   Compiling stash-aead v0.1.0 (/tmp/rs6/stash-rs/crates/aead)
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+warning: unused imports: `manifest_aad`, `manifest_nonce`, and `seal`
+ --> tests/rs6_finalize.rs:2:99
+  |
+2 | use stash_rs::{profiles::{create_profile_snapshot,extract_profile,Profile},secure::{ManifestChain,seal,manifest_aad,manifest_nonce},c...
+  |                                                                                                   ^^^^ ^^^^^^^^^^^^ ^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `stash-rs` (test "rs6_finalize") generated 1 warning (run `cargo fix --test "rs6_finalize" -p stash-rs` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.30s
+     Running tests/rs6_finalize.rs (target/debug/build/stash-rs/74981f6b55e48882/out/rs6_finalize-74981f6b55e48882)
+
+running 2 tests
+test chain_rejects_reorder_and_cross_file ... ok
+test profile_roundtrip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
