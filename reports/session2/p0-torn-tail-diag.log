@@ -1,0 +1,22 @@
+   Compiling stash-rs v0.1.0 (/home/claude/rs/stash-rs)
+    Finished `release` profile [optimized] target(s) in 0.43s
+     Running tests/p0_torn_tail_diag.rs (target/release/deps/p0_torn_tail_diag-5465f32695a480e2)
+
+running 1 test
+HIT run=92 Secure before_len=324 pos=242 in_prefix=true line={"seq":"1","op":"ADD_ENC","enc":"AAAAAAEAAAAAAAAAO9H2BwcdTOhMcJ6VODwTqFyxpQyQWiM/sUgYZA57XAghbO1EaZvSH88jeZgbV4HF2/YrMLE3FM8YfsIvj/Jrooyam1QjcZj2Y7t1K5biNtFAX1Q4yA+h1z88KlGtSgnxLJY5KjL0dOP5KrBCrKr5CoCOe6RXP7CnOk/ZRyfsiA8IiHwJGbjtEeo3TKeLvuQb7999kbfaWWAqqbJoCGRhym3StLoP3AsLALtuIbopvwaa6xdkfVacf1Gjwz6vTh1rGk1W1+XG5d6Qmwjy"}
+HIT run=149 Secure before_len=324 pos=760 in_prefix=false line={"seq":"3","op":"ADD_EXTENT_ENC","enc":"AAAAAAMAAAAAAAAA/04UgbT02pbeos637KWT3YLE8AMC5X4TOOA2sOmWFHqbnYzVk4wMJmgMAXgfjp/8TVD1llV8VMouLyuEdMYXyMqgmIkorReCyOz71xtv2I999GaOeUyCYyje9+4CjHcEYXvSFy3QwVUUHSJ6kp27WPQbwoOBmffgkQ7DCR2jMbu5iUGWrXy3fnz780jUn/LnPPRQXynblPvrmYWmAA3GPmsRzVnSSaS2ft5BFuch9GP4jQ0o/4I4n2Olr4zefqy5LNMZuv+18qRBxewI5pqX0MvmT5BNmJSsbFq78Qfu76oXodMo85iF07Z5DtNwsomIdg=="}
+HIT run=176 Fast before_len=136 pos=224 in_prefix=false line={"seq":"2","op":"ADD_BEGIN","path":"a","file_ver":"2","tx_id":"bfdfcc8e756ad88c325d72d95999a897"}
+HIT run=299 Fast before_len=136 pos=220 in_prefix=false line={"seq":"2","op":"ADD_BEGIN","path":"a","file_ver":"2","tx_id":"3c67d1a0fc3d033573a6f9995dc0953b"}
+HIT run=339 Fast before_len=136 pos=207 in_prefix=false line={"seq":"2","op":"ADD_BEGIN","path":"a","file_ver":"2","tx_id":"06cb3df3999300c2caee3e79fc8b157f"}
+hits=5/800
+test diag_locate_999 ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.86s
+
+     Running tests/p0_torn_tail_structural.rs (target/release/deps/p0_torn_tail_structural-37441d0ec51794e6)
+
+running 1 test
+test torn_tail_is_replaced_by_exactly_the_new_complete_records ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.23s
+

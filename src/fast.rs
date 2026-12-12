@@ -1,11 +1,52 @@
 //! FAST DATA frame primitives, without archive-level publication.
 use crate::{blake3::blake3, wire::*};
-pub(crate) fn identity(path: &str, ver: u64) -> Result<[u8; 16]> {
+/// Unencrypted `object_id` (§6.5): first 16 bytes of HASH(hash_id, msg).
+pub(crate) fn identity_with(hash_id: u8, path: &str, ver: u64) -> Result<[u8; 16]> {
     validate_path(path.as_bytes())?;
     let mut msg = b"STASH-OBJECT-ID-V2".to_vec();
     msg.extend_from_slice(path.as_bytes());
     msg.extend_from_slice(&ver.to_le_bytes());
-    Ok(blake3(&msg)[..16].try_into().unwrap())
+    Ok(payload_hash(hash_id, &msg)?[..16].try_into().unwrap())
+}
+/// zstd level of a compression codec (§5): ZSTD_FAST 1, ZSTD_DEFAULT 3, ZSTD_DENSE 9.
+pub(crate) fn zstd_level(codec_id: u8) -> Option<i32> {
+    match codec_id {
+        1 => Some(1),
+        2 => Some(3),
+        3 => Some(9),
+        _ => None,
+    }
+}
+/// `hash_payload` of §4: 1 BLAKE3, 2 SHA-256; reserved identifiers fail closed.
+pub(crate) fn payload_hash(hash_id: u8, bytes: &[u8]) -> Result<[u8; 32]> {
+    match hash_id {
+        1 => Ok(blake3(bytes)),
+        2 => Ok(crate::core::sha256(bytes)),
+        _ => Err(Error::Unsupported),
+    }
+}
+/// Compress with the header codec; STORE (0) when the codec is STORE or the
+/// compressed form would not be smaller (§5.2 FAST rule, applied to every codec).
+pub(crate) fn compress_for(codec_id: u8, data: &[u8]) -> Result<(u8, Option<Vec<u8>>)> {
+    if codec_id == 0 {
+        return Ok((0, None));
+    }
+    let level = zstd_level(codec_id).ok_or(Error::Unsupported)?;
+    let c = stash_zstd::compress(data, level).ok_or(Error::Invalid)?;
+    Ok(if c.len() < data.len() { (codec_id, Some(c)) } else { (0, None) })
+}
+/// Decode a stored payload of trailer codec `codec_id`.
+pub(crate) fn decode_codec(codec_id: u8, payload: &[u8], logical_length: u64, max_frame: u64) -> Result<Vec<u8>> {
+    match codec_id {
+        0 => Ok(payload.to_vec()),
+        1..=3 => stash_zstd::decode(
+            payload,
+            usize::try_from(logical_length).map_err(|_| Error::Overflow)?,
+            usize::try_from(max_frame).map_err(|_| Error::Overflow)?,
+        )
+        .ok_or(Error::Invalid),
+        _ => Err(Error::Unsupported),
+    }
 }
 pub fn build_fast_data(
     h: &Header,
@@ -17,18 +58,14 @@ pub fn build_fast_data(
     budget: u64,
 ) -> Result<Vec<u8>> {
     h.validate()?;
-    if h.hash_id != 1 || h.codec_id != 1 || h.encrypted() || h.parity_scheme != 0 {
+    if h.encrypted() || h.parity_scheme != 0 {
         return Err(Error::Unsupported);
     }
     if data.len() as u64 > h.max_frame_size() || data.len() as u64 > budget {
         return Err(Error::Overflow);
     }
-    let compressed = stash_zstd::compress(data, 1).ok_or(Error::Invalid)?;
-    let (codec, payload) = if compressed.len() < data.len() {
-        (1, compressed.as_slice())
-    } else {
-        (0, data)
-    };
+    let (codec, compressed) = compress_for(h.codec_id, data)?;
+    let payload = compressed.as_deref().unwrap_or(data);
     let body = encode_entries(&[Entry {
         path,
         offset,
@@ -47,7 +84,7 @@ pub fn build_fast_data(
         return Err(Error::Overflow);
     }
     let t = MasterTrailer {
-        hash_id: 1,
+        hash_id: h.hash_id,
         codec_id: codec,
         block_type: 0,
         group_id: 0,
@@ -56,11 +93,11 @@ pub fn build_fast_data(
         group_m: 0,
         data_len: u32::try_from(payload.len()).map_err(|_| Error::Overflow)?,
         frame_quanta: q,
-        object_id: identity(path, ver)?,
+        object_id: identity_with(h.hash_id, path, ver)?,
         logical_offset: offset,
         logical_length: data.len() as u64,
         frame_ordinal: ordinal,
-        hash_payload: blake3(payload),
+        hash_payload: payload_hash(h.hash_id, payload)?,
     };
     t.validate(h, q)?;
     let tail = encode_tail(&body, &t)?;
@@ -79,30 +116,21 @@ pub fn decode_fast_member(h: &Header, frame: &[u8], budget: u64) -> Result<Vec<u
         return Err(Error::Overflow);
     }
     let p = parse_plain_frame(frame, h)?;
-    if h.hash_id != 1 || h.encrypted() || !matches!(p.trailer.block_type, 0 | 2) {
+    if h.encrypted() || !matches!(p.trailer.block_type, 0 | 2) {
         return Err(Error::Unsupported);
     }
     if p.logical_length > budget || p.logical_length > h.max_frame_size() {
         return Err(Error::Overflow);
     }
-    if blake3(p.payload) != p.trailer.hash_payload {
+    if payload_hash(h.hash_id, p.payload)? != p.trailer.hash_payload {
         return Err(Error::Invalid);
     }
     if p.trailer.block_type == 0
-        && identity(p.entries[0].path, p.entries[0].file_ver)? != p.trailer.object_id
+        && identity_with(h.hash_id, p.entries[0].path, p.entries[0].file_ver)? != p.trailer.object_id
     {
         return Err(Error::Invalid);
     }
-    match p.trailer.codec_id {
-        0 => Ok(p.payload.to_vec()),
-        1..=3 => stash_zstd::decode(
-            p.payload,
-            usize::try_from(p.logical_length).map_err(|_| Error::Overflow)?,
-            usize::try_from(h.max_frame_size()).map_err(|_| Error::Overflow)?,
-        )
-        .ok_or(Error::Invalid),
-        _ => Err(Error::Unsupported),
-    }
+    decode_codec(p.trailer.codec_id, p.payload, p.logical_length, h.max_frame_size())
 }
 pub fn decode_fast_data(h: &Header, frame: &[u8], budget: u64) -> Result<Vec<u8>> {
     if frame.len() as u64 > budget {

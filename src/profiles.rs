@@ -11,7 +11,53 @@ use std::{
 pub enum Profile {
     Fast,
     Secure,
+    /// SHA-256 / STORE / no encryption (§5.2), through the profile engine
+    /// with every allocator of §2.1.3 (kinds 2 and 3 included).
+    Baseline,
+    /// Any wire-legal hash x compression x encryption combination. Named
+    /// profiles are presets; readers decide from wire fields (§5.2).
+    Custom(Codecs),
 }
+/// Header data-processing fields: `hash_id` 1 BLAKE3 / 2 SHA-256,
+/// `codec_id` 0 STORE / 1 ZSTD_FAST / 2 ZSTD_DEFAULT / 3 ZSTD_DENSE,
+/// and the ENCRYPTED flag (AES-256-GCM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Codecs {
+    pub hash_id: u8,
+    pub codec_id: u8,
+    pub encrypted: bool,
+}
+impl Profile {
+    pub fn codecs(self) -> Codecs {
+        match self {
+            Profile::Fast => Codecs { hash_id: 1, codec_id: 1, encrypted: false },
+            Profile::Secure => Codecs { hash_id: 2, codec_id: 0, encrypted: true },
+            Profile::Baseline => Codecs { hash_id: 2, codec_id: 0, encrypted: false },
+            Profile::Custom(c) => c,
+        }
+    }
+    /// The named profile, or `Custom`, of a header.
+    pub fn of_header(h: &Header) -> Self {
+        let c = Codecs { hash_id: h.hash_id, codec_id: h.codec_id, encrypted: h.encrypted() };
+        [Profile::Baseline, Profile::Fast, Profile::Secure].into_iter().find(|p| p.codecs() == c).unwrap_or(Profile::Custom(c))
+    }
+    /// Read the current generation's header (no key needed) and return its profile.
+    pub fn detect(dir: &Path) -> io::Result<Self> {
+        let root = Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err)?;
+        let mut hb = [0; 64];
+        File::open(dir.join(format!("generation-{:016X}/frames/blob-00.stash", root.generation_id)))?.read_exact(&mut hb)?;
+        let h = Header::decode(&hb).map_err(err)?;
+        if h.archive_id != root.archive_id || h.generation_id != root.generation_id {
+            return Err(bad());
+        }
+        Ok(Self::of_header(&h))
+    }
+    pub(crate) fn matches(self, h: &Header) -> bool {
+        let c = self.codecs();
+        h.hash_id == c.hash_id && h.codec_id == c.codec_id && h.encrypted() == c.encrypted
+    }
+}
+
 /// Fresh DATA snapshot layout. Linked manifests are immutable and use one
 /// generation-global sequence namespace. Blob placement is round robin.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -173,12 +219,13 @@ pub(crate) fn create_profile_snapshot_impl(
     if !(2..=16384).contains(&quanta) || max > budget || objects.len() > 65535 || layout.blob_count==0 {
         return Err(bad());
     }
-    let secure = profile == Profile::Secure;
-    let mut h = Header { mode:u8::from(parity.is_some()), hash_id:if secure{2}else{1}, codec_id:if secure{0}else{1},
+    let c = profile.codecs();
+    let secure = c.encrypted;
+    let mut h = Header { mode:u8::from(parity.is_some()), hash_id:c.hash_id, codec_id:c.codec_id,
         parity_scheme:parity.map_or(0,|p|p.scheme),parity_k:parity.map_or(0,|p|p.k),parity_m:parity.map_or(0,|p|p.m),
         blob_count:layout.blob_count,flags:u8::from(secure),max_frame_quanta:quanta,generation_id:0,archive_id:[0;32] };
     h.validate().map_err(err)?;
-    if parity.is_some(){check_parity_geometry(&h,budget)?;}
+    if parity.is_some(){check_parity_creation(&h,budget)?;}
     let mut counts=vec![0usize;layout.blob_count as usize];let mut groups=0usize;
     let mut paths = BTreeSet::new();
     let mut count = 0usize;
@@ -479,9 +526,22 @@ fn write_add_record(
     Ok(())
 }
 /// Conservative per-group working-buffer bound; not a process-wide RSS bound.
+/// Creation (this writer only creates FIXED parity archives with blob-loss-tolerant
+/// placement); opening an existing archive for writing uses `check_parity_geometry`.
+fn check_parity_creation(h:&Header,budget:usize)->io::Result<()> {
+    if h.mode!=1||!blob_loss_tolerance_possible(h){return Err(bad());}
+    check_parity_geometry(h,budget)
+}
+/// §7.4: tolerant placement (no blob holds more than group_m members) is a SHOULD;
+/// it is possible only if blob_count >= ceil((k+m)/m).
+fn blob_loss_tolerance_possible(h:&Header)->bool{
+    (h.parity_k as usize+h.parity_m as usize).div_ceil(h.blob_count as usize)<=h.parity_m as usize
+}
+/// Existing archives: FIXED or VARIABLE (§7.1 equal quanta per group), any legal
+/// k/m/blob_count. Tolerant placement is used whenever the configuration permits it.
 fn check_parity_geometry(h:&Header,budget:usize)->io::Result<()> {
     let n=h.parity_k as usize+h.parity_m as usize;
-    if h.parity_scheme==0||h.mode!=1||n.div_ceil(h.blob_count as usize)>h.parity_m as usize{return Err(bad());}
+    if h.parity_scheme==0{return Err(bad());}
     let size=usize::try_from(h.max_frame_size()).map_err(|_|bad())?;
     // Input chunks + builder frame/shard allocations + matrix/metadata headroom.
     let need=size.checked_mul(n.checked_mul(3).and_then(|v|v.checked_add(6)).ok_or_else(bad)?).and_then(|v|v.checked_add(n*n*8)).ok_or_else(bad)?;
@@ -493,6 +553,18 @@ fn profile_chunk(h:&Header,path:&str)->io::Result<usize>{
     let body=encode_entries(&[Entry{path,offset:0,length:0,file_ver:1}]).map_err(err)?;
     let cap=max.checked_sub(232+body.len()+if h.encrypted(){56}else{0}).ok_or_else(bad)?;
     let chunk=cap/4096*4096;if chunk==0{return Err(bad());}Ok(chunk)
+}
+/// §7.1: every member of a group has the same frame_quanta. FIXED: the slot size.
+/// VARIABLE: the smallest size holding the largest member uncompressed (the
+/// builder's conservative bound: 232 B fixed + 56 B AEAD + entry + payload, which
+/// keeps the >= 112 B parity padding of §7.2).
+fn group_quanta(h:&Header,path:&str,largest:usize)->io::Result<u32>{
+    if h.mode==1{return Ok(h.max_frame_quanta);}
+    let body=encode_entries(&[Entry{path,offset:0,length:largest as u64,file_ver:1}]).map_err(err)?;
+    let need=232usize.checked_add(if h.encrypted(){56}else{0}).and_then(|v|v.checked_add(body.len()+16)).and_then(|v|v.checked_add(largest)).ok_or_else(bad)?;
+    let q=u32::try_from(need.div_ceil(4096)).map_err(|_|bad())?.max(1);
+    if q>h.max_frame_quanta{return Err(bad());}
+    h.check_quanta(q).map_err(err)?;Ok(q)
 }
 /// Exact per-namespace reservation sizes, including short groups and parity.
 fn parity_counts(h:&Header,n:usize)->io::Result<(usize,Vec<usize>)>{
@@ -508,8 +580,9 @@ fn stream_parity_object(h:&Header,keys:&crate::crypto::Keys,path:&str,ver:u64,le
         for j in 0..actual+m{let b=j%next.len();ord.push(next[b]);next[b]=next[b].checked_add(1).ok_or_else(bad)?;}
         for j in 0..actual{let off=((first+j) as u64).checked_mul(chunk as u64).ok_or_else(bad)?;let len=usize::try_from((length-off).min(chunk as u64)).map_err(|_|bad())?;let mut buf=crate::crypto::SecretBytes::new(vec![0;len]);reader.read_exact(&mut buf)?;inputs.push(buf);logical.push((off,len));}
         let data:Vec<_>=inputs.iter().enumerate().map(|(i,b)|crate::recovery::DataMember{path,file_ver:ver,offset:logical[i].0,ordinal:ord[i],payload:b}).collect();
-        let built=crate::profile_recovery::build_profile_group(h,Some(keys),u32::try_from(*group_id).map_err(|_|bad())?,h.max_frame_quanta,&data,&ord[actual..],budget).map_err(err)?;
-        if !built.blob_loss_tolerant{return Err(bad());}write(built,&logical)?;*group_id=group_id.checked_add(1).ok_or_else(bad)?;
+        let q=group_quanta(h,path,logical.iter().map(|l|l.1).max().unwrap_or(0))?;
+        let built=crate::profile_recovery::build_profile_group(h,Some(keys),u32::try_from(*group_id).map_err(|_|bad())?,q,&data,&ord[actual..],budget).map_err(err)?;
+        if !built.blob_loss_tolerant&&blob_loss_tolerance_possible(h){return Err(bad());}write(built,&logical)?;*group_id=group_id.checked_add(1).ok_or_else(bad)?;
     }
     if reader.read(&mut[0])?!=0{return Err(bad());}Ok(())
 }
@@ -586,12 +659,10 @@ impl ProfileSnapshot {
         let mut hb = [0; 64];
         blob.read_exact(&mut hb)?;
         let h = Header::decode(&hb).map_err(err)?;
-        let secure = profile == Profile::Secure;
+        let secure = h.encrypted();
         if h.archive_id != root.archive_id
             || h.generation_id != root.generation_id
-            || h.encrypted() != secure
-            || h.hash_id != if secure { 2 } else { 1 }
-            || h.codec_id != if secure { 0 } else { 1 }
+            || !profile.matches(&h)
         {
             return Err(bad());
         }
@@ -723,9 +794,11 @@ impl ProfileSnapshot {
                 let (data, inner) = if secure {
                     let o = open_frame(h, keys, &f, budget).map_err(err)?;
                     let metadata=crate::crypto::SecretBytes::new(o.metadata);
-                    let data=crate::crypto::SecretBytes::new(o.payload);
-                    if o.trailer.codec_id != 0 {return Err(bad());}
+                    let stored=crate::crypto::SecretBytes::new(o.payload);
                     let e = decode_entries(&metadata).map_err(err)?;
+                    // DATA: trailer logical_length; PACKED: the entries' placement (§8)
+                    let logical=if o.trailer.block_type==0{o.trailer.logical_length}else{validate_entry_placement(&e,&o.trailer,h).map_err(err)?};
+                    let data=if o.trailer.codec_id==0{stored}else{crate::crypto::SecretBytes::new(decode_codec(o.trailer.codec_id,&stored,logical,h.max_frame_size()).map_err(err)?)};
                     let Some(inner) = inner_for(&e) else { continue };
                     (data, inner)
                 } else {
@@ -838,7 +911,7 @@ impl Mutation {
             if t.frame_ordinal>=ba.reserved_through||!ordinals.insert(t.frame_ordinal){return Err(bad())}
             if let Some((_,a))=&groups{if t.group_id==0||t.group_id as u64>=a.reserved_through{return Err(bad());}
                 let state=group_members.entry(t.group_id).or_insert((t.group_k,t.group_m,t.frame_quanta,BTreeSet::new()));
-                if (state.0,state.1,state.2)!=(t.group_k,t.group_m,t.frame_quanta)||!state.3.insert(t.group_index)||t.group_index as usize%h.blob_count as usize!=b as usize{return Err(bad());}
+                if (state.0,state.1,state.2)!=(t.group_k,t.group_m,t.frame_quanta)||!state.3.insert(t.group_index){return Err(bad());}/* S2.1c: member placement is not prescribed by §7.4 (Go places differently); consistency and unique group_index remain enforced */
             }else if t.group_id!=0||t.block_type==1{return Err(bad());}
             if h.encrypted() && t.block_type!=1 {let origin=u32::from_le_bytes(frame[16..20].try_into().unwrap()) as u64;if origin>h.generation_id||frame.get(16..28)!=Some(&frame_nonce(origin,b,t.frame_ordinal).map_err(err)?){return Err(bad())}}
             let max_ver=if t.block_type==1{None}else if h.encrypted(){let o=open_frame(&h,&keys,&frame,budget).map_err(err)?;let metadata=crate::crypto::SecretBytes::new(o.metadata);let _payload=crate::crypto::SecretBytes::new(o.payload);decode_entries(&metadata).map_err(err)?.iter().map(|e|e.file_ver).max()}else{parse_plain_frame(&frame,&h).map_err(err)?.entries.iter().map(|e|e.file_ver).max()};
@@ -974,8 +1047,8 @@ pub fn repair_profile_blob_tail(dir:&Path,profile:Profile,dek:&[u8;32],ordinal:u
     let g=dir.join(format!("generation-{:016X}",root.generation_id));
     let _lease=crate::leases::GenerationLease::try_exclusive(&g)?;
     let first=BlobReader::open(File::open(g.join("frames/blob-00.stash"))?,budget as u64).map_err(err)?;
-    let h=first.header.clone();let secure=profile==Profile::Secure;
-    if ordinal>=h.blob_count||h.archive_id!=root.archive_id||h.generation_id!=root.generation_id||h.encrypted()!=secure||h.hash_id!=if secure{2}else{1}||h.codec_id!=if secure{0}else{1}{return Err(bad());}
+    let h=first.header.clone();let secure=h.encrypted();
+    if ordinal>=h.blob_count||h.archive_id!=root.archive_id||h.generation_id!=root.generation_id||!profile.matches(&h){return Err(bad());}
     if secure{verify_key_check(dek,&h.archive_id,&fixed::<44>(&dir.join("key.check"))?).map_err(err)?;}
     let keys=derive_keys(dek,&h.archive_id);
     let ga=allocator(&dir.join("alloc/generation.alloc"),&h,0,0)?;let va=allocator(&dir.join("alloc/filever.alloc"),&h,1,0)?;let ma=allocator(&g.join("alloc/manifest.alloc"),&h,2,0)?;

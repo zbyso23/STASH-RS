@@ -1,0 +1,23 @@
+
+running 1 test
+root_torn_tail_ignored_then_durably_trimmed_but_complete_corruption_refused --- FAILED
+
+failures:
+
+---- root_torn_tail_ignored_then_durably_trimmed_but_complete_corruption_refused stdout ----
+
+thread 'root_torn_tail_ignored_then_durably_trimmed_but_complete_corruption_refused' (3293) panicked at tests/rs6u_crash.rs:12:229:
+assertion failed: !now.windows(3).any(|x| x == b"999")
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: core::panicking::panic
+   3: <rs6u_crash::root_torn_tail_ignored_then_durably_trimmed_but_complete_corruption_refused::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    root_torn_tail_ignored_then_durably_trimmed_but_complete_corruption_refused
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.14s
+

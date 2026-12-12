@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/s2_codecs.rs (target/debug/deps/s2_codecs-cfdbb70de4ad455e)
+
+running 3 tests
+test codecs_parity_and_packed ... ok
+test reserved_codec_and_hash_ids_fail_closed ... ok
+test codecs_round_trip_with_allocators_mutation_and_compaction ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.85s
+

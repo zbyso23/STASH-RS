@@ -94,7 +94,7 @@ pub fn open_frame(h: &Header, keys: &Keys, frame: &[u8], budget: usize) -> Resul
     if frame.len() > budget {
         return Err(Error::Overflow);
     }
-    if !h.encrypted() || h.hash_id != 2 {
+    if !h.encrypted() || !matches!(h.hash_id, 1 | 2) {
         return Err(Error::Unsupported);
     }
     let q = decode_prefix(frame, h)?;
@@ -117,7 +117,7 @@ pub fn open_frame(h: &Header, keys: &Keys, frame: &[u8], budget: usize) -> Resul
         return Err(Error::Invalid);
     }
     let stored = &frame[16..end];
-    if sha256(stored) != t.hash_payload {
+    if stored_hash(h.hash_id, stored)? != t.hash_payload {
         return Err(Error::Invalid);
     }
     let meta = &tail.body[..tail.body.len() - 4];
@@ -355,13 +355,18 @@ pub(crate) fn build_secure_data(
     budget: usize,
 ) -> Result<Vec<u8>> {
     h.validate()?;
-    if !h.encrypted() || h.hash_id != 2 || h.codec_id != 0 || h.parity_scheme != 0 || blob >= h.blob_count {
+    if !h.encrypted() || !matches!(h.hash_id, 1 | 2) || h.codec_id > 3 || h.parity_scheme != 0 || blob >= h.blob_count {
         return Err(Error::Unsupported);
     }
+    // §15: compress the logical payload with the header codec, then encrypt.
+    let (codec, compressed) = compress_stored(h.codec_id, data)?;
+    let logical_length = data.len() as u64;
+    let compressed = compressed.map(SecretBytes::new);
+    let data: &[u8] = compressed.as_ref().map_or(data, |c| c.as_slice());
     let meta = SecretBytes::new(encode_entries(&[Entry {
         path,
         offset,
-        length: data.len() as u64,
+        length: logical_length,
         file_ver: ver,
     }])?);
     let total = 176u64
@@ -379,8 +384,8 @@ pub(crate) fn build_secure_data(
         return Err(Error::Overflow);
     }
     let mut t = MasterTrailer {
-        hash_id: 2,
-        codec_id: 0,
+        hash_id: h.hash_id,
+        codec_id: codec,
         block_type: 0,
         group_id: 0,
         group_index: 0,
@@ -391,7 +396,7 @@ pub(crate) fn build_secure_data(
         frame_quanta: q,
         object_id: object_id(keys, path, ver)?,
         logical_offset: offset,
-        logical_length: data.len() as u64,
+        logical_length,
         frame_ordinal: ordinal,
         hash_payload: [0; 32],
     };
@@ -400,7 +405,7 @@ pub(crate) fn build_secure_data(
     let nonce = frame_nonce(h.generation_id, blob, ordinal)?;
     let payload = seal(&keys.frame, &nonce, &aad, data, budget)?;
     let body = seal(&keys.pretrailer, &nonce, &aad, &meta, budget)?;
-    t.hash_payload = sha256(&payload);
+    t.hash_payload = stored_hash(h.hash_id, &payload)?;
     let tail = encode_tail(&body, &t)?;
     let n = size as usize;
     let mut frame = Vec::new();
@@ -410,4 +415,21 @@ pub(crate) fn build_secure_data(
     frame[16..16 + payload.len()].copy_from_slice(&payload);
     frame[n - tail.len()..].copy_from_slice(&tail);
     Ok(frame)
+}
+
+/// `hash_payload` over the stored (encrypted) representation, by archive `hash_id`.
+pub(crate) fn stored_hash(hash_id: u8, stored: &[u8]) -> Result<[u8; 32]> {
+    match hash_id {
+        1 => Ok(crate::blake3::blake3(stored)),
+        2 => Ok(sha256(stored)),
+        _ => Err(Error::Unsupported),
+    }
+}
+#[cfg(feature = "zstd-system")]
+fn compress_stored(codec_id: u8, data: &[u8]) -> Result<(u8, Option<Vec<u8>>)> {
+    crate::fast::compress_for(codec_id, data)
+}
+#[cfg(not(feature = "zstd-system"))]
+fn compress_stored(codec_id: u8, _data: &[u8]) -> Result<(u8, Option<Vec<u8>>)> {
+    if codec_id == 0 { Ok((0, None)) } else { Err(Error::Unsupported) }
 }

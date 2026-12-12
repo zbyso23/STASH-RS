@@ -1,0 +1,25 @@
+ok  	stash	2.101s
+ok  	stash/cmd/stash	1.147s
+ok  	stash/fusefs	1.196s
+ok  	stash/internal/alloc	1.011s
+ok  	stash/internal/anchor	0.010s
+ok  	stash/internal/archive	24.444s
+ok  	stash/internal/blob	1.024s
+ok  	stash/internal/bufpool	0.005s
+ok  	stash/internal/canonpath	0.014s
+ok  	stash/internal/checked	0.005s
+ok  	stash/internal/compress	0.195s
+ok  	stash/internal/extsort	4.963s
+ok  	stash/internal/frame	0.019s
+ok  	stash/internal/ident	0.004s
+ok  	stash/internal/index	3.504s
+ok  	stash/internal/kvtab	0.774s
+ok  	stash/internal/manifest	9.102s
+?   	stash/internal/membudget	[no test files]
+?   	stash/internal/memprobe	[no test files]
+ok  	stash/internal/parity	0.150s
+ok  	stash/internal/recovery	17.900s
+ok  	stash/internal/seal	0.010s
+ok  	stash/internal/vfs	0.058s
+ok  	stash/internal/wire	0.011s
+exit=0

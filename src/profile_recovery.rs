@@ -45,10 +45,10 @@ pub fn verify_member(
             }
             _ => return Err(Error::Invalid),
         };
-    } else if h.hash_id == 1 {
-        fast::decode_fast_member(h, frame, budget as u64)?;
-    } else {
+    } else if h.hash_id == 2 && h.codec_id == 0 {
         core::verify_store(frame, h)?;
+    } else {
+        fast::decode_fast_member(h, frame, budget as u64)?;
     }
     Ok(t)
 }
@@ -158,11 +158,7 @@ pub fn build_profile_group(
     if !h.encrypted() && h.hash_id == 2 && h.codec_id == 0 {
         return crate::recovery::build_data_group(h, id, q, data, parity_ordinals, budget);
     }
-    if !matches!(
-        (h.encrypted(), h.hash_id, h.codec_id),
-        (false, 1, 1) | (true, 2, 0)
-    ) || h.encrypted() && keys.is_none()
-    {
+    if h.encrypted() && keys.is_none() {
         return Err(Error::Unsupported);
     }
     let k = data.len();
@@ -216,19 +212,13 @@ pub fn build_profile_group(
         if need > size {
             return Err(Error::Overflow);
         }
-        let compressed = if h.encrypted() {
-            None
-        } else {
-            Some(stash_zstd::compress(d.payload, 1).ok_or(Error::Invalid)?)
-        };
-        let (codec, payload) = match compressed.as_deref() {
-            Some(c) if c.len() < d.payload.len() => (1, c),
-            _ => (0, d.payload),
-        };
+        let (codec, compressed) = fast::compress_for(h.codec_id, d.payload)?;
+        let compressed = compressed.map(crate::crypto::SecretBytes::new);
+        let payload: &[u8] = compressed.as_ref().map_or(d.payload, |c| c.as_slice());
         let object_id = if h.encrypted() {
             secure::object_id(keys.ok_or(Error::Invalid)?, d.path, d.file_ver)?
         } else {
-            fast::identity(d.path, d.file_ver)?
+            fast::identity_with(h.hash_id, d.path, d.file_ver)?
         };
         let mut t = MasterTrailer {
             hash_id: h.hash_id,

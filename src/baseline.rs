@@ -659,7 +659,7 @@ pub(crate) mod profile_json {
         match op {
           "ADD_ENC"|"DEL_ENC"|"ADD_BEGIN_ENC"=>{let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;decimal(pop(&mut m,"file_ver")?)?;if op=="ADD_ENC"{validate_locations(&mut parse_loc(pop(&mut m,"loc")?)?)?;}if op=="ADD_BEGIN_ENC"{tx_id(pop(&mut m,"tx_id")?)?;}},
           "ADD_EXTENT_ENC"|"ADD_COMMIT_ENC"|"ADD_ABORT_ENC"=>{tx_id(pop(&mut m,"tx_id")?)?;if op=="ADD_EXTENT_ENC"{number(pop(&mut m,"extent_sequence")?)?;parse_loc(pop(&mut m,"loc")?)?;}if op=="ADD_COMMIT_ENC"{number(pop(&mut m,"extent_record_count")?)?;number(pop(&mut m,"extent_count")?)?;}},
-          "LINK_MANIFEST_ENC"=>{let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;if !path.starts_with("submanifests/") || number(pop(&mut m,"hash_id")?)?!=2{return Err(Error::Invalid)};let hash=string(pop(&mut m,"hash")?)?;if hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Invalid)};decimal(pop(&mut m,"lines")?)?;},
+          "LINK_MANIFEST_ENC"=>{let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;if !path.starts_with("submanifests/") || !matches!(number(pop(&mut m,"hash_id")?)?,1|2){return Err(Error::Invalid)};/* S2.2: §10.6 hash_id equals the archive hash_id; the graph enforces equality */let hash=string(pop(&mut m,"hash")?)?;if hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Invalid)};decimal(pop(&mut m,"lines")?)?;},
           _=>return Err(Error::Unsupported)
         } if !m.is_empty(){return Err(Error::Invalid)} Ok(())
     }

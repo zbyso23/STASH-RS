@@ -13,3 +13,14 @@ hw-accel = ["dep:stash-sha-ni"]
 zstd-system = ["dep:stash-zstd"]
 
 crypto-system = ["dep:stash-aead"]
+
+# session 2 interop probes (need the profile API)
+[[example]]
+name = "interop_dump"
+required-features = ["crypto-system", "zstd-system"]
+[[example]]
+name = "interop_write"
+required-features = ["crypto-system", "zstd-system"]
+[[example]]
+name = "interop_mutate"
+required-features = ["crypto-system", "zstd-system"]

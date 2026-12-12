@@ -1,6 +1,6 @@
 //! Low-level PACKED builder for named FAST and SECURE fresh snapshots.
 //! SECURE callers must have durably reserved the frame ordinal in blob 0.
-use crate::{blake3::blake3, core::sha256, crypto::Keys, secure, wire::*};
+use crate::{crypto::Keys, secure, wire::*};
 pub(crate) fn build_packed(
     h: &Header,
     keys: &Keys,
@@ -11,12 +11,7 @@ pub(crate) fn build_packed(
     budget: usize,
 ) -> Result<Vec<u8>> {
     h.validate()?;
-    if (h.parity_scheme == 0) != (group_id == 0)
-        || !matches!(
-            (h.encrypted(), h.hash_id, h.codec_id),
-            (false, 1, 1) | (true, 2, 0)
-        )
-    {
+    if (h.parity_scheme == 0) != (group_id == 0) {
         return Err(Error::Unsupported);
     }
     let mut need = (180usize + if group_id != 0 {112} else {0}).checked_add(logical.len()).ok_or(Error::Overflow)?;
@@ -27,15 +22,9 @@ pub(crate) fn build_packed(
         return Err(Error::Overflow);
     }
     let body = crate::crypto::SecretBytes::new(encode_entries(entries)?);
-    let compressed = if h.encrypted() {
-        None
-    } else {
-        Some(stash_zstd::compress(logical, 1).ok_or(Error::Invalid)?)
-    };
-    let (codec, data) = match compressed.as_deref() {
-        Some(c) if c.len() < logical.len() => (1, c),
-        _ => (0, logical),
-    };
+    let (codec, compressed) = crate::fast::compress_for(h.codec_id, logical)?;
+    let compressed = compressed.map(crate::crypto::SecretBytes::new);
+    let data: &[u8] = compressed.as_ref().map_or(logical, |c| c.as_slice());
     let extra = if h.encrypted() { 56 } else { 0 };
     let total = 120usize
         .checked_add(data.len())
@@ -82,11 +71,7 @@ pub(crate) fn build_packed(
     } else {
         (data.to_vec(), body.into_vec())
     };
-    t.hash_payload = if h.encrypted() {
-        sha256(&stored)
-    } else {
-        blake3(&stored)
-    };
+    t.hash_payload = crate::fast::payload_hash(h.hash_id, &stored)?;
     let tail = encode_tail(&meta, &t)?;
     let mut f = Vec::new();
     f.try_reserve_exact(size).map_err(|_| Error::Overflow)?;

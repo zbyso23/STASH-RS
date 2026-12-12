@@ -47,6 +47,16 @@ impl UnifiedSnapshot {
             }
         }
     }
+    /// Open with the profile read from the archive header (no key needed for
+    /// the decision; `dek` is used only when the header says ENCRYPTED).
+    /// BASELINE uses the original BASELINE reader; every other wire-legal
+    /// combination uses the profile engine.
+    pub fn open_detected(dir: &Path, dek: &[u8; 32], budget: usize, max_records: usize) -> io::Result<Self> {
+        match Profile::detect(dir)? {
+            Profile::Baseline => Self::open(dir, ArchiveProfile::Baseline, dek, budget, max_records),
+            p => Ok(Self::Advanced(ProfileSnapshot::open(dir, p, dek, budget, max_records)?)),
+        }
+    }
     pub fn stat(&self, path: &str) -> Option<ObjectInfo> {
         match self {
             Self::Baseline(s) => s.stat(path),

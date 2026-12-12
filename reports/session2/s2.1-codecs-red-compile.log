@@ -1,0 +1,87 @@
+   Compiling stash-rs v0.1.0 (/home/claude/rs/stash-rs)
+error[E0425]: cannot find type `Codecs` in this scope
+  --> tests/s2_codecs.rs:26:44
+   |
+26 | fn combos() -> Vec<(&'static str, Profile, Codecs)> {
+   |                                            ^^^^^^ not found in this scope
+   |
+help: you might be missing a type parameter
+   |
+26 | fn combos<Codecs>() -> Vec<(&'static str, Profile, Codecs)> {
+   |          ++++++++
+
+error[E0422]: cannot find struct, variant or union type `Codecs` in this scope
+  --> tests/s2_codecs.rs:27:44
+   |
+27 |     let c = |hash_id, codec_id, encrypted| Codecs { hash_id, codec_id, encrypted };
+   |                                            ^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Codecs` in this scope
+   --> tests/s2_codecs.rs:142:15
+    |
+142 |     for c in [Codecs { hash_id: 0, codec_id: 0, encrypted: false }, Codecs { hash_id: 3, codec_id: 0, encrypted: false }, Codecs { ...
+    |               ^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Codecs` in this scope
+   --> tests/s2_codecs.rs:142:69
+    |
+142 |     for c in [Codecs { hash_id: 0, codec_id: 0, encrypted: false }, Codecs { hash_id: 3, codec_id: 0, encrypted: false }, Codecs { ...
+    |                                                                     ^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Codecs` in this scope
+   --> tests/s2_codecs.rs:142:123
+    |
+142 | ...s { hash_id: 3, codec_id: 0, encrypted: false }, Codecs { hash_id: 2, codec_id: 4, encrypted: false }] {
+    |                                                     ^^^^^^ not found in this scope
+
+error[E0599]: no variant, associated function, or constant named `Baseline` found for enum `stash_rs::profiles::Profile` in the current scope
+  --> tests/s2_codecs.rs:29:31
+   |
+29 |         ("baseline", Profile::Baseline, c(2, 0, false)),
+   |                               ^^^^^^^^ variant, associated function, or constant not found in `stash_rs::profiles::Profile`
+
+error[E0599]: no variant, associated function, or constant named `Custom` found for enum `stash_rs::profiles::Profile` in the current scope
+  --> tests/s2_codecs.rs:32:35
+   |
+32 |         ("blake3-store", Profile::Custom(c(1, 0, false)), c(1, 0, false)),
+   |                                   ^^^^^^ variant, associated function, or constant not found in `stash_rs::profiles::Profile`
+
+error[E0599]: no variant, associated function, or constant named `Custom` found for enum `stash_rs::profiles::Profile` in the current scope
+  --> tests/s2_codecs.rs:33:32
+   |
+33 |         ("sha-zstd3", Profile::Custom(c(2, 2, false)), c(2, 2, false)),
+   |                                ^^^^^^ variant, associated function, or constant not found in `stash_rs::profiles::Profile`
+
+error[E0599]: no variant, associated function, or constant named `Custom` found for enum `stash_rs::profiles::Profile` in the current scope
+  --> tests/s2_codecs.rs:34:35
+   |
+34 |         ("blake3-dense", Profile::Custom(c(1, 3, false)), c(1, 3, false)),
+   |                                   ^^^^^^ variant, associated function, or constant not found in `stash_rs::profiles::Profile`
+
+error[E0599]: no variant, associated function, or constant named `Custom` found for enum `stash_rs::profiles::Profile` in the current scope
+  --> tests/s2_codecs.rs:35:36
+   |
+35 |         ("enc-sha-zstd1", Profile::Custom(c(2, 1, true)), c(2, 1, true)),
+   |                                    ^^^^^^ variant, associated function, or constant not found in `stash_rs::profiles::Profile`
+
+error[E0599]: no variant, associated function, or constant named `Custom` found for enum `stash_rs::profiles::Profile` in the current scope
+  --> tests/s2_codecs.rs:36:39
+   |
+36 |         ("enc-blake3-store", Profile::Custom(c(1, 0, true)), c(1, 0, true)),
+   |                                       ^^^^^^ variant, associated function, or constant not found in `stash_rs::profiles::Profile`
+
+error[E0599]: no variant, associated function, or constant named `detect` found for enum `stash_rs::profiles::Profile` in the current scope
+  --> tests/s2_codecs.rs:87:33
+   |
+87 |             assert_eq!(Profile::detect(&t.0).unwrap().codecs(), c, "{name}");
+   |                                 ^^^^^^ variant, associated function, or constant not found in `stash_rs::profiles::Profile`
+
+error[E0599]: no variant, associated function, or constant named `Custom` found for enum `stash_rs::profiles::Profile` in the current scope
+   --> tests/s2_codecs.rs:144:56
+    |
+144 |         assert!(create_profile_snapshot(&t.0, Profile::Custom(c), &KEY, 16, &[("a", b"x")], B).is_err());
+    |                                                        ^^^^^^ variant, associated function, or constant not found in `stash_rs::profiles::Profile`
+
+Some errors have detailed explanations: E0422, E0425, E0599.
+For more information about an error, try `rustc --explain E0422`.
+error: could not compile `stash-rs` (test "s2_codecs") due to 13 previous errors
