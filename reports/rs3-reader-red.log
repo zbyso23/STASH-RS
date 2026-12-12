@@ -1,0 +1,9 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+error[E0432]: unresolved import `stash_rs::baseline`
+ --> tests/archive_core.rs:8:56
+  |
+8 | #[test] fn manifest_and_reconstruction(){use stash_rs::baseline::*;let dir=std::env::temp_dir().join(format!("stash-rs-reader-{}",std...
+  |                                                        ^^^^^^^^ could not find `baseline` in `stash_rs`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "archive_core") due to 1 previous error

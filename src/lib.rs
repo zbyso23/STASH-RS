@@ -9,3 +9,5 @@ mod records;
 mod canonpath;
 mod entries;
 mod unicode15_tables;
+pub mod core;
+pub mod baseline;

@@ -30,3 +30,16 @@ Header, geometry, prefix, trailer, reverse tail parser, outer CRC, plaintext ent
 
 ### RS.1F follow-up
 `wire::parse_plain_frame` performs integrated structural validation of an already buffered plaintext frame. Returned payload is borrowed and **not cryptographically verified**. See `docs/ROADMAP.md` and `reports/RS1F-followup-*.log`. RS.2 will add payload hashing and streaming I/O.
+
+### RS.2 / RS.3 experimental archive core
+
+```rust
+use stash_rs::{core::create_snapshot, baseline::extract};
+let dir = std::path::Path::new("demo.stash");
+create_snapshot(dir, 1024, &[("hello.txt", b"Hello STASH!")]).unwrap();
+let mut bytes = Vec::new();
+extract(dir, "hello.txt", 4 * 1024 * 1024, 1000, &mut bytes).unwrap();
+assert_eq!(bytes, b"Hello STASH!");
+```
+
+Fresh single-blob Linux snapshots and ADD/DEL extraction only. This is not complete BASELINE conformance; see `docs/ARCHIVE_CORE.md` for limits and test evidence.

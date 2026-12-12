@@ -1,0 +1,23 @@
+Modified previous files:
+README.md
+src/lib.rs
+docs/ROADMAP.md
+New files:
+reports/rs3-test-expectation.log
+reports/rs2-3-regression.log
+reports/rs3-red.log
+reports/rs2-red.log
+reports/rs2-green.log
+reports/rs3-reader-red.log
+reports/rs2-stream-red.log
+reports/rs3-green.log
+reports/rs2-stream-green.log
+reports/rs3-reader-green.log
+docs/ARCHIVE_CORE.md
+tests/archive_core.rs
+src/core.rs
+src/baseline.rs
+tools/sha-oracle/main.go
+tests/vectors/sha256_go.txt
+Removed: none
+Original tests: unchanged

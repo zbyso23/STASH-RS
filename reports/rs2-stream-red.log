@@ -1,0 +1,9 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+error[E0433]: cannot find type `Sha256` in this scope
+   --> tests/archive_core.rs:143:58
+    |
+143 | ...   for chunk in [1,7,55,56,63,64,65,257] {let mut h=Sha256::new();for part in b.chunks(chunk){h.update(part).unwrap();}assert_eq...
+    |                                                        ^^^^^^ use of undeclared type `Sha256`
+
+For more information about this error, try `rustc --explain E0433`.
+error: could not compile `stash-rs` (test "archive_core") due to 1 previous error

@@ -1,0 +1,15 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.81s
+     Running tests/archive_core.rs (target/debug/build/stash-rs/5669902328d6e8fd/out/archive_core-5669902328d6e8fd)
+
+running 7 tests
+test blob_bounds ... ok
+test golden ... ok
+test baseline_snapshot ... ok
+test go_sha_differential ... ok
+test manifest_and_reconstruction ... ok
+test sha_vectors ... ok
+test incremental_hash ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
