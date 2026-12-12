@@ -25,7 +25,7 @@ against the same clause (conforms / finding / not checked).
 | §13.2.1 / §13.4 | post-Mark delta as net effect appended after the Mark records (`DEL` for gone paths, then `ADD`/transactions for changed ones, path order); post-Mark groups never copied with their ID (all rewritten, SPEC_ADDON A5 rule 8); ungrouped frames byte-copied | `profiles::merge_profile_delta`, `sweep::online`, `Archive::compact_online` | conforms (tests/p5b_delta.rs; Go `verify` OK on the merged destinations) | not checked |
 | §13.5 | freeze (exclusive gate), capture, merge, verify every reference, durable flush before Switch | `sweep::online` → `merge_profile_delta` (independent reopen of the destination, state equal to the source, every delta object read back; `finish` fsyncs) | conforms | not checked |
 | §13.1.1 | reader pins; every implementation sharing an archive MUST use the same mechanism | `leases::ReaderPin` writes the Go pin files; GC honours them | conforms (same mechanism as Go, as SPEC requires) | conforms |
-| §13.8 | a required extent that cannot be found/verified → GC-blocked, not deleted | repairing Mark error; GC retirement check | conforms | conforms |
+| §13.8 | a required extent that cannot be found/verified → GC-blocked, not deleted | repairing Mark error; GC retirement check | conforms (fixed 2026-12-05: losses keyed by location, equal payload hashes no longer hide a lost extent) | conforms |
 | §13.9 | operator-authorized prune; durable event (generation, blobs/frames, reason, time) before deletion | prepared record before the switch, committed after | conforms | conforms |
 | §13.9 | parity impact analysis over every group touched by a lost frame: HEALTHY / DEGRADED / UNRECOVERABLE | `profile_mark_repairing` impacts | conforms to SPEC_ADDON A1.4 (a group with a missing/damaged member = touched; HEALTHY groups unchanged and not recorded; `DROPPED` for groups without live data) | conforms after patches/go/0001 |
 | §13.9 items 4–5 | schedule parity rebuild for repairable groups or mark them UNPROTECTED/DEGRADED until repaired | repaired immediately in the destination (rebuilt / recomputed) | conforms (rebuild happens in the same compaction) | conforms |
@@ -40,3 +40,14 @@ against the same clause (conforms / finding / not checked).
 - Memory note: the delta merge holds the rewritten delta frames in memory until they are appended (bounded by the post-Mark writes), and the repairing compaction keeps its O(frames) plan (unchanged from P3).
 - GC removes generations above `root.current` (aborted attempts); SPEC defines no such rule explicitly.
 - Prune confirmation by the expected number of lost extents (SPEC requires operator authorization, not this form).
+
+## P6 — read-only mount (SPEC §18.2, SPEC_ADDON A6)
+
+| SPEC clause | Requirement | Rust (where) | Rust | Go |
+|---|---|---|---|---|
+| §18.2 | read-only, `EROFS` for every mutation | `mount.rs` (`ro` option + explicit `EROFS` handlers) | conforms (tests/p6_mount.rs, smoke script) | conforms |
+| §18.2 | public library API only | `Archive::snapshot`, `UnifiedSnapshot` | conforms | conforms |
+| §18.2 / §13.1.1 | one validated generation pinned for the lifetime | snapshot (lease + reader pin) owned by the session | conforms (pin removed at unmount, tested) | conforms |
+| §18.2 | never modify blobs, manifests, indexes, generations, root | lease lock moved from the generation directory to `pins/` | conforms (fixed 2026-12-05; archive checksums equal before/after a mount, tested) | conforms |
+| §13.9 (R11-1) | an UNRECOVERABLE path fails distinct from not found | listed; `EIO` on lookup/read | conforms | **finding:** `ENOENT` (path absent from the tree) |
+| §7 | reads verified, repair from parity | library `read_range`; `EIO` on failure | conforms | conforms |

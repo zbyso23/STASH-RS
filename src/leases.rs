@@ -11,7 +11,9 @@ pub struct GenerationLease { _file:File, _pin:Option<ReaderPin> }
 impl GenerationLease {
  fn open(g:&Path,exclusive:bool)->io::Result<Self>{
   let pin=if exclusive{None}else{ReaderPin::create(g).ok()};
-  let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(g.join("readers.lock"))?;if exclusive{f.try_lock()}else{f.try_lock_shared()}.map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH generation in use"))?;Ok(Self{_file:f,_pin:pin})}
+  // SPEC §18.2: a reader never modifies a generation; the lock lives with the
+  // reader pins (§13.1.1), `pins/<GEN>.readers.lock`
+  let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(g)?)?;if exclusive{f.try_lock()}else{f.try_lock_shared()}.map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH generation in use"))?;Ok(Self{_file:f,_pin:pin})}
  pub fn try_shared(g:&Path)->io::Result<Self>{Self::open(g,false)}
  /// GC must also hold writer.lock exclusively, and keep this guard until deletion ends.
  pub fn try_exclusive(g:&Path)->io::Result<Self>{Self::open(g,true)}
@@ -49,4 +51,12 @@ impl ReaderPin {
 }
 impl Drop for ReaderPin {
  fn drop(&mut self){drop(self.stop.take());if let Some(t)=self.thread.take(){let _=t.join();}let _=std::fs::remove_file(&self.path);}
+}
+
+/// The lease lock file of generation directory `g`.
+pub(crate) fn lock_path(g:&Path)->io::Result<std::path::PathBuf>{
+ let name=g.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("generation-")).ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"not a generation directory"))?;
+ let dir=g.parent().ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"no archive directory"))?.join("pins");
+ std::fs::create_dir_all(&dir)?;
+ Ok(dir.join(format!("{name}.readers.lock")))
 }

@@ -136,7 +136,7 @@ pub(crate) fn collect_aborted(dir:&Path,id:u64)->io::Result<GcOutcome>{
     let g=dir.join(format!("generation-{id:016X}"));if !fs::symlink_metadata(&g)?.file_type().is_dir(){return Err(bad())}
     let lease=match crate::leases::GenerationLease::try_exclusive(&g){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(GcOutcome::Pinned),Err(e)=>return Err(e)};
     let retired=dir.join(format!("retired-{id:016X}"));match fs::symlink_metadata(&retired){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
-    fs::rename(&g,&retired)?;sync(dir)?;fs::remove_dir_all(&retired)?;sync(dir)?;drop(lease);Ok(GcOutcome::Collected)
+    fs::rename(&g,&retired)?;sync(dir)?;fs::remove_dir_all(&retired)?;sync(dir)?;let _=fs::remove_file(crate::leases::lock_path(&g)?);drop(lease);Ok(GcOutcome::Collected)
 }
 pub(crate) fn collect(dir:&Path,id:u64,verify:impl FnOnce(&Path,&Header)->io::Result<()>)->io::Result<GcOutcome>{
     standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;if id>=root.generation_id{return Err(bad())}
@@ -148,7 +148,7 @@ pub(crate) fn collect(dir:&Path,id:u64,verify:impl FnOnce(&Path,&Header)->io::Re
     // A previous Switch may have returned after rename but before fsync.
     sync(&dir.join("root.current"))?;sync(dir)?;
     let retired=dir.join(format!("retired-{id:016X}"));match fs::symlink_metadata(&retired){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
-    fs::rename(&g,&retired)?;sync(dir)?;fs::remove_dir_all(&retired)?;sync(dir)?;drop(lease);Ok(GcOutcome::Collected)
+    fs::rename(&g,&retired)?;sync(dir)?;fs::remove_dir_all(&retired)?;sync(dir)?;let _=fs::remove_file(crate::leases::lock_path(&g)?);drop(lease);Ok(GcOutcome::Collected)
 }
 
 /// Source of one destination frame of a repairing compaction (P2): a verified

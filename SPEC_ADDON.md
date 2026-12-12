@@ -229,6 +229,14 @@ pruned    N emergency prunes gave data up (stash health -v); N paths still UNREC
 unknown   health/<name>: another implementation's health metadata (parity state checked above)
 ```
 
+**`mount`** (on stderr, before serving):
+
+```text
+N objects are hidden by directories of the same name (e.g. "PATH"); read them with <prog> get
+N paths are UNRECOVERABLE (<prog> ls -pruned): listed, but reading them fails with EIO
+mounted ARCHIVE on MOUNTPOINT (read-only snapshot of generation G; mount again to see later commits); Ctrl-C or umount ends it
+```
+
 **Flags** may follow positional arguments; `--` ends flag parsing.
 
 Without the key, `health` on an encrypted archive MAY show the header counts
@@ -283,3 +291,45 @@ nothing is a pure copy, because after it every group is wholly live.
 
 **Status:** confirmed 2026-12-05; implemented by both the regular and the
 repairing compaction of the Rust implementation.
+
+
+---
+
+## A6. Read-only mount view (SPEC §18.2)
+
+SPEC §18.2 fixes the safety rules (read-only, one pinned generation, public
+API only, `EROFS` for every mutation, nothing in the archive modified). This
+part fixes the view, so that two implementations show the same tree.
+
+1. **Tree.** A live object path `a/b/c` is the regular file `c` in directory
+   `a/b`; directories exist implicitly (a directory exists when a live object
+   or a standing UNRECOVERABLE path lies below it). Names compare bytewise.
+2. **Shadowing.** When a path is both an object and a directory prefix
+   (`a` and `a/b`), the directory wins; the object is not shown. The mount
+   reports their number and one example (A3) and they stay readable through
+   the library (`get`).
+3. **UNRECOVERABLE paths** (SPEC §13.9, a standing marker and no live
+   version) are listed in their directory, so that tools do not take the loss
+   for a deletion; `lookup`/`stat`/`open`/`read` of such a path fail with
+   `EIO`, never `ENOENT`.
+4. **Attributes.** Files `0444`, directories `0555`; owner and group of the
+   archive directory; size = object length; `nlink` 1 / 2; all times = the
+   moment of mounting; `blksize` 65,536. Mount options `ro, nosuid, nodev,
+   noexec, default_permissions`, file-system name `stash`.
+5. **Extended attributes** of a file: `user.stash.version` (decimal
+   `file_ver`) and `user.stash.extents` (decimal number of manifest extents);
+   none on directories; all others `ENODATA`.
+6. **statfs:** block size 4096, blocks = ⌈total bytes of the shown files /
+   4096⌉, no free blocks, files = number of shown files, name length 255.
+7. **Reads** return verified bytes only (parity repair allowed, SPEC §7);
+   damage that cannot be repaired is `EIO`, never zeros or partial data.
+8. **Mutations:** `EROFS` (create, mknod, mkdir, unlink, rmdir, symlink,
+   link, rename, setattr/truncate, write, open for writing or with
+   `O_TRUNC`, setxattr, removexattr, fallocate, copy_file_range).
+9. **Lifetime.** The snapshot and its reader pin (A4) are held until unmount;
+   SIGINT/SIGTERM unmount cleanly. A reader's lease lock lives in
+   `pins/<GEN>.readers.lock` (never inside a generation directory).
+
+**Status:** proposed 2026-12-05 with the P6 implementation (points 1, 2, 4–6
+match the Go reference; point 3 differs from it: Go answers `ENOENT` for an
+UNRECOVERABLE path, contrary to SPEC §13.9).

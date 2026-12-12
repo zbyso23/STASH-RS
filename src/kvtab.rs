@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
     hash::BuildHasher,
-    rc::Rc,
+    sync::Arc,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     ops::Bound,
@@ -72,7 +72,7 @@ fn bloom_probe(h: u64, i: u64, bits: u64) -> (usize, u64) {
     let b = h.wrapping_add(i.wrapping_mul(h2)) & (bits - 1);
     ((b / 64) as usize, 1u64 << (b % 64))
 }
-type Decoded = Rc<Vec<(Vec<u8>, Option<Vec<u8>>)>>;
+type Decoded = Arc<Vec<(Vec<u8>, Option<Vec<u8>>)>>;
 /// LRU of decoded blocks (Go kvtab `Cache`), bounded in bytes.
 #[derive(Default)]
 struct Cache {
@@ -283,7 +283,7 @@ impl Table {
             return Ok(d);
         }
         let b = &r.blocks[i];
-        let d: Decoded = Rc::new(decode_records(&self.read_block(r, b)?)?);
+        let d: Decoded = Arc::new(decode_records(&self.read_block(r, b)?)?);
         self.cache.borrow_mut().put((r.id, i), d.clone(), b.len as usize * 2);
         Ok(d)
     }

@@ -76,6 +76,10 @@ fn commands() -> Vec<Cmd> {
         ], run: cmd_compact },
         Cmd { name: "health", args: "<archive>", help: "show emergency prunes and UNRECOVERABLE data", min: 1, max: Some(1), flags: &[("v", true, "list the lost extents, versions and parity groups")], run: cmd_health },
         Cmd { name: "gc", args: "<archive>", help: "remove unused old generations", min: 1, max: Some(1), flags: &[], run: cmd_gc },
+        #[cfg(feature = "fuse")]
+        Cmd { name: "mount", args: "<archive> <mountpoint>", help: "mount a read-only snapshot of the archive (FUSE) until unmounted", min: 2, max: Some(2), flags: &[
+            ("allow-other", true, "let other users access the mount (needs user_allow_other in /etc/fuse.conf)"),
+        ], run: cmd_mount },
         Cmd { name: "recover", args: "<archive>", help: "raw recovery scan from the blob files (read-only; exit 3 on damage)", min: 1, max: Some(1), flags: RECOVER_FLAGS, run: cmd_recover },
         Cmd { name: "salvage", args: "<archive> <new-archive>", help: "recover the current versions into a new archive", min: 2, max: Some(2), flags: RECOVER_FLAGS, run: cmd_salvage },
     ]
@@ -814,6 +818,22 @@ fn cmd_health(f: &Flags, a: &[String]) -> Result<(), Failure> {
 fn cmd_gc(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let removed = open(f, &a[0])?.gc()?;
     println!("removed generations {}", gens(&removed));
+    Ok(())
+}
+
+#[cfg(feature = "fuse")]
+fn cmd_mount(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let ar = open(f, &a[0])?;
+    let m = stash_rs::mount::Mount::prepare(&ar, Path::new(&a[0]))?;
+    let s = &m.summary;
+    if s.shadowed_count > 0 {
+        eprintln!("{} objects are hidden by directories of the same name (e.g. {:?}); read them with stash-rs get", s.shadowed_count, s.shadowed[0]);
+    }
+    if s.unrecoverable > 0 {
+        eprintln!("{} paths are UNRECOVERABLE (stash-rs ls -pruned): listed, but reading them fails with EIO", s.unrecoverable);
+    }
+    eprintln!("mounted {} on {} (read-only snapshot of generation {}; mount again to see later commits); Ctrl-C or umount ends it", a[0], a[1], s.generation);
+    m.run(Path::new(&a[1]), &stash_rs::mount::MountOptions { allow_other: f.bool("allow-other") })?;
     Ok(())
 }
 

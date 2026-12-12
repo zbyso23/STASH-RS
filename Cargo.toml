@@ -7,11 +7,17 @@ edition = "2021"
 blake3 = "1.5"
 # P5 (2026-12-05): parsing Go-compatible health records (EMERGENCY_PRUNE); see docs/DEPENDENCIES.md
 serde_json = "1"
+# P6 (2026-12-05): read-only FUSE mount (SPEC §18.2); see docs/DEPENDENCIES.md
+fuser = { version = "0.19", default-features = false, optional = true }
+# P6: unmount cleanly on SIGINT/SIGTERM (safe flag API)
+signal-hook = { version = "0.4", default-features = false, optional = true }
 stash-aead = { path = "crates/aead", optional = true }
 stash-zstd = { path = "crates/zstd", optional = true }
 stash-sha-ni = { path = "crates/sha-ni", optional = true }
 [features]
-default = ["hw-accel"]
+default = ["hw-accel", "fuse"]
+# P6: `stash-rs mount` (Linux FUSE, pure-Rust session over /dev/fuse, mounted through fusermount3)
+fuse = ["dep:fuser", "dep:signal-hook"]
 hw-accel = ["dep:stash-sha-ni"]
 
 zstd-system = ["dep:stash-zstd"]

@@ -1781,7 +1781,11 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
     for (b,scan) in &disc.scans{for f in &scan.frames{if f.overlap_conflict{continue;}valid.entry((*b,f.record.frame_hash)).or_default().push(f.record.clone());}}
     let mut member_of=BTreeMap::<(u8,u64),(u32,usize)>::new();
     for g in disc.groups.values(){if g.conflict{continue;}for (i,m) in g.members.iter().enumerate(){if let Some(m)=m{member_of.insert((m.blob,m.offset),(g.id,i));}}}
-    let mut chosen=BTreeSet::<(u8,u64)>::new();let mut lost=BTreeSet::<(u8,[u8;32])>::new();
+    let mut chosen=BTreeSet::<(u8,u64)>::new();
+    // lost locations, keyed by the location itself: equal payload hashes are legal
+    // (repeated content), so a rebuilt frame stands only for the entries it carries
+    let mut lost=BTreeSet::<(u8,[u8;32],String,u64,u64)>::new();
+    let carried=|bytes:&[u8]|->io::Result<([u8;32],Vec<(String,u64,u64)>)>{let p=crate::regroup::frame_parts(&h,&keys,bytes,frame_budget)?;let packed=p.t.block_type==2;Ok((p.t.hash_payload,p.entries.into_iter().map(|(path,v,o,_)|(path,v,if packed{0}else{o})).collect()))};
     // equal payload hashes are legal (repeated content): with several candidates the
     // frame whose entry names this (path, file_ver, offset, length) is chosen
     for o in snap.objects.iter()?{let (path,ver,locs)=o?;let (path,ver)=(&path,&ver);for (b,hash,off,len) in &locs{
@@ -1797,7 +1801,7 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
             }
             hit
         };
-        match pick{Some(o)=>{chosen.insert((*b,o));}None=>{lost.insert((*b,*hash));}}
+        match pick{Some(o)=>{chosen.insert((*b,o));}None=>{lost.insert((*b,*hash,path.clone(),*ver,*off));}}
     }}
     let had_lost=!lost.is_empty();
     let mut live_groups:BTreeSet<u32>=chosen.iter().filter_map(|k|member_of.get(k).map(|v|v.0)).collect();
@@ -1810,7 +1814,7 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
         let Ok(staged)=crate::profile_recovery::recover_profile_discovered_staged(&h,Some(&keys),g,&mut readers,&scratch,1<<20,frame_budget) else{continue};
         let mut out=Vec::new();
         for mut s in staged{let mut b=Vec::new();s.frame.seek(SeekFrom::Start(0))?;s.frame.read_to_end(&mut b)?;let t=decode_frame_tail(&b).map_err(err!())?.trailer;
-            if lost.iter().any(|(_,hh)|*hh==t.hash_payload){live_groups.insert(g.id);}out.push((s.index,b,t));}
+            {let (_,es)=carried(&b)?;if lost.iter().any(|x|x.1==t.hash_payload&&es.iter().any(|e|e.0==x.2&&e.1==x.3&&e.2==x.4)){live_groups.insert(g.id);}}out.push((s.index,b,t));}
         rebuilt_by_group.insert(g.id,out);
     }
     let mut frames=Vec::<PlannedFrame>::new();let mut rebuilt=0usize;let mut recomputed=0usize;
@@ -1850,7 +1854,7 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
                 if !whole{
                     let mut regrouped=0;
                     for (r,n) in raws.into_iter().flatten().zip(lives){
-                        if r.1{let t=decode_frame_tail(&r.0).map_err(err!())?.trailer;lost.retain(|(_,hh)|*hh!=t.hash_payload);}
+                        if r.1{let (hh,es)=carried(&r.0)?;lost.retain(|x|!(x.1==hh&&es.iter().any(|e|e.0==x.2&&e.1==x.3&&e.2==x.4)));}
                         if n>0{regroup.push((*id,RegroupSrc::Bytes(r.0)));regrouped+=1;}
                     }
                     if g.members.iter().any(|x|x.is_none()){impacts.push(GroupImpact{id:*id,k,m,present:k+g.members[k..].iter().flatten().count(),unrecoverable:false,regrouped,held_live:true});}
@@ -1868,10 +1872,11 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
                 frames.push(PlannedFrame{dest_blob:loc.blob,src:FrameSrc::Source{blob:loc.blob,offset:loc.offset},record:rec});
             }else if let Some((_,bytes,t))=rebuilt_here.iter().find(|(x,_,_)|*x==i){
                 // the blob its loc names; encrypted: the blob its nonce names; else an unused one
-                let mut dest=lost.iter().find(|(_,hh)|*hh==t.hash_payload).map(|(b,_)|*b);
+                let (hh,es)=carried(bytes)?;let mine=|x:&(u8,[u8;32],String,u64,u64)|x.1==hh&&es.iter().any(|e|e.0==x.2&&e.1==x.3&&e.2==x.4);
+                let mut dest=lost.iter().find(|x|mine(x)).map(|x|x.0);
                 if dest.is_none()&&h.encrypted(){let origin=u64::from(u32::from_le_bytes(bytes[16..20].try_into().unwrap()));for b in 0..blob_count{if frame_nonce(origin,b,t.frame_ordinal).ok().as_ref().map(|n|&n[..])==bytes.get(16..28){dest=Some(b);}}}
                 let dest=match dest{Some(b)=>{used.insert(b);b}None=>place(i,&mut used)};
-                lost.retain(|(_,hh)|*hh!=t.hash_payload);
+                lost.retain(|x|!mine(x));
                 data_bytes[i]=Some(bytes.clone());rebuilt+=1;
                 frames.push(PlannedFrame{dest_blob:dest,src:FrameSrc::Bytes(bytes.clone()),record:IndexRecord{frame_hash:t.hash_payload,physical_offset:0,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal}});
             }else{
@@ -1921,7 +1926,8 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
     // every committed extent nothing could provide (counted per manifest location, like Go)
     let mut lost_locs=Vec::new();let mut lost_versions=BTreeSet::new();
     if !lost.is_empty(){
-        for o in snap.objects.iter()?{let (path,ver,locs)=o?;for (b,hash,off,_) in &locs{if lost.contains(&(*b,*hash)){lost_locs.push(LostLoc{path:path.clone(),ver,off:*off,blob:*b,hash:*hash});lost_versions.insert((path.clone(),ver));}}}
+        for (b,hash,path,ver,off) in &lost{lost_locs.push(LostLoc{path:path.clone(),ver:*ver,off:*off,blob:*b,hash:*hash});lost_versions.insert((path.clone(),*ver));}
+        lost_locs.sort_by(|a,b|(a.path.as_bytes(),a.ver,a.off).cmp(&(b.path.as_bytes(),b.ver,b.off)));
     }
     if !lost_locs.is_empty()&&!prune{
         let e=&lost_locs[0];
@@ -2031,7 +2037,7 @@ fn stage_finish_repair(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_r
     if let Some(p)=prune{
         let unavailable:Vec<u8>=(0..h.blob_count).filter(|b|!plan.readers.iter().any(|(x,_)|x==b)).collect();
         let r=crate::health::PruneReport{record:crate::health::prune_name(dest.generation_id,false),lost_extents:plan.lost.len() as u64,lost_versions:plan.lost_versions.len() as u64,superseded_versions:0,
-            unrecoverable_groups:plan.impacts.iter().filter(|i|i.unrecoverable).count() as u64,rebuilt_groups:plan.impacts.iter().filter(|i|!i.unrecoverable&&i.held_live&&i.regrouped==0).count() as u64,regrouped_members:plan.impacts.iter().map(|i|i.regrouped as u64).sum(),unavailable_blobs:unavailable};
+            unrecoverable_groups:plan.impacts.iter().filter(|i|i.unrecoverable).count() as u64,rebuilt_groups:plan.impacts.iter().filter(|i|!i.unrecoverable&&i.held_live&&i.regrouped==0).count() as u64,regrouped_members:plan.impacts.iter().filter(|i|i.unrecoverable).map(|i|i.regrouped as u64).sum(),unavailable_blobs:unavailable};
         let mut lost=plan.lost.clone();lost.sort_by(|a,b|(a.blob,a.hash,a.path.as_bytes(),a.ver,a.off).cmp(&(b.blob,b.hash,b.path.as_bytes(),b.ver,b.off)));
         let mut impacts=plan.impacts.clone();impacts.sort_by_key(|i|i.id);
         let mut details=lost.iter().map(|l|Ok(crate::health::PruneDetail{kind:"extent".into(),path:l.path.clone(),file_ver:l.ver,offset:l.off,blob:l.blob,hash:hex(&l.hash),..Default::default()}))
