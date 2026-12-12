@@ -156,3 +156,7 @@ See FIX_BF_AUDIT.md: explicit Go path policy, conservative three-profile blob-ta
 ## RS.7A — BASELINE Global Mark
 
 See RS7A_MARK.md. Read-only mark plan and four targeted tests in each debug configuration; Sweep/Switch/GC/HARDENED pending. Prior FIX.B–F full release failure remains open.
+
+## RS.7B–C — Offline staged opaque Sweep
+
+See RS7BC_SWEEP.md. New shared destination builder, BASELINE and FAST/SECURE stage APIs, byte-preserving frame copy, rebuilt physical indexes, flattened destination manifest with destination SECURE manifest nonce namespace, and explicit-generation destination replay. Targeted debug Mark+Sweep 7/7 full features and 5/5 scalar; full-feature debug incomplete after 86 completed passes due to time limit. No publication or GC. Existing writer limitations and incomplete source/destination validation gates are documented. RS.7D remains next, including generation-aware mutation and Freeze/Merge/verified durable Switch; RS.7E–G pending.

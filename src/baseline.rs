@@ -174,14 +174,14 @@ fn decimal(v: J) -> Result<u64> {
 fn pop(m: &mut BTreeMap<String, J>, k: &str) -> Result<J> {
     m.remove(k).ok_or(Error::Invalid)
 }
-#[derive(Debug)]
+#[derive(Debug,PartialEq,Eq)]
 struct Loc {
     blob:u8,
     hash: [u8; 32],
     offset: u64,
     len: u64,
 }
-#[derive(Debug)]
+#[derive(Debug,PartialEq,Eq)]
 struct Version {
     ver: u64,
     loc: Vec<Loc>,
@@ -725,6 +725,9 @@ pub struct CompactionMark {
 /// max_records bounds manifest and physical inventories, not process RSS.
 pub fn mark_compaction(dir: &Path, budget: u64, max_records: usize) -> Result<CompactionMark> {
     let _gate = crate::leases::snapshot_gate(dir).map_err(|_| Error::Invalid)?;
+    mark_under_gate(dir,budget,max_records)
+}
+fn mark_under_gate(dir:&Path,budget:u64,max_records:usize)->Result<CompactionMark>{
     let (root, g, mut blobs) = open_blobs(dir, budget)?;
     let _lease = crate::leases::GenerationLease::try_shared(&g).map_err(|_| Error::Invalid)?;
     let indices = scan_blobs(&mut blobs, max_records)?;
@@ -791,4 +794,23 @@ pub fn mark_compaction(dir: &Path, budget: u64, max_records: usize) -> Result<Co
     }
     frames.sort_unstable_by_key(|f| (f.blob, f.record.physical_offset));
     Ok(CompactionMark { generation_id: root.generation_id, last_seq: state.last_seq, objects, frames, reclaimable_bytes })
+}
+/// Build a durable but inactive generation under an exclusive writer gate.
+/// No switch, deletion, or concurrent delta merge is performed.
+pub fn stage_compaction(dir:&Path,budget:u64,max_records:usize)->std::io::Result<crate::sweep::StagedGeneration>{
+    use crate::sweep as s;
+    let _gate=s::gate(dir)?;let plan=mark_under_gate(dir,budget,max_records).map_err(s::err)?;
+    let (_,source,mut blobs)=open_blobs(dir,budget).map_err(s::err)?;let h=blobs[0].header.clone();
+    let state=replay_graph(&source,max_records,true,|_,_|Ok(())).map_err(s::err)?;
+    let lines=state.live.values().try_fold(0usize,|a,v|a.checked_add(s::lines(v.loc.len())).ok_or_else(s::bad))?;if lines>max_records{return Err(s::bad())}
+    let (dest,g)=s::reserve(dir,&h)?;
+    if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;s::write_alloc(&g,&dest,4,0,a.reserved_through)?;}
+    let bytes=s::copy_frames(&dest,&g,&mut blobs,&plan.frames,budget,|h,b|Ok(verify_store(b,h)?.trailer))?;
+    let mut m=std::fs::OpenOptions::new().create_new(true).write(true).open(g.join("manifest.jsonl"))?;let mut seq=1u64;
+    for (p,v) in &state.live{let loc:Vec<_>=v.loc.iter().map(|l|format!("[{},\"{}\",\"{}\",\"{}\"]",l.blob,hex(&l.hash),l.offset,l.len)).collect();s::manifest_records(p,v.ver,&loc,|op,fields|{writeln!(m,"{{\"seq\":\"{seq}\",\"op\":\"{op}\",{}",&fields[1..])?;seq+=1;Ok(())})?;}m.sync_all()?;s::finish(&g)?;
+    let mut check=Vec::new();for b in 0..dest.blob_count{let reader=BlobReader::open(File::open(g.join(format!("frames/blob-{b:02X}.stash")))?,budget).map_err(s::err)?;if reader.header!=dest{return Err(s::bad())}check.push(reader);}
+    let indices=scan_blobs(&mut check,max_records).map_err(s::err)?;
+    let replay=replay_graph(&g,max_records,false,|path,v|{for l in &v.loc{let i=l.blob as usize;resolve_extent(check.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())}).map_err(s::err)?;
+    if replay.live!=state.live{return Err(s::bad())}
+    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:plan.frames.len(),copied_bytes:bytes})
 }

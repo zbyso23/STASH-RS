@@ -36,3 +36,5 @@ pub mod resources;
 pub mod leases;
 
 mod go_stream_safe_tables;
+
+pub mod sweep;

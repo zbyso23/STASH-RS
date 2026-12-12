@@ -567,6 +567,10 @@ impl ProfileSnapshot {
             _=>return Err(bad()),
         }
         let root = Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err)?;
+        Self::open_generation(dir,root,profile,dek,budget,max_records)
+    }
+    // Private explicit-generation reader: staging never changes root.current.
+    fn open_generation(dir:&Path,root:Root,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
         let g = dir.join(format!("generation-{:016X}", root.generation_id));
         let lease=crate::leases::GenerationLease::try_shared(&g)?;
         let mut blob = File::open(g.join("frames/blob-00.stash"))?;
@@ -635,8 +639,11 @@ impl ProfileSnapshot {
         path: &str,
         offset: u64,
         length: u64,
-        mut out: impl Write,
+        out: impl Write,
     ) -> io::Result<()> {
+        self.read_range_observed(path,offset,length,out,|_,_|{})
+    }
+    fn read_range_observed(&mut self,path:&str,offset:u64,length:u64,mut out:impl Write,mut observe:impl FnMut(u8,u64))->io::Result<()> {
         validate_path(path.as_bytes()).map_err(err)?;
         let size = self.stat(path).ok_or_else(bad)?.length;
         let end = offset.checked_add(length).ok_or_else(bad)?;
@@ -727,10 +734,11 @@ impl ProfileSnapshot {
                 if (t.block_type == 0 && data.len() as u64 != len) || found.is_some() {
                     return Err(bad());
                 }
-                found = Some(crate::crypto::SecretBytes::new(object.get(range.0..range.1).ok_or_else(bad)?.to_vec()));
+                found = Some((r.physical_offset,crate::crypto::SecretBytes::new(object.get(range.0..range.1).ok_or_else(bad)?.to_vec())));
             }
-            let data = found.ok_or_else(bad)?;
+            let (physical,data) = found.ok_or_else(bad)?;
             out.write_all(&data)?;
+            observe(b,physical);
         }
         Ok(())
     }
@@ -1012,4 +1020,27 @@ pub fn repair_profile_blob_tail(dir:&Path,profile:Profile,dek:&[u8;32],ordinal:u
     }).map_err(err)?;
     if replay.max_ver.is_some_and(|v|v>=va.reserved_through)||replay.last_seq>=ma.reserved_through{return Err(bad());}
     let f=OpenOptions::new().write(true).open(g.join(format!("frames/blob-{ordinal:02X}.stash")))?;let removed=f.metadata()?.len().checked_sub(end).ok_or_else(bad)?;if removed!=0{f.set_len(end)?;f.sync_all()?;}Ok(removed)
+}
+/// Offline opaque Sweep. Source gate stays exclusive throughout. The returned
+/// generation is inactive and must not be published without Freeze/Verify.
+pub fn stage_profile_compaction(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{
+    use crate::{sweep as s,baseline::MarkedFrame,core::BlobReader};use std::collections::BTreeMap;
+    let _gate=s::gate(dir)?;let mut snap=ProfileSnapshot::open_under_writer_gate(dir,profile,dek,budget,max_records)?;
+    let mut wanted=BTreeSet::new();
+    for o in snap.list(){snap.read_range_observed(&o.path,0,o.length,io::sink(),|b,off|{wanted.insert((b,off));})?;}
+    let h=snap.h.clone();let source=dir.join(format!("generation-{:016X}",h.generation_id));let keys=derive_keys(dek,&h.archive_id);
+    let mut blobs=Vec::new();let mut all=Vec::new();let mut groups=BTreeMap::<u32,Vec<(usize,MasterTrailer)>>::new();let mut live_groups=BTreeSet::new();let mut chosen=BTreeSet::new();
+    for b in 0..h.blob_count{let path=source.join(format!("frames/blob-{b:02X}.stash"));let size=fs::metadata(&path)?.len();let mut blob=BlobReader::open(File::open(path)?,budget as u64).map_err(err)?;let mut off=64;while off<size{if all.len()>=max_records||all.len().checked_mul(256).ok_or_else(bad)?>budget{return Err(bad())}let raw=blob.read_raw_at_bounded(off,budget as u64).map_err(err)?;let t=crate::profile_recovery::verify_member(&h,Some(&keys),&raw,budget).map_err(err)?;let i=all.len();let selected=wanted.remove(&(b,off));if selected&&t.block_type==1{return Err(bad())}if selected{chosen.insert(i);if t.group_id!=0{live_groups.insert(t.group_id);}}if t.group_id!=0{groups.entry(t.group_id).or_default().push((i,t.clone()));}all.push(MarkedFrame{blob:b,record:IndexRecord{frame_hash:t.hash_payload,physical_offset:off,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal}});off=off.checked_add(raw.len() as u64).ok_or_else(bad)?;}if off!=size{return Err(bad())}blobs.push(blob);}
+    if !wanted.is_empty(){return Err(bad())}
+    for id in live_groups{let ms=groups.get(&id).ok_or_else(bad)?;let t=&ms[0].1;let(k,m,q)=(t.group_k as usize,t.group_m as usize,t.frame_quanta);let n=k+m;if ms.len()!=n||ms.iter().map(|(i,_)|all[*i].blob).collect::<BTreeSet<_>>().len()<2||u64::from(q)*4096*(2*n+k+4) as u64>budget as u64{return Err(bad())}let mut frames=vec![None;n];for(i,t)in ms{let slot=frames.get_mut(t.group_index as usize).ok_or_else(bad)?;if slot.is_some()||(t.group_k as usize,t.group_m as usize,t.frame_quanta)!=(k,m,q){return Err(bad())}let f=&all[*i];*slot=Some(blobs[f.blob as usize].read_raw_at_bounded(f.record.physical_offset,budget as u64).map_err(err)?);chosen.insert(*i);}crate::profile_recovery::recover_profile_group(&h,Some(&keys),id,q,k,m,&frames,budget).map_err(err)?;}
+    let frames:Vec<_>=all.into_iter().enumerate().filter_map(|(i,f)|chosen.contains(&i).then_some(f)).collect();
+    let lines=snap.objects.values().try_fold(0usize,|a,(_,ls)|a.checked_add(s::lines(ls.len())).ok_or_else(bad))?;if lines>max_records{return Err(bad())}
+    let (dest,g)=s::reserve(dir,&h)?;s::write_alloc(&g,&dest,2,0,lines as u64+1)?;for b in 0..h.blob_count{s::write_alloc(&g,&dest,3,b,0)?;}if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;if groups.keys().any(|id|u64::from(*id)>=a.reserved_through){return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through)?;}s::sync(&g.join("alloc"))?;s::sync(&g)?;
+    let bytes=s::copy_frames(&dest,&g,&mut blobs,&frames,budget as u64,|h,b|crate::profile_recovery::verify_member(h,Some(&keys),b,budget))?;
+    let mut journal=OpenOptions::new().create_new(true).write(true).open(g.join("manifest.jsonl"))?;let mut chain=ManifestChain::new(&h.archive_id,dest.generation_id,"manifest.jsonl").map_err(err)?;let mut seq=1u64;
+    for (p,(v,ls)) in &snap.objects{let loc:Vec<_>=ls.iter().map(|(b,hash,off,len)|format!("[{b},\"{}\",\"{off}\",\"{len}\"]",hex(hash))).collect();s::manifest_records(p,*v,&loc,|op,fields|{let line=if h.encrypted(){chain.seal_record(&keys,seq,&format!("{op}_ENC"),fields,budget).map_err(err)?}else{format!("{{\"seq\":\"{seq}\",\"op\":\"{op}\",{}\n",&fields[1..]).into_bytes()};if line.len()>budget||line.len()>1048577{return Err(bad())}journal.write_all(&line)?;seq+=1;Ok(())})?;}journal.sync_all()?;s::finish(&g)?;
+    let mut check=ProfileSnapshot::open_generation(dir,Root{generation_id:dest.generation_id,archive_id:dest.archive_id},profile,dek,budget,max_records)?;
+    if check.objects!=snap.objects{return Err(bad())}
+    for o in check.list(){check.read_range(&o.path,0,o.length,io::sink())?;}
+    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:frames.len(),copied_bytes:bytes})
 }

@@ -1,0 +1,37 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0425]: cannot find function `stage_compaction` in this scope
+   --> tests/rs7_sweep.rs:4:363
+    |
+  4 | ...k_compaction(&t.0,65536,100).unwrap();let s=stage_compaction(&t.0,65536,100).unwrap();assert_eq!(s.generation_id,1);assert_eq!(f...
+    |                                                ^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `mark_compaction` defined here
+   --> src/baseline.rs:726:1
+    |
+726 | pub fn mark_compaction(dir: &Path, budget: u64, max_records: usize) -> Result<CompactionMark> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+  4 - #[test]fn baseline_sweep_preserves_live_and_root(){let t=Temp::new("base");let mut a=&b"old"[..];create_snapshot_stream_linked(&t.0,2,2,&mut[("a",3,&mut a)],65536,100).unwrap();append_linked_snapshot(&t.0,"a",3,&mut &b"new"[..],65536,100,Some(1)).unwrap();let root=fs::read(t.0.join("root.current")).unwrap();let p=mark_compaction(&t.0,65536,100).unwrap();let s=stage_compaction(&t.0,65536,100).unwrap();assert_eq!(s.generation_id,1);assert_eq!(fs::read(t.0.join("root.current")).unwrap(),root);let g=t.0.join("generation-0000000000000001");assert!(!fs::read_to_string(g.join("manifest.jsonl")).unwrap().contains("LINK_MANIFEST"));for f in p.frames{let name=format!("frames/blob-{:02X}.stash",f.blob);let src=fs::read(t.0.join("generation-0000000000000000").join(&name)).unwrap();let dst=fs::read(g.join(name)).unwrap();let off=f.record.physical_offset as usize;assert_eq!(&src[off..off+f.record.frame_quanta as usize*4096],&dst[64..]);}let s2=stage_compaction(&t.0,65536,100).unwrap();assert_eq!(s2.generation_id,2);}
+  4 + #[test]fn baseline_sweep_preserves_live_and_root(){let t=Temp::new("base");let mut a=&b"old"[..];create_snapshot_stream_linked(&t.0,2,2,&mut[("a",3,&mut a)],65536,100).unwrap();append_linked_snapshot(&t.0,"a",3,&mut &b"new"[..],65536,100,Some(1)).unwrap();let root=fs::read(t.0.join("root.current")).unwrap();let p=mark_compaction(&t.0,65536,100).unwrap();let s=mark_compaction(&t.0,65536,100).unwrap();assert_eq!(s.generation_id,1);assert_eq!(fs::read(t.0.join("root.current")).unwrap(),root);let g=t.0.join("generation-0000000000000001");assert!(!fs::read_to_string(g.join("manifest.jsonl")).unwrap().contains("LINK_MANIFEST"));for f in p.frames{let name=format!("frames/blob-{:02X}.stash",f.blob);let src=fs::read(t.0.join("generation-0000000000000000").join(&name)).unwrap();let dst=fs::read(g.join(name)).unwrap();let off=f.record.physical_offset as usize;assert_eq!(&src[off..off+f.record.frame_quanta as usize*4096],&dst[64..]);}let s2=stage_compaction(&t.0,65536,100).unwrap();assert_eq!(s2.generation_id,2);}
+    |
+
+error[E0425]: cannot find function `stage_compaction` in this scope
+   --> tests/rs7_sweep.rs:4:945
+    |
+  4 | ...e_quanta as usize*4096],&dst[64..]);}let s2=stage_compaction(&t.0,65536,100).unwrap();assert_eq!(s2.generation_id,2);}
+    |                                                ^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `mark_compaction` defined here
+   --> src/baseline.rs:726:1
+    |
+726 | pub fn mark_compaction(dir: &Path, budget: u64, max_records: usize) -> Result<CompactionMark> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+  4 - #[test]fn baseline_sweep_preserves_live_and_root(){let t=Temp::new("base");let mut a=&b"old"[..];create_snapshot_stream_linked(&t.0,2,2,&mut[("a",3,&mut a)],65536,100).unwrap();append_linked_snapshot(&t.0,"a",3,&mut &b"new"[..],65536,100,Some(1)).unwrap();let root=fs::read(t.0.join("root.current")).unwrap();let p=mark_compaction(&t.0,65536,100).unwrap();let s=stage_compaction(&t.0,65536,100).unwrap();assert_eq!(s.generation_id,1);assert_eq!(fs::read(t.0.join("root.current")).unwrap(),root);let g=t.0.join("generation-0000000000000001");assert!(!fs::read_to_string(g.join("manifest.jsonl")).unwrap().contains("LINK_MANIFEST"));for f in p.frames{let name=format!("frames/blob-{:02X}.stash",f.blob);let src=fs::read(t.0.join("generation-0000000000000000").join(&name)).unwrap();let dst=fs::read(g.join(name)).unwrap();let off=f.record.physical_offset as usize;assert_eq!(&src[off..off+f.record.frame_quanta as usize*4096],&dst[64..]);}let s2=stage_compaction(&t.0,65536,100).unwrap();assert_eq!(s2.generation_id,2);}
+  4 + #[test]fn baseline_sweep_preserves_live_and_root(){let t=Temp::new("base");let mut a=&b"old"[..];create_snapshot_stream_linked(&t.0,2,2,&mut[("a",3,&mut a)],65536,100).unwrap();append_linked_snapshot(&t.0,"a",3,&mut &b"new"[..],65536,100,Some(1)).unwrap();let root=fs::read(t.0.join("root.current")).unwrap();let p=mark_compaction(&t.0,65536,100).unwrap();let s=stage_compaction(&t.0,65536,100).unwrap();assert_eq!(s.generation_id,1);assert_eq!(fs::read(t.0.join("root.current")).unwrap(),root);let g=t.0.join("generation-0000000000000001");assert!(!fs::read_to_string(g.join("manifest.jsonl")).unwrap().contains("LINK_MANIFEST"));for f in p.frames{let name=format!("frames/blob-{:02X}.stash",f.blob);let src=fs::read(t.0.join("generation-0000000000000000").join(&name)).unwrap();let dst=fs::read(g.join(name)).unwrap();let off=f.record.physical_offset as usize;assert_eq!(&src[off..off+f.record.frame_quanta as usize*4096],&dst[64..]);}let s2=mark_compaction(&t.0,65536,100).unwrap();assert_eq!(s2.generation_id,2);}
+    |
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs7_sweep") due to 2 previous errors

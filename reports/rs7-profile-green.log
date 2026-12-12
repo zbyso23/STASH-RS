@@ -1,0 +1,20 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.47s
+     Running tests/rs7_mark.rs (target/debug/build/stash-rs/ce59c05cb85f3c52/out/rs7_mark-ce59c05cb85f3c52)
+
+running 4 tests
+test mark_packed_frame_once ... ok
+test mark_linked_live_versions_only ... ok
+test mark_dead_group_members_and_refuse_missing_parity ... ok
+test mark_keeps_parity_siblings ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/rs7_sweep.rs (target/debug/build/stash-rs/b405ecc62f54a67a/out/rs7_sweep-b405ecc62f54a67a)
+
+running 2 tests
+test baseline_sweep_preserves_live_and_root ... ok
+test profile_opaque_sweep ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

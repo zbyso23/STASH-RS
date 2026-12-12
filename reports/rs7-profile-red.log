@@ -1,0 +1,20 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0425]: cannot find function `stage_profile_compaction` in this scope
+   --> tests/rs7_sweep.rs:6:385
+    |
+  6 | ....0.join("root.current")).unwrap();let s=stage_profile_compaction(&t.0,profile,&key,1<<20,100).unwrap();assert_eq!(s.copied_frame...
+    |                                            ^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `stage_compaction` defined here
+   --> src/baseline.rs:800:1
+    |
+800 | pub fn stage_compaction(dir:&Path,budget:u64,max_records:usize)->std::io::Result<crate::sweep::StagedGeneration>{
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+  6 - #[test]fn profile_opaque_sweep(){use stash_rs::profiles::*;use stash_rs::wire::*;for profile in [Profile::Fast,Profile::Secure]{let t=Temp::new(&format!("{profile:?}"));let key=[17;32];create_profile_snapshot(&t.0,profile,&key,2,&[("a",b"old")],1<<20).unwrap();append_profile(&t.0,profile,&key,"a",b"new",1<<20,100).unwrap();let root=fs::read(t.0.join("root.current")).unwrap();let s=stage_profile_compaction(&t.0,profile,&key,1<<20,100).unwrap();assert_eq!(s.copied_frames,1);assert_eq!(fs::read(t.0.join("root.current")).unwrap(),root);let src=fs::read(t.0.join("generation-0000000000000000/frames/blob-00.stash")).unwrap();let dst=fs::read(t.0.join("generation-0000000000000001/frames/blob-00.stash")).unwrap();assert_eq!(&src[src.len()-(dst.len()-64)..],&dst[64..]); // test-only publication, production Switch is not implemented.
+  6 + #[test]fn profile_opaque_sweep(){use stash_rs::profiles::*;use stash_rs::wire::*;for profile in [Profile::Fast,Profile::Secure]{let t=Temp::new(&format!("{profile:?}"));let key=[17;32];create_profile_snapshot(&t.0,profile,&key,2,&[("a",b"old")],1<<20).unwrap();append_profile(&t.0,profile,&key,"a",b"new",1<<20,100).unwrap();let root=fs::read(t.0.join("root.current")).unwrap();let s=stage_compaction(&t.0,profile,&key,1<<20,100).unwrap();assert_eq!(s.copied_frames,1);assert_eq!(fs::read(t.0.join("root.current")).unwrap(),root);let src=fs::read(t.0.join("generation-0000000000000000/frames/blob-00.stash")).unwrap();let dst=fs::read(t.0.join("generation-0000000000000001/frames/blob-00.stash")).unwrap();assert_eq!(&src[src.len()-(dst.len()-64)..],&dst[64..]); // test-only publication, production Switch is not implemented.
+    |
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs7_sweep") due to 1 previous error
