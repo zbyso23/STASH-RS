@@ -1,0 +1,15 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+error: couldn't read `tests/vectors/rs6-secure.tsv`: No such file or directory (os error 2)
+ --> tests/rs6_secure.rs:5:158
+  |
+5 | ...8);let keys=derive_keys(&dek,&id);for line in include_str!("vectors/rs6-secure.tsv").lines(){let p:Vec<_>=line.split('\t').collect...
+  |                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0432]: unresolved import `stash_rs::secure`
+ --> tests/rs6_secure.rs:2:16
+  |
+2 | use stash_rs::{secure::*,crypto::derive_keys,wire::Header};
+  |                ^^^^^^ could not find `secure` in `stash_rs`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs6_secure") due to 2 previous errors

@@ -109,3 +109,10 @@ Multi-extent parity snapshot and redundant-survivor consistency validation imple
 - Full debug with zstd-system: 98 passed, zero failures. Release interrupted by execution timeout during compilation; scalar regression not run. RED logs are compilation failures for missing APIs.
 - No new registry dependencies; optional native libzstd dependency and isolated FFI unsafe. Existing archive core remains forbid(unsafe_code).
 - RS.6E–6J pending. Previous recovery and interoperability caveats remain.
+
+## RS.6E–6H partial checkpoint
+- RS.6E: optional OpenSSL EVP AES-256-GCM backend (`crypto-system`), isolated FFI, authenticated output only; low-level seal requires caller-supplied unique nonce.
+- RS.6F: numeric nonce codecs, namespace bounds, key.check generation/verification; durable allocation binding and secure DEK lifecycle remain OPEN. No encrypted archive writer is exposed.
+- RS.6G: authenticated encrypted DATA/PACKED stored representation and decoded manifest envelope; original five frame and six manifest vectors pass. Compressed payload is returned compressed. Manifest JSON/base64/prev-chain, secure writer, archive/VFS/recovery integration remain OPEN.
+- RS.6H: seven tests, including 136 Go AES-GCM cases (both directions), 2048 deterministic malformed envelopes, wrong keys, nonce/AAD mutations and key-check mutations. No coverage-guided fuzzing or independent security audit.
+- RS.6I–J pending. Budget is a per-buffer bound, not total memory. Keys and successfully returned plaintext not zeroized; failed EVP output is cleansed. No protection against allocator rollback added here.

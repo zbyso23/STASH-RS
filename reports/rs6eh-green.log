@@ -1,0 +1,16 @@
+   Compiling stash-aead v0.1.0 (/tmp/rs6/stash-rs/crates/aead)
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.29s
+     Running tests/rs6_secure.rs (target/debug/build/stash-rs/6b81d1f98139282f/out/rs6_secure-6b81d1f98139282f)
+
+running 7 tests
+test key_check_vector ... ok
+test nonce_layout ... ok
+test gcm_known ... ok
+test manifest_vectors ... ok
+test original_frames ... ok
+test parser_fuzz ... ok
+test differential_go ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+

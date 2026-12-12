@@ -1,0 +1,27 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+error[E0425]: cannot find function `key_check` in this scope
+  --> tests/rs6_secure.rs:10:126
+   |
+10 | ...id=std::array::from_fn(|i|32+i as u8);let bytes=key_check(&dek,&id).unwrap();assert_eq!(&bytes[..8],b"STKEYCK1");assert_eq!(stash...
+   |                                                    ^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `verify_key_check` in this scope
+  --> tests/rs6_secure.rs:10:313
+   |
+10 | ...6215fddcbec0d519118ad2f10e733749d");assert!(verify_key_check(&dek,&id,&bytes).is_ok());assert!(verify_key_check(&[0;32],&id,&byte...
+   |                                                ^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `verify_key_check` in this scope
+  --> tests/rs6_secure.rs:10:364
+   |
+10 | ...key_check(&dek,&id,&bytes).is_ok());assert!(verify_key_check(&[0;32],&id,&bytes).is_err());for i in 0..44{let mut b=bytes;b[i]^=1...
+   |                                                ^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `verify_key_check` in this scope
+  --> tests/rs6_secure.rs:10:458
+   |
+10 | ... i in 0..44{let mut b=bytes;b[i]^=1;assert!(verify_key_check(&dek,&id,&b).is_err());}}
+   |                                                ^^^^^^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs6_secure") due to 4 previous errors

@@ -66,3 +66,6 @@ SHA-256 uses the supplied optimized scalar and optional native x86-64 SHA-NI imp
 
 ### RS.6 experimental FAST primitives
 `cargo test --offline --features zstd-system` requires system libzstd development linker files. The default build does not link ZSTD. FAST DATA API is experimental and does not publish an archive. See docs/ROADMAP.md for limitations.
+
+### Experimental SECURE primitives (RS.6E–6H)
+`cargo test --offline --features crypto-system,zstd-system` requires system libcrypto and libzstd. `secure::open_frame` authenticates stored payload and metadata; it returns compressed bytes for compressed frames. `secure::open_manifest` authenticates a decoded envelope, not the JSON or chain. `secure::seal` is a low-level primitive, not a nonce allocator: never call with repeated key/nonce. Do not use this checkpoint as a production encrypted archive writer. See docs/ROADMAP.md.
