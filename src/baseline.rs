@@ -868,7 +868,7 @@ fn stage_with_release(dir:&Path,budget:u64,max_records:usize,release:&mut dyn Fn
     let indices=scan_blobs(&mut check,max_records).map_err(s::err)?;
     let replay=replay_graph(&g,max_records,false,|path,v|{for l in &v.loc{let i=l.blob as usize;resolve_extent(check.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())}).map_err(s::err)?;
     if replay.live!=state.live{return Err(s::bad())}
-    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:plan.frames.len(),copied_bytes:bytes,rebuilt_frames:0,recomputed_parity:0})
+    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:plan.frames.len(),copied_bytes:bytes,rebuilt_frames:0,recomputed_parity:0,rewritten_frames:0,repacked_objects:0})
 }
 
 /// Offline STANDARD compaction. Holds writer gate from Mark through durable Switch.
@@ -881,7 +881,7 @@ pub fn compact_observed(dir:&Path,budget:u64,max_records:usize,observe:impl FnMu
 
 /// Concurrent opaque copy; if the source changes, rebuild under Freeze.
 pub fn compact_online(dir:&Path,budget:u64,max_records:usize,during:impl FnMut()->std::io::Result<()>)->std::io::Result<crate::sweep::OnlineCompaction>{
-    crate::sweep::online(dir,usize::try_from(budget).map_err(|_|crate::sweep::bad())?,max_records,during,|release|stage_with_release(dir,budget,max_records,release))
+    crate::sweep::online(dir,usize::try_from(budget).map_err(|_|crate::sweep::bad())?,max_records,during,|release|stage_with_release(dir,budget,max_records,release),|_|Err(std::io::Error::new(std::io::ErrorKind::Unsupported,"legacy BASELINE compaction has no delta merge")))
 }
 /// Collect one older generation after full active Mark validation.
 pub fn collect_generation(dir:&Path,id:u64,budget:u64,max_records:usize)->std::io::Result<crate::sweep::GcOutcome>{

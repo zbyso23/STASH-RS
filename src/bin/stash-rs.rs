@@ -727,9 +727,12 @@ fn cmd_compact(f: &Flags, a: &[String]) -> Result<(), Failure> {
     };
     let (operator, reason) = (f.get("operator").unwrap_or(""), f.get("reason").unwrap_or(""));
     let auth = (expect != 0 || !reason.is_empty()).then(|| PruneAuth { operator: operator.into(), reason: reason.into(), expect, time: None });
-    let (staged, report, removed) = open(f, &a[0])?.compact_with(f.bool("keep-old"), auth.as_ref())?;
-    println!("generation {} -> {}: {}", staged.source_generation, staged.generation_id, size(staged.copied_bytes));
-    println!("frames copied {}, rebuilt {}; parity recomputed {}", staged.copied_frames, staged.rebuilt_frames, staged.recomputed_parity);
+    let ar = open(f, &a[0])?;
+    let src_bytes = blob_bytes(Path::new(&a[0]), archive::info(Path::new(&a[0]))?.generation);
+    let (staged, report, removed) = ar.compact_with(f.bool("keep-old"), auth.as_ref())?;
+    let versions = ar.snapshot()?.len();
+    println!("generation {} -> {}: {versions} versions, {} -> {}", staged.source_generation, staged.generation_id, size(src_bytes), size(blob_bytes(Path::new(&a[0]), staged.generation_id)));
+    println!("frames copied {}, rebuilt {}, regrouped {}; parity recomputed {}; small objects repacked {}", staged.copied_frames, staged.rebuilt_frames, staged.rewritten_frames, staged.recomputed_parity, staged.repacked_objects);
     if let Some(p) = report {
         println!(
             "EMERGENCY PRUNE: {} extents lost, {} versions UNRECOVERABLE (removed from the live state); parity groups: {} unrecoverable ({} surviving members regrouped), {} rebuilt; record {}",
@@ -737,9 +740,20 @@ fn cmd_compact(f: &Flags, a: &[String]) -> Result<(), Failure> {
         );
     }
     if !removed.is_empty() {
-        println!("removed generations {removed:?}");
+        println!("removed generations {}", gens(&removed));
     }
     Ok(())
+}
+
+/// Go `%v` of a []uint64: "[0 1 2]".
+fn gens(v: &[u64]) -> String {
+    format!("[{}]", v.iter().map(u64::to_string).collect::<Vec<_>>().join(" "))
+}
+
+/// Bytes of the blob files of a generation.
+fn blob_bytes(dir: &Path, generation: u64) -> u64 {
+    let fr = dir.join(format!("generation-{generation:016X}")).join("frames");
+    fs::read_dir(fr).map(|d| d.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
 }
 
 /// Go `time.RFC3339` of a recorded RFC 3339 time: whole seconds.
@@ -799,7 +813,7 @@ fn cmd_health(f: &Flags, a: &[String]) -> Result<(), Failure> {
 
 fn cmd_gc(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let removed = open(f, &a[0])?.gc()?;
-    println!("removed generations {removed:?}");
+    println!("removed generations {}", gens(&removed));
     Ok(())
 }
 

@@ -287,9 +287,9 @@ pub(crate) fn build_regroup(h: &Header, keys: Option<&Keys>, id: u32, q: u32, da
     let (k, m) = (data.len(), parity_ordinals.len());
     let n = k.checked_add(m).ok_or(Error::Overflow)?;
     if id == 0 || k == 0 || k > h.parity_k as usize || m == 0 || m != h.parity_m as usize || n > 256 {
+        if std::env::var_os("STASH_RS_TRACE").is_some() { eprintln!("build_regroup geometry id={id} k={k} m={m}"); }
         return Err(Error::Invalid);
     }
-    let size = usize::try_from(u64::from(q) * QUANTUM).map_err(|_| Error::Overflow)?;
     let len = usize::try_from(parity_shard_len(q)?).map_err(|_| Error::Overflow)?;
     let blobs: Vec<u8> = (0..n).map(|i| (i % h.blob_count as usize) as u8).collect();
     let mut frames = Vec::with_capacity(n);
@@ -304,23 +304,30 @@ pub(crate) fn build_regroup(h: &Header, keys: Option<&Keys>, id: u32, q: u32, da
         t.group_k = k as u8;
         t.group_m = m as u8;
         t.frame_ordinal = d.ordinal;
-        t.data_len = u32::try_from(d.plain.len() + if h.encrypted() { 28 } else { 0 }).map_err(|_| Error::Overflow)?;
-        t.hash_payload = [0; 32];
-        let (stored, metadata) = if h.encrypted() {
-            let keys = keys.ok_or(Error::Invalid)?;
-            let nonce = secure::frame_nonce(h.generation_id, blobs[i], d.ordinal)?;
-            let aad = secure::frame_aad(h, &t)?;
-            (secure::seal(&keys.frame, &nonce, &aad, &d.plain, budget)?, secure::seal(&keys.pretrailer, &nonce, &aad, &d.body, budget)?)
-        } else {
-            (d.plain.to_vec(), d.body.to_vec())
-        };
-        t.hash_payload = if h.hash_id == 1 { blake3(&stored) } else { core::sha256(&stored) };
-        let f = make_profile_frame(h, keys, &t, &metadata, &stored, size, budget)?;
+        let f = seal_member(h, keys, blobs[i], t.clone(), &d.plain, &d.body, budget).inspect_err(|e| if std::env::var_os("STASH_RS_TRACE").is_some() { eprintln!("seal_member {e:?}: {t:?} plain={} body={}", d.plain.len(), d.body.len()) })?;
         shards.push(crate::parity::canonical_shard_wire(&f, h, len)?);
         frames.push(f);
     }
     frames.extend(encode_profile_parity(h, keys, id, q, &shards, parity_ordinals, budget)?);
     Ok(crate::recovery::BuiltGroup { frames, blobs, blob_loss_tolerant: n.div_ceil(h.blob_count as usize) <= m })
+}
+/// One DATA/PACKED frame from its trailer (group fields and ordinal set),
+/// stored payload in the clear and plaintext entries; encrypted: sealed with
+/// the nonce of `(h.generation_id, blob, frame_ordinal)`.
+pub(crate) fn seal_member(h: &Header, keys: Option<&Keys>, blob: u8, mut t: MasterTrailer, plain: &[u8], body: &[u8], budget: usize) -> Result<Vec<u8>> {
+    let size = usize::try_from(u64::from(t.frame_quanta) * QUANTUM).map_err(|_| Error::Overflow)?;
+    t.data_len = u32::try_from(plain.len() + if h.encrypted() { 28 } else { 0 }).map_err(|_| Error::Overflow)?;
+    t.hash_payload = [0; 32];
+    let (stored, metadata) = if h.encrypted() {
+        let keys = keys.ok_or(Error::Invalid)?;
+        let nonce = secure::frame_nonce(h.generation_id, blob, t.frame_ordinal)?;
+        let aad = secure::frame_aad(h, &t)?;
+        (secure::seal(&keys.frame, &nonce, &aad, plain, budget)?, secure::seal(&keys.pretrailer, &nonce, &aad, body, budget)?)
+    } else {
+        (plain.to_vec(), body.to_vec())
+    };
+    t.hash_payload = fast::payload_hash(h.hash_id, &stored)?;
+    make_profile_frame(h, keys, &t, &metadata, &stored, size, budget)
 }
 /// Encode parity over canonical DATA/PACKED shard bytes. The caller has reserved all ordinals.
 pub(crate) fn encode_profile_parity(h:&Header, keys:Option<&Keys>, id:u32, q:u32, shards:&[Vec<u8>], parity_ordinals:&[u64], budget:usize)->Result<Vec<Vec<u8>>> {
@@ -365,8 +372,9 @@ fn make_profile_frame(
     size: usize,
     budget: usize,
 ) -> Result<Vec<u8>> {
-    t.validate(h, t.frame_quanta)?;
-    let tail = encode_tail(metadata, t)?;
+    let tr = |w: &'static str| move |e: &Error| if std::env::var_os("STASH_RS_TRACE").is_some() { eprintln!("make_profile_frame {w}: {e:?}") };
+    t.validate(h, t.frame_quanta).inspect_err(tr("validate"))?;
+    let tail = encode_tail(metadata, t).inspect_err(tr("tail"))?;
     let start = size.checked_sub(tail.len()).ok_or(Error::Overflow)?;
     if 16usize.checked_add(stored.len()).ok_or(Error::Overflow)? > start {
         return Err(Error::Overflow);
@@ -377,7 +385,7 @@ fn make_profile_frame(
     frame[..16].copy_from_slice(&encode_prefix(t.frame_quanta)?);
     frame[16..16 + stored.len()].copy_from_slice(stored);
     frame[start..].copy_from_slice(&tail);
-    verify_member(h, keys, &frame, budget)?;
+    verify_member(h, keys, &frame, budget).inspect_err(tr("verify"))?;
     Ok(frame)
 }
 /// Raw profile-aware discovery, not proof of commit status. A wrong SECURE

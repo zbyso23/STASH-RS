@@ -1,0 +1,56 @@
+// stashbatch: test helper (not part of the reference) — puts every file of a
+// directory concurrently so the writer's group commit packs small objects.
+package main
+
+import (
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"stash"
+)
+
+func main() {
+	dir, src := os.Args[1], os.Args[2]
+	var key []byte
+	if k := os.Getenv("STASH_KEY"); k != "" {
+		key, _ = hex.DecodeString(strings.TrimSpace(k))
+	}
+	a, err := stash.Open(dir, stash.Options{Key: key})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	var files []string
+	filepath.Walk(src, func(p string, i os.FileInfo, err error) error {
+		if err == nil && i.Mode().IsRegular() {
+			files = append(files, p)
+		}
+		return nil
+	})
+	var wg sync.WaitGroup
+	errs := make(chan error, len(files))
+	for _, f := range files {
+		wg.Add(1)
+		go func(f string) {
+			defer wg.Done()
+			b, _ := os.ReadFile(f)
+			if _, err := a.Put(filepath.ToSlash(f), b); err != nil {
+				errs <- err
+			}
+		}(f)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		fmt.Fprintln(os.Stderr, e)
+		os.Exit(1)
+	}
+	if err := a.Close(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

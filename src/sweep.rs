@@ -3,7 +3,9 @@ use crate::{baseline::MarkedFrame,core::BlobReader,wire::*};
 use std::{fs::{self,File,OpenOptions},io::{self,Write},path::{Path,PathBuf}};
 #[derive(Debug)]pub struct StagedGeneration{pub generation_id:u64,pub source_generation:u64,pub copied_frames:usize,pub copied_bytes:u64,
 /// P2 repairing compaction: DATA/PACKED members rebuilt from parity and PARITY frames recomputed
-pub rebuilt_frames:usize,pub recomputed_parity:usize}
+pub rebuilt_frames:usize,pub recomputed_parity:usize,
+/// P5b: live members rewritten into new groups (§13.7.1) and small objects repacked (§8)
+pub rewritten_frames:usize,pub repacked_objects:usize}
 pub(crate) fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"invalid or unsupported Sweep")}
 pub(crate) fn err(_:Error)->io::Error{bad()}
 pub(crate) fn gate(dir:&Path)->io::Result<File>{let f=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("writer.lock"))?;f.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"writer active"))?;Ok(f)}
@@ -11,7 +13,23 @@ pub(crate) fn durable(p:&Path,b:&[u8])->io::Result<()>{let mut f=OpenOptions::ne
 pub(crate) fn sync(p:&Path)->io::Result<()>{File::open(p)?.sync_all()}
 pub(crate) fn alloc(p:&Path,h:&Header,kind:u8,blob:u8)->io::Result<AllocState>{let a=AllocState::decode(&fs::read(p)?).map_err(err)?;if a.kind!=kind||a.blob_ordinal!=blob||a.archive_id!=h.archive_id||a.generation_id!=if kind<2{0}else{h.generation_id}{return Err(bad())}Ok(a)}
 pub(crate) fn reserve(dir:&Path,h:&Header)->io::Result<(Header,PathBuf)>{let p=dir.join("alloc/generation.alloc");let mut a=alloc(&p,h,0,0)?;let id=a.reserved_through;if id<=h.generation_id||h.encrypted()&&id>u32::MAX as u64{return Err(bad())}for e in fs::read_dir(dir)?{let e=e?;if let Some(s)=e.file_name().to_str().and_then(|n|n.strip_prefix("generation-")){if s.len()!=16||u64::from_str_radix(s,16).map_err(|_|bad())?>=id{return Err(bad())}}}a.reserved_through=id.checked_add(1).ok_or_else(bad)?;let tmp=p.with_extension("sweep.tmp");durable(&tmp,&a.encode().map_err(err)?)?;fs::rename(tmp,&p)?;sync(&dir.join("alloc"))?;let g=dir.join(format!("generation-{id:016X}"));fs::create_dir(&g)?;for d in ["alloc","frames","index","submanifests"]{fs::create_dir(g.join(d))?;}sync(dir)?;let mut dest=h.clone();dest.generation_id=id;Ok((dest,g))}
-pub(crate) fn write_alloc(g:&Path,h:&Header,kind:u8,blob:u8,limit:u64)->io::Result<()>{let name=match kind{2=>"manifest.alloc".into(),3=>format!("blob-{blob:02X}.alloc"),4=>"groups.alloc".into(),_=>return Err(bad())};durable(&g.join("alloc").join(name),&AllocState{kind,blob_ordinal:blob,generation_id:h.generation_id,reserved_through:limit,archive_id:h.archive_id}.encode().map_err(err)?)}
+/// Write a destination Allocator State: created, or atomically replaced
+/// (§2.1.3, the root.current protocol); `reserved_through` never decreases.
+pub(crate) fn write_alloc(g:&Path,h:&Header,kind:u8,blob:u8,limit:u64)->io::Result<()>{
+    let name=match kind{2=>"manifest.alloc".into(),3=>format!("blob-{blob:02X}.alloc"),4=>"groups.alloc".into(),_=>return Err(bad())};
+    let p=g.join("alloc").join(name);
+    let b=AllocState{kind,blob_ordinal:blob,generation_id:h.generation_id,reserved_through:limit,archive_id:h.archive_id}.encode().map_err(err)?;
+    match fs::read(&p){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>durable(&p,&b),
+        Err(e)=>Err(e),
+        Ok(old)=>{
+            let a=AllocState::decode(&old).map_err(err)?;if a.kind!=kind||a.blob_ordinal!=blob||a.archive_id!=h.archive_id||a.generation_id!=h.generation_id{return Err(bad())}
+            if limit<a.reserved_through{return Err(io::Error::new(io::ErrorKind::InvalidData,"allocator reservation would decrease (§2.1.3.2)"))}
+            if limit==a.reserved_through{return Ok(())}
+            let tmp=p.with_extension("alloc.tmp");let _=fs::remove_file(&tmp);durable(&tmp,&b)?;fs::rename(&tmp,&p)?;sync(&g.join("alloc"))
+        }
+    }
+}
 pub(crate) fn copy_frames(h:&Header,g:&Path,source:&mut[BlobReader<File>],frames:&[MarkedFrame],budget:u64,mut verify:impl FnMut(&Header,&[u8])->Result<MasterTrailer>)->io::Result<u64>{let mut bytes=0u64;for b in 0..h.blob_count{let mut f=OpenOptions::new().create_new(true).write(true).open(g.join(format!("frames/blob-{b:02X}.stash")))?;f.write_all(&h.encode().map_err(err)?)?;let mut records=Vec::new();let mut offset=64u64;for m in frames.iter().filter(|m|m.blob==b){let raw=source[b as usize].read_raw_at_bounded(m.record.physical_offset,budget).map_err(err)?;let t=verify(h,&raw).map_err(err)?;if (t.hash_payload,t.frame_ordinal,t.frame_quanta,t.block_type)!=(m.record.frame_hash,m.record.frame_ordinal,m.record.frame_quanta,m.record.block_type){return Err(bad())}f.write_all(&raw)?;let mut r=m.record.clone();r.physical_offset=offset;records.push(r);offset=offset.checked_add(raw.len() as u64).ok_or_else(bad)?;bytes=bytes.checked_add(raw.len() as u64).ok_or_else(bad)?;}f.sync_all()?;records.sort_by_key(|r|(r.frame_hash,r.physical_offset));let mut idx=OpenOptions::new().create_new(true).write(true).open(g.join(format!("index/blob-{b:02X}.idx")))?;idx.write_all(&IndexHeader{generation_id:h.generation_id,archive_id:h.archive_id,blob_ordinal:b,hash_id:h.hash_id,record_count:records.len() as u64}.encode().map_err(err)?)?;for r in &records{idx.write_all(&r.encode().map_err(err)?)?;}idx.sync_all()?;drop(idx);
         // Independent readback of persisted index and every raw frame.
         use std::io::Read;let mut idx=File::open(g.join(format!("index/blob-{b:02X}.idx")))?;let mut raw=[0;64];idx.read_exact(&mut raw)?;let ih=IndexHeader::decode(&raw).map_err(err)?;if ih.archive_id!=h.archive_id||ih.generation_id!=h.generation_id||ih.blob_ordinal!=b||ih.hash_id!=h.hash_id||ih.record_count!=records.len() as u64||ih.file_size().map_err(err)?!=idx.metadata()?.len(){return Err(bad())}let mut reader=BlobReader::open(File::open(g.join(format!("frames/blob-{b:02X}.stash")))?,budget).map_err(err)?;if reader.header!=*h{return Err(bad())}for r in &records{idx.read_exact(&mut raw)?;let actual=IndexRecord::decode(&raw,h).map_err(err)?;if actual.encode().map_err(err)?!=r.encode().map_err(err)?{return Err(bad())}let frame=reader.read_raw_at_bounded(r.physical_offset,budget).map_err(err)?;let t=verify(h,&frame).map_err(err)?;if (t.hash_payload,t.frame_ordinal,t.frame_quanta,t.block_type)!=(r.frame_hash,r.frame_ordinal,r.frame_quanta,r.block_type){return Err(bad())}}
@@ -44,10 +62,12 @@ pub(crate) fn publish(dir:&Path,s:&StagedGeneration,mut observe:impl FnMut(Switc
     sync(dir)?;observe(SwitchStage::RootDurable)?;Ok(())
 }
 
-/// Optimistic concurrent copy result. A changed source is rebuilt under the
-/// final exclusive gate; this is not yet a bounded incremental delta merge.
+/// Online compaction result: the post-Mark delta is merged incrementally at
+/// the freeze (`delta` paths); `rebuilt` only when the merge was unsupported.
 #[derive(Debug)]
-pub struct OnlineCompaction {pub staged:StagedGeneration,pub rebuilt:bool}
+pub struct OnlineCompaction {pub staged:StagedGeneration,pub rebuilt:bool,
+/// paths changed after the Mark and merged at the freeze (SPEC §13.4)
+pub delta:usize}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum GcOutcome {Collected,Pinned,Blocked}
 fn root_at(dir:&Path)->io::Result<Root>{Root::decode(&fs::read(dir.join("root.current"))?).map_err(err)}
@@ -68,15 +88,25 @@ fn stamp(dir:&Path,root:&Root,budget:usize,max_records:usize)->io::Result<[u8;32
 }
 /// `stage` must invoke release only after source state, open blob handles,
 /// destination IDs and destination allocators have been captured durably.
-pub(crate) fn online(dir:&Path,budget:usize,max_records:usize,mut during:impl FnMut()->io::Result<()>,mut stage:impl FnMut(&mut dyn FnMut(&Path)->io::Result<()>)->io::Result<StagedGeneration>)->io::Result<OnlineCompaction>{
+/// `merge` applies the post-Mark delta to the staged destination under the
+/// freeze (SPEC §13.4/§13.5) and returns the number of delta paths; an
+/// `Unsupported` error falls back to a full copy under the freeze.
+pub(crate) fn online(dir:&Path,budget:usize,max_records:usize,mut during:impl FnMut()->io::Result<()>,mut stage:impl FnMut(&mut dyn FnMut(&Path)->io::Result<()>)->io::Result<StagedGeneration>,mut merge:impl FnMut(&mut StagedGeneration)->io::Result<usize>)->io::Result<OnlineCompaction>{
     standard(dir)?;let mut lock=Some(gate(dir)?);let source=root_at(dir)?;let before=stamp(dir,&source,budget,max_records)?;
     let source_path=dir.join(format!("generation-{:016X}",source.generation_id));let _source_pin=crate::leases::GenerationLease::try_shared(&source_path)?;
     let mut dest_pin=None;
     let mut staged=stage(&mut |g|{dest_pin=Some(crate::leases::GenerationLease::try_shared(g)?);drop(lock.take());during()})?;
     let _freeze=gate(dir)?;let current=root_at(dir)?;if current!=source{return Err(io::Error::other("source generation changed during Sweep"))}
-    let rebuilt=stamp(dir,&current,budget,max_records)?!=before;
-    if rebuilt{staged=stage(&mut |_|Ok(()))?;}
-    publish(dir,&staged,|_|Ok(()))?;drop(dest_pin);Ok(OnlineCompaction{staged,rebuilt})
+    let changed=stamp(dir,&current,budget,max_records)?!=before;
+    let (mut rebuilt,mut delta)=(false,0);
+    if changed{
+        match merge(&mut staged){
+            Ok(n)=>delta=n,
+            Err(e) if e.kind()==io::ErrorKind::Unsupported=>{staged=stage(&mut |_|Ok(()))?;rebuilt=true;}
+            Err(e)=>return Err(e),
+        }
+    }
+    publish(dir,&staged,|_|Ok(()))?;drop(dest_pin);Ok(OnlineCompaction{staged,rebuilt,delta})
 }
 /// Explicit collection only. Validate the authoritative generation before
 /// moving an older directory out of the generation namespace and deleting it.

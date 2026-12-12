@@ -323,6 +323,20 @@ impl Archive {
         Ok((staged, report, removed))
     }
 
+    /// Online compaction (SPEC §13.2–§13.5): the Sweep runs without the writer
+    /// gate, `during` may write; writes after the Mark are merged at the
+    /// freeze. Returns the staged generation and the number of delta paths.
+    pub fn compact_online(&self, keep_old: bool, during: impl FnMut() -> io::Result<()>) -> io::Result<(crate::sweep::StagedGeneration, usize, Vec<u64>)> {
+        if self.keyless {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
+        }
+        crate::health::settle(&self.dir, info(&self.dir)?.generation)?;
+        let r = profiles::compact_profile_online(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, during)?;
+        crate::health::settle(&self.dir, r.staged.generation_id)?;
+        let removed = if keep_old { vec![] } else { self.gc()? };
+        Ok((r.staged, r.delta, removed))
+    }
+
     /// Remove every older generation that GC may collect; returns removed ids.
     pub fn gc(&self) -> io::Result<Vec<u64>> {
         let cur = info(&self.dir)?.generation;

@@ -46,5 +46,7 @@ pub mod leases;
 mod go_stream_safe_tables;
 
 pub mod sweep;
+#[cfg(all(feature="crypto-system",feature="zstd-system"))]
+mod regroup;
 
 pub mod hardened;
