@@ -14,3 +14,9 @@ pub mod baseline;
 
 pub mod parity;
 pub mod recovery;
+
+pub mod blake3;
+pub mod crypto;
+
+#[cfg(feature="zstd-system")]
+pub mod fast;

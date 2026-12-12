@@ -1,0 +1,10 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.25s
+     Running tests/rs6_primitives.rs (target/debug/build/stash-rs/9124c91bfb1443b5/out/rs6_primitives-9124c91bfb1443b5)
+
+running 2 tests
+test hash_vectors ... ok
+test rfc_vectors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

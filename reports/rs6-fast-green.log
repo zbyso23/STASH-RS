@@ -1,0 +1,20 @@
+   Compiling stash-zstd v0.1.0 (/tmp/rs6/stash-rs/crates/zstd)
+warning: unused import: `std::ffi::c_void`
+ --> crates/zstd/src/lib.rs:2:5
+  |
+2 | use std::ffi::c_void;
+  |     ^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+warning: `stash-zstd` (lib) generated 1 warning (run `cargo fix --lib -p stash-zstd` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.33s
+     Running tests/rs6_fast.rs (target/debug/build/stash-rs/df1398305e5f37ed/out/rs6_fast-df1398305e5f37ed)
+
+running 2 tests
+test zstd_constraints ... ok
+test fast_frames ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

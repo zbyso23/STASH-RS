@@ -1,0 +1,12 @@
+   Compiling stash-sha-ni v0.1.0 (/tmp/rs6/stash-rs/crates/sha-ni)
+   Compiling stash-rs v0.1.0 (/tmp/rs6/stash-rs)
+error[E0432]: unresolved imports `stash_rs::blake3`, `stash_rs::crypto`
+ --> tests/rs6_primitives.rs:1:16
+  |
+1 | use stash_rs::{blake3::blake3, core::hex, crypto::{hmac_sha256,hkdf_sha256,derive_keys}};
+  |                ^^^^^^                     ^^^^^^ could not find `crypto` in `stash_rs`
+  |                |
+  |                could not find `blake3` in `stash_rs`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs6_primitives") due to 1 previous error

@@ -1,0 +1,4 @@
+#![cfg(feature="zstd-system")]
+use stash_rs::{fast::{build_fast_data,decode_fast_data},wire::Header};
+#[test] fn fast_frames(){let h=Header::decode(include_bytes!("vectors/fast_xor_archive_header.bin")).unwrap();let mut h=h;h.parity_scheme=0;h.parity_k=0;h.parity_m=0;h.mode=0;let data=vec![42;4096];let f=build_fast_data(&h,"a",1,0,1,&data,65536).unwrap();assert_eq!(decode_fast_data(&h,&f,65536).unwrap(),data);assert!(decode_fast_data(&h,&f,10).is_err());let mut bad=f;bad[16]^=1;assert!(decode_fast_data(&h,&bad,65536).is_err());}
+#[test] fn zstd_constraints(){let d=vec![1;1024];let f=stash_zstd::compress(&d,1).unwrap();assert_eq!(stash_zstd::decode(&f,1024,4096).unwrap(),d);assert!(stash_zstd::decode(&f,1023,4096).is_none());assert!(stash_zstd::decode(&f,1024,512).is_none());let mut extra=f.clone();extra.extend_from_slice(&f);assert!(stash_zstd::decode(&extra,1024,4096).is_none());assert!(stash_zstd::decode(&f[..f.len()-1],1024,4096).is_none());}

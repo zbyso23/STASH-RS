@@ -3,7 +3,10 @@ name = "stash-rs"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
+stash-zstd = { path = "crates/zstd", optional = true }
 stash-sha-ni = { path = "crates/sha-ni", optional = true }
 [features]
 default = ["hw-accel"]
 hw-accel = ["dep:stash-sha-ni"]
+
+zstd-system = ["dep:stash-zstd"]

@@ -100,3 +100,12 @@ Multi-extent parity snapshot and redundant-survivor consistency validation imple
 - J: conservative staged provenance and scoped payload-buffer bounds implemented. Global RAM ceiling (including matrix, parser/replay metadata, caller buffers, OS cache), scratch disk quota and fully integrated provenance-aware export remain open. No automatic claims about completeness or commit status.
 - K: 92 tests passed each in default debug/release and scalar debug/release; doctest run (0 defined). Original Go parity oracle 365 comparisons passed. New parity minibench RS 10+4, single-thread, 4KiB and 64KiB per shard, five median runs after warmup. Rust recovery verifies redundant survivors while Go does not, so recovery timings are not equivalent work. No full Go archive interoperability.
 - RS.5 is usable for tested recovery subset, not full conformance. Permanent repaired-generation publication belongs to RS.7. RS.6 may proceed independently; unresolved cross-cutting resource limits and parity mutation scope must be tracked for final audit.
+
+## RS.6A–6D checkpoint
+- RS.6A: scalar one-shot BLAKE3, 284 LLVM reference vectors, PASS debug.
+- RS.6B: optional system libzstd 1.5.7 via local FFI crate; single-frame/content-size/window/dictionary checks. Output bound is not a total library memory quota.
+- RS.6C: standalone plaintext FAST DATA build/decode; archive writer, PACKED, parity, VFS integration pending.
+- RS.6D: HMAC/HKDF and four domain keys; RFC and independent Python vectors. Key erasure and AEAD pending.
+- Full debug with zstd-system: 98 passed, zero failures. Release interrupted by execution timeout during compilation; scalar regression not run. RED logs are compilation failures for missing APIs.
+- No new registry dependencies; optional native libzstd dependency and isolated FFI unsafe. Existing archive core remains forbid(unsafe_code).
+- RS.6E–6J pending. Previous recovery and interoperability caveats remain.

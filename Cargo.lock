@@ -7,8 +7,13 @@ name = "stash-rs"
 version = "0.1.0"
 dependencies = [
  "stash-sha-ni",
+ "stash-zstd",
 ]
 
 [[package]]
 name = "stash-sha-ni"
+version = "0.1.0"
+
+[[package]]
+name = "stash-zstd"
 version = "0.1.0"
