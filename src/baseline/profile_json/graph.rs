@@ -36,7 +36,8 @@ struct Graph<'a> {
 }
 impl<'a> Graph<'a> {
     fn open(generation: &'a Path, header: &'a Header, keys: &'a Keys, root_chain: &'a mut ManifestChain, budget: usize, max: usize) -> Result<Self> {
-        if max==0 || max>1_000_000 { return Err(Error::Overflow); }
+        // P3: no fixed record ceiling; replay state lives in kvtab (bounded memory)
+        if max==0 { return Err(Error::Overflow); }
         let mut s=Self { generation, header, keys, root_chain, cursors:BTreeMap::new(), ready:BTreeMap::new(), links:BTreeSet::new(), #[cfg(unix)] files:BTreeSet::new(), ready_bytes:0, used:0, budget, max, count:0, root_committed_bytes:0, last:0, deferred:None };
         let (file,size)=s.open_file("manifest.jsonl")?;
         s.cursors.insert(0,Cursor { reader:BufReader::with_capacity(4096,file.take(size)), chain:None, last:0 });
@@ -116,8 +117,8 @@ impl<'a> Graph<'a> {
             self.count=self.count.checked_add(1).ok_or(Error::Overflow)?;if self.count>self.max{return Err(Error::Overflow);}
             let path_bytes=match r.fields.get("path"){Some(J::S(s))=>s.len(),_=>0};
             let locations=match r.fields.get("loc"){Some(J::A(a))=>a.len(),_=>0};
-            self.used=self.used.checked_add(128).and_then(|v|v.checked_add(path_bytes.checked_mul(3)?)).and_then(|v|v.checked_add(locations.checked_mul(64)?)).ok_or(Error::Overflow)?;
-            self.check_budget()?;
+            // P3: per-record state is charged to kvtab, not to this budget
+            let _=(path_bytes,locations);
             let lookahead=self.advance(source);
             if matches!(r.fields.get("op"),Some(J::S(op)) if op=="LINK_MANIFEST") {
                 lookahead?;
@@ -136,8 +137,9 @@ pub(crate) fn replay_profile_history(generation:&Path,header:&Header,chain:&mut 
 }
 fn replay_profile_graph_impl(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize,all_extents:bool,mut verify:impl FnMut(&str,u64,u8,[u8;32],u64,u64,bool)->Result<()>)->Result<ProfileReplay>{
     let mut source=Graph::open(generation,header,keys,chain,budget,max)?;
-    let replay=replay_fields_history(max,||source.next(),|path,v|{for l in &v.loc {if l.blob>=header.blob_count{return Err(Error::Invalid);}verify(path,v.ver,l.blob,l.hash,l.offset,l.len,v.loc.len()==1)?;}Ok(())},all_extents)?;
-    Ok(ProfileReplay{applied_max:replay.applied_max,objects:replay.live.into_iter().map(|(p,v)|(p,(v.ver,v.loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))).collect(),metadata_used:source.used,root_committed_bytes:source.root_committed_bytes,last_seq:source.last,max_ver:replay.max_ver,records:source.count,extent_records:replay.extent_records,open:replay.open,open_linked:replay.open_linked})
+    let mut st=DiskStore::new(budget)?;
+    let replay=replay_fields_with(&mut st,max,||source.next(),|path,v|{for l in &v.loc {if l.blob>=header.blob_count{return Err(Error::Invalid);}verify(path,v.ver,l.blob,l.hash,l.offset,l.len,v.loc.len()==1)?;}Ok(())},all_extents)?;
+    Ok(ProfileReplay{applied_max:st.applied,objects:st.objects,metadata_used:source.used,root_committed_bytes:source.root_committed_bytes,last_seq:source.last,max_ver:replay.max_ver,records:source.count,extent_records:replay.extent_records,open:replay.open,open_linked:replay.open_linked})
 }
 
 /// Hash the exact stored bytes, including LF, without loading the complete file.
@@ -201,4 +203,101 @@ pub(crate) fn manifest_labels(generation: &Path, header: &Header, keys: &Keys, b
             ManifestLabels { records, committed, live: None, error: Some(e) }
         }
     }
+}
+
+
+// ---- P3: bounded-memory replay state (SPEC §16.1)
+
+pub(crate) type Location=(u8,[u8;32],u64,u64);
+fn io(_:std::io::Error)->Error{Error::Overflow}
+fn table(budget:usize)->std::io::Result<crate::kvtab::Table>{
+    crate::kvtab::Table::new(crate::kvtab::Config{mem_limit:(budget/16).clamp(1<<20,64<<20),scratch:Some(std::env::temp_dir())})
+}
+const LOCS_PER_CHUNK:usize=4096;
+fn enc_loc(out:&mut Vec<u8>,l:&Location){out.push(l.0);out.extend_from_slice(&l.1);out.extend_from_slice(&l.2.to_le_bytes());out.extend_from_slice(&l.3.to_le_bytes());}
+fn dec_locs(b:&[u8],out:&mut Vec<Location>)->std::io::Result<()>{
+    if b.len()%49!=0{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"object map: bad value"));}
+    for c in b.chunks_exact(49){out.push((c[0],c[1..33].try_into().unwrap(),u64::from_le_bytes(c[33..41].try_into().unwrap()),u64::from_le_bytes(c[41..49].try_into().unwrap())));}
+    Ok(())
+}
+/// Live objects of a generation (path → file_ver and extent locations) in a
+/// kvtab: memory-bounded, iterated in bytewise path order. Long location lists
+/// are stored in chunks (`path NUL chunk`; canonical paths contain no NUL).
+pub(crate) struct ObjectMap{t:crate::kvtab::Table,len:usize}
+impl ObjectMap{
+    pub(crate) fn new(budget:usize)->std::io::Result<Self>{Ok(Self{t:table(budget)?,len:0})}
+    fn key(path:&str,chunk:u32)->Vec<u8>{let mut k=path.as_bytes().to_vec();k.push(0);k.extend_from_slice(&chunk.to_be_bytes());k}
+    pub(crate) fn len(&self)->usize{self.len}
+    pub(crate) fn is_empty(&self)->bool{self.len==0}
+    pub(crate) fn get(&self,path:&str)->std::io::Result<Option<(u64,Vec<Location>)>>{
+        let Some(v0)=self.t.get(&Self::key(path,0))? else{return Ok(None)};
+        if v0.len()<12{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"object map: bad value"));}
+        let ver=u64::from_le_bytes(v0[..8].try_into().unwrap());let n=u32::from_le_bytes(v0[8..12].try_into().unwrap());
+        let mut locs=Vec::new();dec_locs(&v0[12..],&mut locs)?;
+        for c in 1..n{let v=self.t.get(&Self::key(path,c))?.ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidData,"object map: missing chunk"))?;dec_locs(&v,&mut locs)?;}
+        Ok(Some((ver,locs)))
+    }
+    pub(crate) fn version(&self,path:&str)->std::io::Result<Option<u64>>{
+        Ok(self.t.get(&Self::key(path,0))?.map(|v|u64::from_le_bytes(v[..8].try_into().unwrap())))
+    }
+    fn chunks(&self,path:&str)->std::io::Result<u32>{Ok(self.t.get(&Self::key(path,0))?.map_or(0,|v|u32::from_le_bytes(v[8..12].try_into().unwrap())))}
+    pub(crate) fn remove(&mut self,path:&str)->std::io::Result<bool>{
+        let n=self.chunks(path)?;if n==0{return Ok(false);}
+        for c in 0..n{self.t.delete(&Self::key(path,c))?;}self.len-=1;Ok(true)
+    }
+    pub(crate) fn insert(&mut self,path:&str,ver:u64,locs:&[Location])->std::io::Result<()>{
+        let had=self.remove(path)?;
+        let parts:Vec<&[Location]>=if locs.is_empty(){vec![&[]]}else{locs.chunks(LOCS_PER_CHUNK).collect()};
+        for (c,part) in parts.iter().enumerate(){
+            let mut v=Vec::with_capacity(12+part.len()*49);
+            if c==0{v.extend_from_slice(&ver.to_le_bytes());v.extend_from_slice(&(parts.len() as u32).to_le_bytes());}
+            for l in *part{enc_loc(&mut v,l);}
+            self.t.put(&Self::key(path,c as u32),&v)?;
+        }
+        let _=had;self.len+=1;Ok(())
+    }
+    /// Every object in path order, streamed: (path, file_ver, locations).
+    pub(crate) fn iter(&self)->std::io::Result<ObjectIter<'_>>{Ok(ObjectIter{it:self.t.iter(&[])?,pending:None})}
+    /// Objects with paths >= `start`, in path order.
+    pub(crate) fn iter_from(&self,start:&str)->std::io::Result<ObjectIter<'_>>{Ok(ObjectIter{it:self.t.iter(start.as_bytes())?,pending:None})}
+    /// Same live state (path, version and locations of every object).
+    pub(crate) fn same_as(&self,o:&ObjectMap)->std::io::Result<bool>{
+        if self.len!=o.len{return Ok(false);}
+        let mut a=self.iter()?;let mut b=o.iter()?;
+        loop{match(a.next(),b.next()){(None,None)=>return Ok(true),(Some(x),Some(y))=>{if x?!=y?{return Ok(false);}}_=>return Ok(false)}}
+    }
+}
+pub(crate) struct ObjectIter<'a>{it:crate::kvtab::Iter<'a>,pending:Option<(Vec<u8>,Vec<u8>)>}
+impl Iterator for ObjectIter<'_>{
+    type Item=std::io::Result<(String,u64,Vec<Location>)>;
+    fn next(&mut self)->Option<Self::Item>{
+        let first=match self.pending.take(){Some(x)=>x,None=>match self.it.next()?{Ok(x)=>x,Err(e)=>return Some(Err(e))}};
+        let (k,v)=first;let Some(z)=k.iter().position(|b|*b==0) else{return Some(Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"object map: bad key")))};
+        let path=match String::from_utf8(k[..z].to_vec()){Ok(p)=>p,Err(_)=>return Some(Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"object map: bad key")))};
+        if v.len()<12{return Some(Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"object map: bad value")));}
+        let ver=u64::from_le_bytes(v[..8].try_into().unwrap());let n=u32::from_le_bytes(v[8..12].try_into().unwrap());
+        let mut locs=Vec::new();if let Err(e)=dec_locs(&v[12..],&mut locs){return Some(Err(e));}
+        for _ in 1..n{match self.it.next(){Some(Ok((k2,v2)))=>{if !k2.starts_with(&k[..z+1]){return Some(Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"object map: missing chunk")));}if let Err(e)=dec_locs(&v2,&mut locs){return Some(Err(e));}}Some(Err(e))=>return Some(Err(e)),None=>return Some(Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"object map: missing chunk")))}}
+        Some(Ok((path,ver,locs)))
+    }
+}
+/// path → highest applied file_ver (kvtab).
+pub(crate) struct PathVer{t:crate::kvtab::Table}
+impl PathVer{
+    pub(crate) fn new(budget:usize)->std::io::Result<Self>{Ok(Self{t:table(budget)?})}
+    pub(crate) fn get(&self,path:&str)->std::io::Result<Option<u64>>{Ok(self.t.get(path.as_bytes())?.map(|v|u64::from_le_bytes(v[..8].try_into().unwrap())))}
+    pub(crate) fn insert(&mut self,path:String,ver:u64)->std::io::Result<()>{self.t.put(path.as_bytes(),&ver.to_le_bytes())}
+}
+/// kvtab-backed `ReplayStore` of the profile engine.
+pub(crate) struct DiskStore{pub objects:ObjectMap,pub applied:PathVer,versions:crate::kvtab::Table,txs:crate::kvtab::Table,max_ver:Option<u64>}
+impl DiskStore{fn new(budget:usize)->Result<Self>{Ok(Self{objects:ObjectMap::new(budget).map_err(io)?,applied:PathVer::new(budget).map_err(io)?,versions:table(budget).map_err(io)?,txs:table(budget).map_err(io)?,max_ver:None})}}
+impl ReplayStore for DiskStore{
+    fn live_ver(&self,path:&str)->Result<Option<u64>>{self.objects.version(path).map_err(io)}
+    fn live_insert(&mut self,path:String,v:Version)->Result<()>{let locs:Vec<Location>=v.loc.iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect();self.objects.insert(&path,v.ver,&locs).map_err(io)}
+    fn live_remove(&mut self,path:&str)->Result<()>{self.objects.remove(path).map_err(io)?;Ok(())}
+    fn applied(&self,path:&str)->Result<Option<u64>>{self.applied.get(path).map_err(io)}
+    fn set_applied(&mut self,path:&str,ver:u64)->Result<()>{self.applied.insert(path.to_string(),ver).map_err(io)}
+    fn version_insert(&mut self,ver:u64)->Result<bool>{let k=ver.to_be_bytes();if self.versions.contains(&k).map_err(io)?{return Ok(false);}self.versions.put(&k,&[]).map_err(io)?;self.max_ver=Some(self.max_ver.map_or(ver,|m|m.max(ver)));Ok(true)}
+    fn max_version(&self)->Option<u64>{self.max_ver}
+    fn tx_insert(&mut self,id:&str)->Result<bool>{if self.txs.contains(id.as_bytes()).map_err(io)?{return Ok(false);}self.txs.put(id.as_bytes(),&[]).map_err(io)?;Ok(true)}
 }

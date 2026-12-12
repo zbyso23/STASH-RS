@@ -526,10 +526,20 @@ fn cmd_export(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let root = PathBuf::from(&a[1]);
     fs::create_dir_all(&root)?;
     let prefix = f.get("prefix").unwrap_or("");
-    let mut list = s.list();
-    list.sort_by(|x, y| x.path.cmp(&y.path));
     let (mut n, mut failed) = (0, 0);
-    for o in list.into_iter().filter(|o| o.path.starts_with(prefix)) {
+    // stream the listing in batches (a snapshot reads while it is walked)
+    let mut after: Option<String> = None;
+    loop {
+    let mut batch = Vec::new();
+    let start = after.clone().unwrap_or_else(|| prefix.to_string());
+    s.walk_from(&start, prefix, |o| {
+        if after.as_deref() == Some(o.path.as_str()) { return Ok(true); }
+        batch.push(o);
+        Ok(batch.len() < 4096)
+    })?;
+    if batch.is_empty() { break; }
+    after = Some(batch.last().unwrap().path.clone());
+    for o in batch {
         // canonical archive paths have no "..", "." or empty components (§6.4.5)
         let target = o.path.split('/').fold(root.clone(), |p, c| p.join(c));
         match write_file(&target, |w| s.read_range(&o.path, 0, o.length, w)) {
@@ -539,6 +549,7 @@ fn cmd_export(f: &Flags, a: &[String]) -> Result<(), Failure> {
                 failed += 1;
             }
         }
+    }
     }
     eprintln!("exported {n} objects");
     if failed > 0 {
@@ -550,21 +561,27 @@ fn cmd_export(f: &Flags, a: &[String]) -> Result<(), Failure> {
 fn cmd_ls(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let s = open(f, &a[0])?.snapshot()?;
     let prefix = a.get(1).map(String::as_str).unwrap_or("");
-    let mut list: Vec<_> = s.list().into_iter().filter(|o| o.path.starts_with(prefix)).collect();
-    list.sort_by(|x, y| x.path.cmp(&y.path));
-    let mut out = io::stdout().lock();
+    let mut out = io::BufWriter::new(io::stdout().lock());
     if f.bool("l") {
-        let ws = list.iter().map(|o| o.length.to_string().len()).max().unwrap_or(0);
-        let wv = list.iter().map(|o| o.file_ver.to_string().len() + 1).max().unwrap_or(0);
-        for o in list {
-            // Go tabwriter(minwidth 2, padding 2, AlignRight) over "size\tvN\t\tpath"
+        // Go text/tabwriter(minwidth 2, padding 2, AlignRight) over "size\tvN\t\tpath";
+        // its columns span the whole listing, so widths come from a first pass
+        let (mut ws, mut wv) = (0, 0);
+        s.walk(prefix, |o| {
+            ws = ws.max(o.length.to_string().len());
+            wv = wv.max(o.file_ver.to_string().len() + 1);
+            Ok(true)
+        })?;
+        s.walk(prefix, |o| {
             writeln!(out, "{:>w1$}{:>w2$}  {}", o.length, format!("v{}", o.file_ver), o.path, w1 = ws + 2, w2 = wv + 2)?;
-        }
+            Ok(true)
+        })?;
     } else {
-        for o in list {
+        s.walk(prefix, |o| {
             writeln!(out, "{}", o.path)?;
-        }
+            Ok(true)
+        })?;
     }
+    out.flush()?;
     Ok(())
 }
 

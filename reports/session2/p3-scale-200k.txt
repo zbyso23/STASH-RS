@@ -1,0 +1,16 @@
+P3 scale probe, 2026-12-05. Archive: 200,000 objects (FAST, 4 blobs, 64K frames), built with
+examples/bigarchive (one writer session) in 166 s, 875 MiB. Peak RSS of the child process (Linux ru_maxrss).
+
+before bloom/cache (kvtab delta only)            Rust -memory-mib 64      Go -memory-mib 128
+ls                                               23.0 s   27.6 MiB        1.5 s   73.7 MiB
+verify                                           36.8 s   39.5 MiB        5.3 s  101.2 MiB
+
+after bloom filters + block cache
+ls  (-memory-mib 64 / 256 / 1024)                2.9 s 35 MiB / 2.6 s 89 MiB / 2.4 s 122 MiB
+verify (-memory-mib 64)                          7.8 s   44.5 MiB        Go 5.3 s 101 MiB
+put 1 object (session cold start)                3.9 s   35.7 MiB
+rm 1 object                                      3.2 s   35.5 MiB        Go verify afterwards: OK
+compact                                          57.7 s 115.1 MiB        Go (default 1024): 12.3 s 453 MiB
+recover                                          4.2 s  227.7 MiB        Go: 5.1 s 220 MiB
+
+3000-file `put` of a directory: 154 s (before) -> 48 s (cheap cold start) -> 3.3 s (writer session); Go 2.0 s.

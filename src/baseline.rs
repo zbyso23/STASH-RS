@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 #[derive(Debug)]
-enum J {
+pub(crate) enum J {
     S(String),
     N(u32),
     A(Vec<J>),
@@ -182,7 +182,7 @@ struct Loc {
     len: u64,
 }
 #[derive(Debug,PartialEq,Eq)]
-struct Version {
+pub(crate) struct Version {
     ver: u64,
     loc: Vec<Loc>,
 }
@@ -258,15 +258,44 @@ fn replay_lines_history(max:usize,mut next_line:impl FnMut(&mut Vec<u8>)->Result
         Ok(Some((source,n,m)))
     },check,all_extents)
 }
-fn replay_fields_history(max:usize,mut next:impl FnMut()->Result<Option<(usize,usize,BTreeMap<String,J>)>>,mut check:impl FnMut(&str,&Version)->Result<()>,all_extents:bool) -> Result<Replay> {
-    let mut live = BTreeMap::new();
-    let mut versions = BTreeSet::new();
-    let mut applied_max = BTreeMap::<String, u64>::new();
+fn replay_fields_history(max:usize,next:impl FnMut()->Result<Option<(usize,usize,BTreeMap<String,J>)>>,check:impl FnMut(&str,&Version)->Result<()>,all_extents:bool) -> Result<Replay> {
+    let mut st=MemStore::default();
+    let m=replay_fields_with(&mut st,max,next,check,all_extents)?;
+    Ok(Replay{applied_max:st.applied_max,live:st.live,last_seq:m.last_seq,max_ver:m.max_ver,committed_bytes:m.committed_bytes,manifest_records:m.manifest_records,extent_records:m.extent_records,open:m.open,open_linked:m.open_linked})
+}
+/// P3: the state a manifest replay keeps per path and per version. `MemStore`
+/// holds it in memory (legacy BASELINE paths); the profile engine uses a
+/// bounded-memory kvtab store (profile_json::DiskStore).
+pub(crate) trait ReplayStore {
+    fn live_ver(&self,path:&str)->Result<Option<u64>>;
+    fn live_insert(&mut self,path:String,v:Version)->Result<()>;
+    fn live_remove(&mut self,path:&str)->Result<()>;
+    fn applied(&self,path:&str)->Result<Option<u64>>;
+    fn set_applied(&mut self,path:&str,ver:u64)->Result<()>;
+    /// false when `ver` was already used
+    fn version_insert(&mut self,ver:u64)->Result<bool>;
+    fn max_version(&self)->Option<u64>;
+    /// false when the transaction id was already used
+    fn tx_insert(&mut self,id:&str)->Result<bool>;
+}
+#[derive(Default)]
+pub(crate) struct MemStore{live:BTreeMap<String,Version>,applied_max:BTreeMap<String,u64>,versions:BTreeSet<u64>,seen_tx:BTreeSet<String>}
+impl ReplayStore for MemStore{
+    fn live_ver(&self,path:&str)->Result<Option<u64>>{Ok(self.live.get(path).map(|v|v.ver))}
+    fn live_insert(&mut self,path:String,v:Version)->Result<()>{self.live.insert(path,v);Ok(())}
+    fn live_remove(&mut self,path:&str)->Result<()>{self.live.remove(path);Ok(())}
+    fn applied(&self,path:&str)->Result<Option<u64>>{Ok(self.applied_max.get(path).copied())}
+    fn set_applied(&mut self,path:&str,ver:u64)->Result<()>{self.applied_max.insert(path.to_string(),ver);Ok(())}
+    fn version_insert(&mut self,ver:u64)->Result<bool>{Ok(self.versions.insert(ver))}
+    fn max_version(&self)->Option<u64>{self.versions.last().copied()}
+    fn tx_insert(&mut self,id:&str)->Result<bool>{Ok(self.seen_tx.insert(id.to_string()))}
+}
+pub(crate) struct ReplayMeta{pub last_seq:u64,pub max_ver:Option<u64>,pub committed_bytes:u64,pub manifest_records:usize,pub extent_records:usize,pub open:Vec<String>,pub open_linked:bool}
+pub(crate) fn replay_fields_with<S:ReplayStore>(st:&mut S,max:usize,mut next:impl FnMut()->Result<Option<(usize,usize,BTreeMap<String,J>)>>,mut check:impl FnMut(&str,&Version)->Result<()>,all_extents:bool) -> Result<ReplayMeta> {
     let mut seq = 0;
     let mut total = 0usize;
     let mut committed_bytes = 0u64;
     let mut pending=BTreeMap::<String,Pending>::new();
-    let mut seen_tx=BTreeSet::new();
     let mut records=0usize;
     while let Some((source,n,mut m))=next()? {
         let next = decimal(pop(&mut m, "seq")?)?;
@@ -283,19 +312,19 @@ fn replay_fields_history(max:usize,mut next:impl FnMut()->Result<Option<(usize,u
             let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;
             let ver=decimal(pop(&mut m,"file_ver")?)?;
             if op=="DEL" {
-                if live.get(&path).map(|v:&Version|v.ver)!=Some(ver){return Err(Error::Invalid);}
-                live.remove(&path);
+                if st.live_ver(&path)?!=Some(ver){return Err(Error::Invalid);}
+                st.live_remove(&path)?;
             }else{
-                if !versions.insert(ver)||applied_max.get(&path).is_some_and(|v|*v>=ver)||pending.values().any(|t|t.path==path){return Err(Error::Invalid);}
+                if !st.version_insert(ver)?||st.applied(&path)?.is_some_and(|v|v>=ver)||pending.values().any(|t|t.path==path){return Err(Error::Invalid);}
                 if op=="ADD_BEGIN"{
                     let id=tx_id(pop(&mut m,"tx_id")?)?;
                     if pending.len()>=1024{return Err(Error::Overflow);}
-                    if !seen_tx.insert(id.clone()){return Err(Error::Invalid);}
+                    if !st.tx_insert(&id)?{return Err(Error::Invalid);}
                     pending.insert(id,Pending{path,ver,source,batches:BTreeMap::new(),duplicate:false});
                 }else{
                     let mut loc=parse_loc(pop(&mut m,"loc")?)?;validate_locations(&mut loc)?;
                     total=total.checked_add(loc.len()).ok_or(Error::Overflow)?;if total>max{return Err(Error::Overflow);}
-                    applied_max.insert(path.clone(),ver);let v=Version{ver,loc};check(&path,&v)?;live.insert(path,v);
+                    st.set_applied(&path,ver)?;let v=Version{ver,loc};check(&path,&v)?;st.live_insert(path,v)?;
                 }
             }
           }
@@ -317,8 +346,8 @@ fn replay_fields_history(max:usize,mut next:impl FnMut()->Result<Option<(usize,u
                     let actual=t.batches.values().try_fold(0usize,|n,v|n.checked_add(v.len()).ok_or(Error::Overflow))?;
                     if !t.duplicate && t.batches.len()==batches as usize && actual==count as usize && t.batches.keys().copied().eq(0..batches){
                         let mut loc:Vec<_>=t.batches.into_values().flatten().collect();validate_locations(&mut loc)?;
-                        if applied_max.get(&t.path).is_some_and(|v|*v>=t.ver){return Err(Error::Invalid);}
-                        applied_max.insert(t.path.clone(),t.ver);let v=Version{ver:t.ver,loc};check(&t.path,&v)?;live.insert(t.path,v);
+                        if st.applied(&t.path)?.is_some_and(|v|v>=t.ver){return Err(Error::Invalid);}
+                        st.set_applied(&t.path,t.ver)?;let v=Version{ver:t.ver,loc};check(&t.path,&v)?;st.live_insert(t.path,v)?;
                     }
                 }
             }
@@ -331,7 +360,7 @@ fn replay_fields_history(max:usize,mut next:impl FnMut()->Result<Option<(usize,u
         committed_bytes = committed_bytes.checked_add(n as u64).ok_or(Error::Overflow)?;
     }
     let open_linked=pending.values().any(|t|t.source!=0);
-    Ok(Replay{applied_max,live,last_seq:seq,max_ver:versions.last().copied(),committed_bytes,manifest_records:records,extent_records:total,open:pending.into_keys().collect(),open_linked})
+    Ok(ReplayMeta{last_seq:seq,max_ver:st.max_version(),committed_bytes,manifest_records:records,extent_records:total,open:pending.into_keys().collect(),open_linked})
 }
 /// Extract committed ADD/DEL object, rebuilding the physical index from a strict
 /// uninterrupted scan. Caller must discard output on error (it may be partial).
@@ -667,8 +696,9 @@ pub(crate) mod profile_json {
     }
     #[cfg(feature="zstd-system")]
     pub(crate) struct ProfileReplay {
-        pub applied_max:BTreeMap<String,u64>,
-        pub objects: BTreeMap<String,(u64,Vec<(u8,[u8;32],u64,u64)>)>,
+        /// P3: kvtab-backed (bounded memory, spills to scratch)
+        pub applied_max:graph::PathVer,
+        pub objects: graph::ObjectMap,
         pub metadata_used: usize,
         pub root_committed_bytes:u64,
         pub last_seq:u64,
@@ -681,7 +711,7 @@ pub(crate) mod profile_json {
     #[cfg(feature="zstd-system")]
     mod graph;
     #[cfg(feature="zstd-system")]
-    pub(crate) use graph::{replay_profile_graph,replay_profile_history,hash_manifest_file,manifest_labels};
+    pub(crate) use graph::{replay_profile_graph,replay_profile_history,hash_manifest_file,manifest_labels,ObjectMap};
 }
 
 /// Conservative explicit BASELINE repair. Verify every historical reference,

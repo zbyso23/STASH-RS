@@ -10,7 +10,10 @@
 //! metadata as the manifest being processed and are removed when the table is
 //! dropped. Put the scratch directory on storage with the archive's protection.
 use std::{
-    collections::BTreeMap,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    hash::BuildHasher,
+    rc::Rc,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     ops::Bound,
@@ -57,6 +60,65 @@ struct Run {
     file: File,
     blocks: Vec<Block>,
     entries: u64,
+    /// bloom filter over the run's keys (about 10 bits per key, 7 probes)
+    bloom: Vec<u64>,
+}
+const BLOOM_K: u64 = 7;
+fn bloom_bits(entries: u64) -> u64 {
+    (entries * 10).max(64).next_power_of_two()
+}
+fn bloom_probe(h: u64, i: u64, bits: u64) -> (usize, u64) {
+    let h2 = h.rotate_left(32) | 1;
+    let b = h.wrapping_add(i.wrapping_mul(h2)) & (bits - 1);
+    ((b / 64) as usize, 1u64 << (b % 64))
+}
+type Decoded = Rc<Vec<(Vec<u8>, Option<Vec<u8>>)>>;
+/// LRU of decoded blocks (Go kvtab `Cache`), bounded in bytes.
+#[derive(Default)]
+struct Cache {
+    map: HashMap<(u64, usize), (Decoded, u64, usize)>,
+    order: BTreeMap<u64, (u64, usize)>,
+    tick: u64,
+    bytes: usize,
+    max: usize,
+}
+impl Cache {
+    fn get(&mut self, k: (u64, usize)) -> Option<Decoded> {
+        let t = self.tick + 1;
+        let e = self.map.get_mut(&k)?;
+        self.order.remove(&e.1);
+        e.1 = t;
+        self.tick = t;
+        self.order.insert(t, k);
+        Some(e.0.clone())
+    }
+    fn put(&mut self, k: (u64, usize), d: Decoded, size: usize) {
+        if size > self.max {
+            return;
+        }
+        self.tick += 1;
+        if let Some(old) = self.map.insert(k, (d, self.tick, size)) {
+            self.order.remove(&old.1);
+            self.bytes -= old.2;
+        }
+        self.order.insert(self.tick, k);
+        self.bytes += size;
+        while self.bytes > self.max {
+            let Some((_, victim)) = self.order.pop_first() else { break };
+            if let Some(v) = self.map.remove(&victim) {
+                self.bytes -= v.2;
+            }
+        }
+    }
+    fn drop_run(&mut self, id: u64) {
+        let keys: Vec<_> = self.map.keys().filter(|k| k.0 == id).copied().collect();
+        for k in keys {
+            if let Some(v) = self.map.remove(&k) {
+                self.order.remove(&v.1);
+                self.bytes -= v.2;
+            }
+        }
+    }
 }
 impl Drop for Run {
     fn drop(&mut self) {
@@ -75,6 +137,8 @@ pub struct Table {
     next_id: u64,
     /// sticky failure: a table whose scratch failed is not used again
     failed: bool,
+    hasher: std::collections::hash_map::RandomState,
+    cache: RefCell<Cache>,
 }
 
 fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -96,7 +160,15 @@ impl Table {
             runs: vec![],
             next_id: 1,
             failed: false,
-        })
+            hasher: std::collections::hash_map::RandomState::new(),
+            cache: RefCell::new(Cache { max: 0, ..Default::default() }),
+        }.with_cache())
+    }
+
+    fn with_cache(self) -> Self {
+        // decoded blocks of the runs: a quarter of the delta budget, 1..32 MiB
+        self.cache.borrow_mut().max = (self.cfg.mem_limit / 4).clamp(1 << 20, 32 << 20);
+        self
     }
 
     /// An in-memory table (no scratch).
@@ -197,20 +269,38 @@ impl Table {
         Ok(buf)
     }
 
+    fn may_contain(&self, r: &Run, key: &[u8]) -> bool {
+        let bits = (r.bloom.len() * 64) as u64;
+        let h = self.hasher.hash_one(key);
+        (0..BLOOM_K).all(|i| {
+            let (w, m) = bloom_probe(h, i, bits);
+            r.bloom[w] & m != 0
+        })
+    }
+
+    fn block(&self, r: &Run, i: usize) -> io::Result<Decoded> {
+        if let Some(d) = self.cache.borrow_mut().get((r.id, i)) {
+            return Ok(d);
+        }
+        let b = &r.blocks[i];
+        let d: Decoded = Rc::new(decode_records(&self.read_block(r, b)?)?);
+        self.cache.borrow_mut().put((r.id, i), d.clone(), b.len as usize * 2);
+        Ok(d)
+    }
+
     fn run_get(&self, r: &Run, key: &[u8]) -> io::Result<Option<Option<Vec<u8>>>> {
+        if !self.may_contain(r, key) {
+            return Ok(None);
+        }
         let i = r.blocks.partition_point(|b| b.first.as_slice() <= key);
         if i == 0 {
             return Ok(None);
         }
-        let payload = self.read_block(r, &r.blocks[i - 1])?;
-        for (k, v) in decode_records(&payload)? {
-            match k.as_slice().cmp(key) {
-                std::cmp::Ordering::Less => continue,
-                std::cmp::Ordering::Equal => return Ok(Some(v)),
-                std::cmp::Ordering::Greater => break,
-            }
+        let d = self.block(r, i - 1)?;
+        match d.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+            Ok(j) => Ok(Some(d[j].1.clone())),
+            Err(_) => Ok(None),
         }
-        Ok(None)
     }
 
     /// Write the delta as a new run, then merge similar-sized newest runs.
@@ -248,6 +338,9 @@ impl Table {
             };
             match merged {
                 Ok(run) => {
+                    for r in &self.runs[n - FAN..] {
+                        self.cache.borrow_mut().drop_run(r.id);
+                    }
                     self.runs.truncate(n - FAN);
                     self.runs.push(run);
                 }
@@ -279,6 +372,7 @@ impl Table {
         let mut off = 0u64;
         let mut payload: Vec<u8> = Vec::with_capacity(BLOCK_TARGET * 2);
         let mut first: Option<Vec<u8>> = None;
+        let mut hashes: Vec<u64> = Vec::new();
         let emit = |payload: &mut Vec<u8>, first: &mut Option<Vec<u8>>, w: &mut BufWriter<File>, blocks: &mut Vec<Block>, off: &mut u64| -> io::Result<()> {
             if payload.is_empty() {
                 return Ok(());
@@ -305,6 +399,7 @@ impl Table {
                 payload.extend_from_slice(v);
             }
             entries += 1;
+            hashes.push(self.hasher.hash_one(&k));
             if payload.len() >= BLOCK_TARGET {
                 emit(&mut payload, &mut first, &mut w, &mut blocks, &mut off)?;
             }
@@ -312,7 +407,15 @@ impl Table {
         emit(&mut payload, &mut first, &mut w, &mut blocks, &mut off)?;
         w.flush()?;
         drop(w);
-        Ok(Run { id, path, file, blocks, entries })
+        let bits = bloom_bits(entries);
+        let mut bloom = vec![0u64; (bits / 64) as usize];
+        for h in hashes {
+            for i in 0..BLOOM_K {
+                let (w, m) = bloom_probe(h, i, bits);
+                bloom[w] |= m;
+            }
+        }
+        Ok(Run { id, path, file, blocks, entries, bloom })
     }
 
     /// Iterator over live keys >= `start`, in key order (snapshot of the table:
@@ -398,7 +501,7 @@ impl<'a> MergeIter<'a> {
             b = b.saturating_sub(1);
             let mut c = RunCursor { run: r, block: b, buf: Vec::new().into_iter(), head: None };
             if !r.blocks.is_empty() {
-                c.buf = decode_records(&table.read_block(r, &r.blocks[b])?)?.into_iter();
+                c.buf = table.block(r, b)?.as_ref().clone().into_iter();
                 c.block = b + 1;
             }
             let mut c = c;
@@ -423,7 +526,7 @@ impl<'a> MergeIter<'a> {
                 c.head = None;
                 return Ok(());
             }
-            c.buf = decode_records(&table.read_block(c.run, &c.run.blocks[c.block])?)?.into_iter();
+            c.buf = table.block(c.run, c.block)?.as_ref().clone().into_iter();
             c.block += 1;
         }
     }

@@ -31,3 +31,6 @@ required-features = ["crypto-system", "zstd-system"]
 [[bin]]
 name = "stash-rs"
 required-features = ["crypto-system", "zstd-system"]
+[[example]]
+name = "bigarchive"
+required-features = ["crypto-system", "zstd-system"]

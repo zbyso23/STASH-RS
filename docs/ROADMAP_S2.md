@@ -134,3 +134,13 @@ User request (2026-12-05 01:50): replace the Python golden-vector tooling (`tool
 - Dependencies: `blake3` (+ transitive), vendored in `vendor/`, `.cargo/config.toml`; see docs/DEPENDENCIES.md.
 - Matrix 202/202 full + 135/135 scalar, debug and release (p3a-matrix/). Interop mixed 24/24, CLI-vs-CLI 14/14.
 - Next in P3: file-backed indexes (binary search on disk), kvtab-backed manifest replay state and object map, recovery/compaction tables, removal of the 1,000,000-record cap, large-archive tests under a small memory limit.
+
+### P3 progress — P3b checkpoint
+- Indexes stay on disk (`BlobIndex`): binary search by positional reads; a lagging tail is completed by a verified forward scan; a missing/invalid index is rebuilt by a verified scan (into a scratch file when large); writer sessions merge new records into the index file by streaming (atomic durable replacement).
+- Manifest replay state machine is generic over `ReplayStore`: legacy BASELINE paths keep the in-memory store; the profile engine uses kvtab tables (live objects `ObjectMap` with chunked location lists, `applied_max`, used file_vers, used tx ids). Graph replay no longer charges per-record state to the working budget.
+- The fixed 1,000,000-record ceiling is removed from the profile engine, `Archive` and the CLI (`max_records` is a sanity parameter, default unbounded); reads/writes use bounded memory (`-memory-mib`).
+- `ProfileSnapshot::walk`/`walk_from`, `UnifiedSnapshot::walk`; CLI `ls`, `ls -l`, `export` stream; BASELINE reads go through the profile engine (Go→Rust interop still 67/67).
+- kvtab: bloom filters per run and an LRU cache of decoded blocks (ls on 200k objects at 64 MiB: 23 s → 2.9 s).
+- Measurements: reports/session2/p3-scale-200k.txt. Tests: tests/p3_scale.rs.
+- Matrix 203/203 full + 135/135 scalar, debug and release (p3b-matrix/). Interop unchanged: go2rs 67/67, rs2go 88/96 (legacy writer), mixed 24/24, CLI 14/14, damage 20/21, recover 25/29 (error text only).
+- Residual P3 work (P3d): compaction plan and raw-recovery tables are still O(frames) in memory (measured below Go's usage: compact 115 MiB vs Go 453 MiB, recover 228 MiB vs 220 MiB) and compaction re-verifies frames several times (57.7 s vs Go 12.3 s on 200k objects).

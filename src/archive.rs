@@ -22,14 +22,15 @@ use std::{
 pub struct Limits {
     /// Per-operation working budget in bytes (frames, groups, metadata).
     pub budget: usize,
-    /// Maximum manifest/index records considered (the profile reader caps this at 1,000,000).
+    /// Maximum manifest/index records considered (a sanity limit; P3 removed the
+    /// fixed 1,000,000 ceiling: archive-scale state is kept in kvtab tables).
     pub max_records: usize,
     /// Extents per transaction batch on append.
     pub batch: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
-        Self { budget: 256 << 20, max_records: 1_000_000, batch: 256 }
+        Self { budget: 256 << 20, max_records: usize::MAX >> 1, batch: 256 }
     }
 }
 

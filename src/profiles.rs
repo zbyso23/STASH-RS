@@ -566,42 +566,106 @@ fn write_add_record(
     journal.sync_all()?;
     Ok(())
 }
-/// Structural validation of a stored index (§10.5, §10.5.1). `None` when the
-/// index is missing, malformed, stale, identity-mismatched, unsorted or lagging.
-fn try_load_index(g:&Path,h:&Header,b:u8,blob_len:u64,max_records:usize)->io::Result<Option<Vec<IndexRecord>>>{
-    let mut idx=match File::open(g.join(format!("index/blob-{b:02X}.idx"))){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
-    let mut raw=[0;64];if idx.read_exact(&mut raw).is_err(){return Ok(None);}
+/// P3: the physical index of one blob without loading it into memory (§10.5):
+/// the stored sorted file, searched by positional reads, plus frames found by a
+/// verified forward scan after its end (a lagging index, §10.5.1). A missing or
+/// invalid index is rebuilt by a verified raw scan into a scratch file.
+pub(crate) struct BlobIndex{h:Header,file:Option<(File,u64)>,extra:Vec<IndexRecord>,scratch:Option<std::path::PathBuf>}
+impl Drop for BlobIndex{fn drop(&mut self){if let Some(p)=&self.scratch{let _=fs::remove_file(p);}}}
+impl BlobIndex{
+    pub(crate) fn len(&self)->u64{self.file.as_ref().map_or(0,|f|f.1)+self.extra.len() as u64}
+    fn record(&self,i:u64)->io::Result<IndexRecord>{
+        let (f,_)=self.file.as_ref().ok_or_else(bad)?;let mut raw=[0u8;64];
+        #[cfg(unix)]{use std::os::unix::fs::FileExt;f.read_exact_at(&mut raw,64+64*i)?;}
+        #[cfg(not(unix))]{let mut f=f;f.seek(SeekFrom::Start(64+64*i))?;f.read_exact(&mut raw)?;}
+        IndexRecord::decode(&raw,&self.h).map_err(err)
+    }
+    /// Records with this frame hash (every candidate is still validated on use).
+    pub(crate) fn candidates(&self,hash:&[u8;32])->io::Result<Vec<IndexRecord>>{
+        let mut out=Vec::new();
+        if let Some((_,n))=&self.file{
+            let (mut lo,mut hi)=(0u64,*n);
+            while lo<hi{let mid=lo+(hi-lo)/2;if self.record(mid)?.frame_hash<*hash{lo=mid+1}else{hi=mid}}
+            let mut i=lo;while i<*n{let r=self.record(i)?;if r.frame_hash!=*hash{break;}out.push(r);i+=1;}
+        }
+        let a=self.extra.partition_point(|r|r.frame_hash<*hash);
+        out.extend(self.extra[a..].iter().take_while(|r|r.frame_hash==*hash).cloned());
+        Ok(out)
+    }
+    /// Every record, sorted by (frame_hash, physical_offset), streamed.
+    pub(crate) fn for_each_sorted(&self,mut f:impl FnMut(IndexRecord)->io::Result<()>)->io::Result<()>{
+        let n=self.file.as_ref().map_or(0,|f|f.1);
+        let mut file=self.file.as_ref().map(|(f,_)|std::io::BufReader::with_capacity(1<<16,f));
+        if let Some(r)=file.as_mut(){r.seek(SeekFrom::Start(64))?;}
+        let mut extra=self.extra.iter().peekable();let mut raw=[0u8;64];
+        let mut next_file=|i:u64,file:&mut Option<std::io::BufReader<&File>>|->io::Result<Option<IndexRecord>>{if i>=n{return Ok(None)}let r=file.as_mut().ok_or_else(bad)?;r.read_exact(&mut raw)?;Ok(Some(IndexRecord::decode(&raw,&self.h).map_err(err)?))};
+        let mut i=0u64;let mut cur=next_file(i,&mut file)?;
+        loop{
+            let take_file=match(&cur,extra.peek()){(Some(a),Some(b))=>(a.frame_hash,a.physical_offset)<=(b.frame_hash,b.physical_offset),(Some(_),None)=>true,(None,Some(_))=>false,(None,None)=>break};
+            if take_file{f(cur.take().unwrap())?;i+=1;cur=next_file(i,&mut file)?;}else{f(extra.next().unwrap().clone())?;}
+        }
+        Ok(())
+    }
+}
+/// Scratch table configuration for archive-scale working state (P3): a share of
+/// the working budget in memory, the rest spilled to the system temp directory.
+pub(crate) fn scratch_cfg(budget:usize)->crate::kvtab::Config{crate::kvtab::Config{mem_limit:(budget/16).clamp(1<<20,64<<20),scratch:Some(std::env::temp_dir())}}
+/// Bitmap of 4 KiB slots of a blob (an index names each physical offset once).
+struct Slots(Vec<u64>);
+impl Slots{fn new(blob_len:u64)->Self{Self(vec![0;(blob_len/4096/64+1) as usize])}fn insert(&mut self,off:u64)->bool{let s=(off.saturating_sub(64)/4096) as usize;let (w,b)=(s/64,s%64);if w>=self.0.len(){return false;}let new=self.0[w]&(1<<b)==0;self.0[w]|=1<<b;new}}
+/// Structural validation of the stored index by one streaming pass (§10.5.1).
+/// Returns the file, its record count and the indexed end, or `None` when it is
+/// missing, malformed, stale, identity-mismatched or unsorted.
+fn open_stored_index(g:&Path,h:&Header,b:u8,blob_len:u64,max_records:usize)->io::Result<Option<(File,u64,u64)>>{
+    let f=match File::open(g.join(format!("index/blob-{b:02X}.idx"))){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
+    let mut r=std::io::BufReader::with_capacity(1<<16,&f);
+    let mut raw=[0;64];if r.read_exact(&mut raw).is_err(){return Ok(None);}
     let Ok(ih)=IndexHeader::decode(&raw) else{return Ok(None)};
     let Ok(size)=ih.file_size() else{return Ok(None)};
-    if ih.archive_id!=h.archive_id||ih.generation_id!=h.generation_id||ih.blob_ordinal!=b||ih.hash_id!=h.hash_id||ih.record_count>max_records as u64||ih.record_count>blob_len.saturating_sub(64)/4096||size!=idx.metadata()?.len(){return Ok(None);}
-    let mut index=Vec::new();let mut offsets=BTreeSet::new();let mut end=64u64;
+    if ih.archive_id!=h.archive_id||ih.generation_id!=h.generation_id||ih.blob_ordinal!=b||ih.hash_id!=h.hash_id||ih.record_count>max_records as u64||ih.record_count>blob_len.saturating_sub(64)/4096||size!=f.metadata()?.len(){return Ok(None);}
+    let mut slots=Slots::new(blob_len);let mut end=64u64;let mut prev:Option<([u8;32],u64)>=None;
     for _ in 0..ih.record_count{
-        idx.read_exact(&mut raw)?;let Ok(r)=IndexRecord::decode(&raw,h) else{return Ok(None)};
-        if !offsets.insert(r.physical_offset){return Ok(None);}
-        let Some(e)=u64::from(r.frame_quanta).checked_mul(QUANTUM).and_then(|n|n.checked_add(r.physical_offset)) else{return Ok(None)};
-        if e>blob_len{return Ok(None);}end=end.max(e);index.push(r);
+        r.read_exact(&mut raw)?;let Ok(x)=IndexRecord::decode(&raw,h) else{return Ok(None)};
+        if !slots.insert(x.physical_offset)||prev.is_some_and(|p|p>=(x.frame_hash,x.physical_offset)){return Ok(None);}
+        prev=Some((x.frame_hash,x.physical_offset));
+        let Some(e)=u64::from(x.frame_quanta).checked_mul(QUANTUM).and_then(|n|n.checked_add(x.physical_offset)) else{return Ok(None)};
+        if e>blob_len{return Ok(None);}end=end.max(e);
     }
-    if !index.windows(2).all(|p|(p[0].frame_hash,p[0].physical_offset)<(p[1].frame_hash,p[1].physical_offset)){return Ok(None);}
-    // §10.5.1 lagging index: frames after the indexed end. Rebuilt below by a full scan.
-    if end<blob_len{return Ok(None);}
-    Ok(Some(index))
+    drop(r);Ok(Some((f,ih.record_count,end)))
 }
-/// The index of blob `b`: the stored index when structurally valid and complete,
-/// else an in-memory index rebuilt by a raw scan of the blob (§10.5: "discarded and
-/// rebuilt by scan"). Readers never write it; every candidate is still validated
-/// against the actual frame on use. Scan frames are verified (hash, metadata,
-/// AEAD when encrypted); overlapping conflict candidates are left out.
-fn load_index(g:&Path,h:&Header,keys:&crate::crypto::Keys,b:u8,max_records:usize,budget:usize)->io::Result<Vec<IndexRecord>>{
+/// The index of blob `b` (see `BlobIndex`).
+pub(crate) fn load_index(g:&Path,h:&Header,keys:&crate::crypto::Keys,b:u8,max_records:usize,budget:usize)->io::Result<BlobIndex>{
     let path=g.join(format!("frames/blob-{b:02X}.stash"));
     let blob_len=fs::metadata(&path)?.len();
-    if let Some(ix)=try_load_index(g,h,b,blob_len,max_records)?{return Ok(ix);}
+    let frame_budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
+    if let Some((file,count,end))=open_stored_index(g,h,b,blob_len,max_records)?{
+        if end==blob_len{return Ok(BlobIndex{h:h.clone(),file:Some((file,count)),extra:vec![],scratch:None});}
+        // lagging: verified forward scan from the indexed end to the end of the blob
+        let mut br=crate::core::BlobReader::open(File::open(&path)?,h.max_frame_size()).map_err(err)?;
+        let mut extra=Vec::new();let mut off=end;let mut clean=true;
+        while off<blob_len{
+            let Ok(raw)=br.read_raw_at_bounded(off,h.max_frame_size()) else{clean=false;break};
+            let Ok(t)=crate::profile_recovery::verify_member(h,Some(keys),&raw,frame_budget) else{clean=false;break};
+            extra.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:off,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal});
+            off=off.checked_add(raw.len() as u64).ok_or_else(bad)?;
+        }
+        if clean&&off==blob_len{extra.sort_by_key(|r|(r.frame_hash,r.physical_offset));return Ok(BlobIndex{h:h.clone(),file:Some((file,count)),extra,scratch:None});}
+    }
+    // missing, invalid, or a lagging tail that is damaged: rebuild by a verified raw scan
     let reader=crate::core::BlobReader::open(File::open(&path)?,h.max_frame_size()).map_err(err)?;
     let mut readers=[(b,reader)];
-    let scan_budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
-    let d=crate::recovery::discover_with(&mut readers,max_records,blob_len.saturating_mul(2),|h,f|crate::profile_recovery::verify_member(h,Some(keys),f,scan_budget)).map_err(err)?;
+    let d=crate::recovery::discover_with(&mut readers,max_records,blob_len.saturating_mul(2),|h,f|crate::profile_recovery::verify_member(h,Some(keys),f,frame_budget)).map_err(err)?;
     let mut index:Vec<IndexRecord>=d.scans.into_iter().flat_map(|(_,s)|s.frames).filter(|f|!f.overlap_conflict).map(|f|f.record).collect();
     index.sort_by_key(|r|(r.frame_hash,r.physical_offset));
-    Ok(index)
+    if index.len()<=65536{return Ok(BlobIndex{h:h.clone(),file:None,extra:index,scratch:None});}
+    // large: a sorted index file in scratch space (never written into the archive)
+    let mut rnd=[0u8;8];File::open("/dev/urandom")?.read_exact(&mut rnd)?;
+    let sp=std::env::temp_dir().join(format!("stash-index-{}-{}.idx",std::process::id(),hex(&rnd)));
+    let mut o=OpenOptions::new();o.read(true).write(true).create_new(true);
+    #[cfg(unix)]std::os::unix::fs::OpenOptionsExt::mode(&mut o,0o600);
+    let f=o.open(&sp)?;
+    {let mut w=std::io::BufWriter::new(&f);w.write_all(&IndexHeader{generation_id:h.generation_id,archive_id:h.archive_id,blob_ordinal:b,hash_id:h.hash_id,record_count:index.len() as u64}.encode().map_err(err)?)?;for r in &index{w.write_all(&r.encode().map_err(err)?)?;}w.flush()?;}
+    Ok(BlobIndex{h:h.clone(),file:Some((f,index.len() as u64)),extra:vec![],scratch:Some(sp)})
 }
 /// Conservative per-group working-buffer bound; not a process-wide RSS bound.
 /// Creation (this writer only creates FIXED parity archives with blob-loss-tolerant
@@ -688,11 +752,11 @@ fn fixed<const N: usize>(p: &Path) -> io::Result<[u8; N]> {
 type Location = (u8, [u8; 32], u64, u64);
 pub struct ProfileSnapshot {
     _lease:crate::leases::GenerationLease,
-    objects: std::collections::BTreeMap<String, (u64, Vec<Location>)>,
+    objects: profile_json::ObjectMap,
     blobs: Vec<File>,
     h: Header,
     keys: crate::crypto::Keys,
-    indices: Vec<Vec<IndexRecord>>,
+    indices: Vec<BlobIndex>,
     budget: usize,
 }
 impl ProfileSnapshot {
@@ -718,7 +782,6 @@ impl ProfileSnapshot {
     // Caller holds the shared open gate or the exclusive mutation lock.
     fn open_under_writer_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
         if max_records == 0
-            || max_records > 1000000
         {
             return Err(bad());
         }
@@ -763,28 +826,55 @@ impl ProfileSnapshot {
                 if Header::decode(&hb).map_err(err)?!=h{return Err(bad());}
                 blobs.push(blob);
             }
+            // P3: the index stays on disk (only the lagging tail is held in memory)
             let index=load_index(&g,&h,&keys,b,max_records,budget)?;
-            count=count.checked_add(index.len()).ok_or_else(bad)?;
-            if count>max_records||count.checked_mul(128).and_then(|n|n.checked_add(metadata_used)).ok_or_else(bad)?>budget{return Err(bad());}
+            count=count.checked_add(usize::try_from(index.len()).map_err(|_|bad())?).ok_or_else(bad)?;
+            let _=metadata_used;
             indices.push(index);
         }
         Ok(Self{_lease:lease,objects,blobs,h,keys,indices,budget})
     }
     /// Number of extents (`loc` entries) of the live version.
     pub fn extents(&self, path: &str) -> Option<usize> {
-        self.objects.get(path).map(|o| o.1.len())
+        self.objects.get(path).ok().flatten().map(|o| o.1.len())
     }
     pub fn stat(&self, path: &str) -> Option<crate::baseline::ObjectInfo> {
-        let (v, loc) = self.objects.get(path)?;
+        let (v, loc) = self.objects.get(path).ok().flatten()?;
         let last = loc.last()?;
         Some(crate::baseline::ObjectInfo {
             path: path.to_owned(),
-            file_ver: *v,
+            file_ver: v,
             length: last.2.checked_add(last.3)?,
         })
     }
     pub fn list(&self) -> Vec<crate::baseline::ObjectInfo> {
-        self.objects.keys().filter_map(|p| self.stat(p)).collect()
+        self.objects.iter().into_iter().flatten().filter_map(|o| o.ok()).filter_map(|(p, v, loc)| loc.last().and_then(|l| Some(crate::baseline::ObjectInfo { path: p, file_ver: v, length: l.2.checked_add(l.3)? }))).collect()
+    }
+    /// P3: every live object under `prefix`, streamed in path order (no
+    /// archive-sized list in memory).
+    pub fn walk(&self, prefix: &str, f: impl FnMut(crate::baseline::ObjectInfo) -> io::Result<bool>) -> io::Result<()> {
+        self.walk_from(prefix, prefix, f)
+    }
+    /// Like `walk`, starting at the first path >= `start`.
+    pub fn walk_from(&self, start: &str, prefix: &str, mut f: impl FnMut(crate::baseline::ObjectInfo) -> io::Result<bool>) -> io::Result<()> {
+        let start = if start < prefix { prefix } else { start };
+        for o in self.objects.iter_from(start)? {
+            let (p, v, loc) = o?;
+            if !p.starts_with(prefix) {
+                break;
+            }
+            let Some(l) = loc.last() else { continue };
+            if !f(crate::baseline::ObjectInfo { path: p, file_ver: v, length: l.2.checked_add(l.3).ok_or_else(bad)? })? {
+                break;
+            }
+        }
+        Ok(())
+    }
+    pub fn len(&self) -> usize {
+        self.objects.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
     }
     /// Output is authenticated per extent; discard partial output on any error.
     pub fn read_range(
@@ -803,13 +893,13 @@ impl ProfileSnapshot {
         if end > size {
             return Err(bad());
         }
-        let (ver, loc) = self.objects.get(path).ok_or_else(bad)?;
-        let ver = *ver;
+        let (ver, loc) = self.objects.get(path)?.ok_or_else(bad)?;
+        let ver = ver;
         let h = &self.h;
         let keys = &self.keys;
         let secure = h.encrypted();
         let budget = self.budget;
-        for &(b, hash, off, len) in loc {
+        for &(b, hash, off, len) in &loc {
             let hi = end.min(off.checked_add(len).ok_or_else(bad)?);
             let lo = offset.max(off);
             if lo >= hi && !(size == 0 && len == 0) {
@@ -825,10 +915,9 @@ impl ProfileSnapshot {
                 usize::try_from(hi.saturating_sub(off)).map_err(|_| bad())?,
             );
             let offset = off;
-            let lo = index.partition_point(|r| r.frame_hash < hash);
-            let hi = index.partition_point(|r| r.frame_hash <= hash);
+            let cands = index.candidates(&hash)?;
             let mut found = None;
-            for r in &index[lo..hi] {
+            for r in &cands {
                 let n = u64::from(r.frame_quanta) * 4096;
                 if n > budget as u64
                     || r.physical_offset.checked_add(n).ok_or_else(bad)? > blob.metadata()?.len()
@@ -942,7 +1031,9 @@ fn extend_allocator(path:&Path,a:&mut AllocState,count:u64)->io::Result<u64>{
     Ok(start)
 }
 struct BlobMutation {
-    index:Vec<IndexRecord>, alloc:AllocState, alloc_path:std::path::PathBuf, physical:u64,
+    /// the index found at the cold start (on disk) and the records of frames
+    /// written since (in memory, merged into the index file at publication)
+    base:BlobIndex, index:Vec<IndexRecord>, alloc:AllocState, alloc_path:std::path::PathBuf, physical:u64,
 }
 struct Mutation {
     _lock:File, g:std::path::PathBuf, h:Header, keys:crate::crypto::Keys,
@@ -959,7 +1050,7 @@ impl Mutation {
     // lagging). Committed data is not re-read: readers verify on use.
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
     lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
-    if max==0||max>1_000_000{return Err(bad());}
+    if max==0{return Err(bad());}
     match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
     let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err)?;
     let g=dir.join(format!("generation-{:016X}",root.generation_id));
@@ -975,35 +1066,44 @@ impl Mutation {
     let ga=allocator(&dir.join("alloc/generation.alloc"),&h,0,0)?;let va=allocator(&vp,&h,1,0)?;let ma=allocator(&mp,&h,2,0)?;
     if ga.reserved_through<=h.generation_id || va.reserved_through==0 || ma.reserved_through==0 || replay.max_ver.is_some_and(|v|v>=va.reserved_through) || replay.last_seq>=ma.reserved_through{return Err(bad())}
     let groups=if h.parity_scheme!=0{check_parity_geometry(&h,budget)?;let p=g.join("alloc/groups.alloc");let a=allocator(&p,&h,4,0)?;if a.reserved_through==0||a.reserved_through>(1u64<<32){return Err(bad());}Some((p,a))}else{None};
-    let mut group_members=std::collections::BTreeMap::new();
+    let mut group_members=crate::kvtab::Table::new(scratch_cfg(budget))?;
     let mut blobs=Vec::new();
     for b in 0..h.blob_count {
         let bp=g.join(format!("alloc/blob-{b:02X}.alloc"));let ba=allocator(&bp,&h,3,b)?;
         if h.encrypted()&&ba.reserved_through>(1u64<<56){return Err(bad());}
         let index=load_index(&g,&h,&keys,b,max,budget)?;
         let mut f=File::open(g.join(format!("frames/blob-{b:02X}.stash")))?;let end=f.metadata()?.len();
+        // bounded memory (P3): ordinals and offsets go through scratch tables
+        let mut ords=crate::kvtab::Table::new(scratch_cfg(budget))?;let mut by_off=crate::kvtab::Table::new(scratch_cfg(budget))?;
+        index.for_each_sorted(|r|{
+            if r.frame_ordinal>=ba.reserved_through||ords.contains(&r.frame_ordinal.to_be_bytes())?{return Err(bad())}
+            ords.put(&r.frame_ordinal.to_be_bytes(),&[])?;by_off.put(&r.physical_offset.to_be_bytes(),&r.encode().map_err(err)?)
+        })?;
+        drop(ords);
         // the indexed frames must tile the blob exactly: a torn or damaged tail
         // needs the explicit repair_profile_blob_tail first
-        let mut by_off:Vec<&IndexRecord>=index.iter().collect();by_off.sort_by_key(|r|r.physical_offset);
-        let mut physical=64u64;let mut ordinals=BTreeSet::new();
-        for r in by_off{
+        let mut physical=64u64;
+        for item in by_off.iter(&[])?{
+            let (_,v)=item?;let r=IndexRecord::decode(&v,&h).map_err(err)?;
             if r.physical_offset!=physical{return Err(bad());}
             let size=u64::from(r.frame_quanta)*QUANTUM;
-            if r.frame_ordinal>=ba.reserved_through||!ordinals.insert(r.frame_ordinal){return Err(bad())}
             if groups.is_some()||r.block_type==1{
                 // group fields from the frame tail (Pre-Trailer CRC bound, §6.4)
                 let want=size.min(8192);f.seek(SeekFrom::Start(physical+size-want))?;let mut tail=vec![0;want as usize];f.read_exact(&mut tail)?;
                 let t=match decode_tail(&tail,size){Ok(t)=>t.trailer,Err(Error::Truncated)=>{let mut full=vec![0;usize::try_from(size).map_err(|_|bad())?];f.seek(SeekFrom::Start(physical))?;f.read_exact(&mut full)?;decode_frame_tail(&full).map_err(err)?.trailer}Err(e)=>return Err(err(e))};
                 if t.hash_payload!=r.frame_hash||t.frame_ordinal!=r.frame_ordinal{return Err(bad());}
                 if let Some((_,a))=&groups{if t.group_id==0||t.group_id as u64>=a.reserved_through{return Err(bad());}
-                    let state=group_members.entry(t.group_id).or_insert((t.group_k,t.group_m,t.frame_quanta,BTreeSet::new()));
-                    if (state.0,state.1,state.2)!=(t.group_k,t.group_m,t.frame_quanta)||!state.3.insert(t.group_index){return Err(bad());}
+                    let key=t.group_id.to_be_bytes();
+                    let mut st=group_members.get(&key)?.unwrap_or_else(||{let mut v=vec![t.group_k,t.group_m];v.extend_from_slice(&t.frame_quanta.to_le_bytes());v.extend_from_slice(&[0u8;33]);v});
+                    let (bit_w,bit_b)=(6+t.group_index as usize/8,t.group_index%8);
+                    if (st[0],st[1],u32::from_le_bytes(st[2..6].try_into().unwrap()))!=(t.group_k,t.group_m,t.frame_quanta)||st[bit_w]&(1<<bit_b)!=0{return Err(bad());}
+                    st[bit_w]|=1<<bit_b;group_members.put(&key,&st)?;
                 }else{return Err(bad());}
             }
             physical=physical.checked_add(size).ok_or_else(bad)?;
         }
         if physical!=end{return Err(bad())}
-        blobs.push(BlobMutation{index,alloc:ba,alloc_path:bp,physical});
+        blobs.push(BlobMutation{base:index,index:Vec::new(),alloc:ba,alloc_path:bp,physical});
     }
     Ok(Self{_lock:lock,g,h,keys,chain,replay,blobs,va,ma,vp,mp,groups,budget,max})
  }
@@ -1027,12 +1127,27 @@ impl Mutation {
  fn close_pending(&mut self,journal:&mut File,seq:&mut u64)->io::Result<()> {
     for tx in std::mem::take(&mut self.replay.open){self.record(journal,*seq,"ADD_ABORT",&format!("{{\"tx_id\":\"{tx}\"}}"))?;*seq=seq.checked_add(1).ok_or_else(bad)?;}journal.sync_all()
  }
+ /// Merge the session's records into each index file, streaming (P3), with the
+ /// atomic durable replacement of §10.5 (temporary file, fsync, rename, fsync dir).
  fn publish_index(&mut self)->io::Result<()> {
     for (b,state) in self.blobs.iter_mut().enumerate(){
         state.index.sort_by_key(|r|(r.frame_hash,r.physical_offset));
-        let h=IndexHeader{generation_id:self.h.generation_id,archive_id:self.h.archive_id,blob_ordinal:b as u8,hash_id:self.h.hash_id,record_count:state.index.len() as u64};
-        let mut data=h.encode().map_err(err)?.to_vec();for r in &state.index{data.extend_from_slice(&r.encode().map_err(err)?);}
-        replace_durable(&self.g.join(format!("index/blob-{b:02X}.idx")),&data)?;
+        let path=self.g.join(format!("index/blob-{b:02X}.idx"));let tmp=path.with_extension("restore.tmp");
+        match fs::remove_file(&tmp){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}
+        let f=OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        {
+            let mut w=std::io::BufWriter::with_capacity(1<<16,&f);
+            let count=state.base.len()+state.index.len() as u64;
+            w.write_all(&IndexHeader{generation_id:self.h.generation_id,archive_id:self.h.archive_id,blob_ordinal:b as u8,hash_id:self.h.hash_id,record_count:count}.encode().map_err(err)?)?;
+            let mut new=state.index.iter().peekable();
+            state.base.for_each_sorted(|r|{
+                while new.peek().is_some_and(|n|(n.frame_hash,n.physical_offset)<(r.frame_hash,r.physical_offset)){w.write_all(&new.next().unwrap().encode().map_err(err)?)?;}
+                w.write_all(&r.encode().map_err(err)?)
+            })?;
+            for n in new{w.write_all(&n.encode().map_err(err)?)?;}
+            w.flush()?;
+        }
+        f.sync_all()?;drop(f);fs::rename(&tmp,&path)?;sync(path.parent().ok_or_else(bad)?)?;
     }
     Ok(())
  }
@@ -1250,21 +1365,21 @@ impl ProfileWriter{
         // the session's view of the committed state
         let r=&mut self.m.replay;
         r.records=r.records.saturating_add(batches+2);r.extent_records=r.extent_records.saturating_add(n);r.last_seq=s;
-        r.max_ver=Some(r.max_ver.map_or(ver,|v|v.max(ver)));r.applied_max.insert(path.to_string(),ver);
+        r.max_ver=Some(r.max_ver.map_or(ver,|v|v.max(ver)));r.applied_max.insert(path.to_string(),ver)?;
         r.metadata_used=r.metadata_used.saturating_add(128*(batches+2)+path.len()*3+64*n);
-        r.objects.insert(path.to_string(),(ver,locv));
+        r.objects.insert(path,ver,&locv)?;
         Ok(ver)
     }
     /// Commit removal of the current version of `path`.
     pub fn delete(&mut self,path:&str)->io::Result<()>{
         validate_path(path.as_bytes()).map_err(err)?;
-        let ver=self.m.replay.objects.get(path).ok_or_else(||io::Error::new(io::ErrorKind::NotFound,format!("{path}: not found")))?.0;
+        let ver=self.m.replay.objects.version(path)?.ok_or_else(||io::Error::new(io::ErrorKind::NotFound,format!("{path}: not found")))?;
         self.m.preflight(1,0,path)?;self.start()?;
         let s=self.next_seq()?;self.m.record(&mut self.journal,s,"DEL",&format!("{{\"path\":{},\"file_ver\":\"{ver}\"}}",quoted(path)))?;self.journal.sync_all()?;
-        let r=&mut self.m.replay;r.records=r.records.saturating_add(1);r.last_seq=s;r.objects.remove(path);Ok(())
+        let r=&mut self.m.replay;r.records=r.records.saturating_add(1);r.last_seq=s;r.objects.remove(path)?;Ok(())
     }
     /// Current version of `path` in this session.
-    pub fn version(&self,path:&str)->Option<u64>{self.m.replay.objects.get(path).map(|o|o.0)}
+    pub fn version(&self,path:&str)->Option<u64>{self.m.replay.objects.version(path).ok().flatten()}
     /// Write the indexes (atomic durable replacement) and end the session.
     pub fn close(mut self)->io::Result<()>{self.m.publish_index()}
 }
@@ -1273,7 +1388,7 @@ pub fn append_profile(dir:&Path,profile:Profile,dek:&[u8;32],path:&str,data:&[u8
 }
 pub fn delete_profile(dir:&Path,profile:Profile,dek:&[u8;32],path:&str,budget:usize,max_records:usize)->io::Result<()> {
     validate_path(path.as_bytes()).map_err(err)?;let mut m=Mutation::open(dir,profile,dek,budget,max_records)?;
-    let ver=m.replay.objects.get(path).ok_or_else(bad)?.0;m.preflight(1,0,path)?;
+    let ver=m.replay.objects.version(path)?.ok_or_else(bad)?;m.preflight(1,0,path)?;
     let mut seq=extend_allocator(&m.mp,&mut m.ma,(1+m.replay.open.len()) as u64)?;
     m.trim_root_tail()?;
     let mut journal=OpenOptions::new().append(true).open(m.g.join("manifest.jsonl"))?;m.close_pending(&mut journal,&mut seq)?;
@@ -1372,9 +1487,9 @@ fn profile_mark_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,m
 use std::collections::BTreeMap;
 /// Manifest state of the active generation for a repairing compaction: unlike
 /// `ProfileSnapshot`, it needs no complete blob set (a lost blob is repaired).
-struct RepairSource{_lease:crate::leases::GenerationLease,h:Header,objects:std::collections::BTreeMap<String,(u64,Vec<Location>)>}
+struct RepairSource{_lease:crate::leases::GenerationLease,h:Header,objects:profile_json::ObjectMap}
 fn repair_source(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<RepairSource>{
-    if max_records==0||max_records>1_000_000{return Err(bad());}
+    if max_records==0{return Err(bad());}
     match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
     let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err)?;
     let g=dir.join(format!("generation-{:016X}",root.generation_id));
@@ -1417,7 +1532,7 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
     let mut chosen=BTreeSet::<(u8,u64)>::new();let mut lost=BTreeSet::<(u8,[u8;32])>::new();
     // equal payload hashes are legal (repeated content): with several candidates the
     // frame whose entry names this (path, file_ver, offset, length) is chosen
-    for (path,(ver,locs)) in &snap.objects{for (b,hash,off,len) in locs{
+    for o in snap.objects.iter()?{let (path,ver,locs)=o?;let (path,ver)=(&path,&ver);for (b,hash,off,len) in &locs{
         let cands=valid.get(&(*b,*hash)).map(|v|v.as_slice()).unwrap_or(&[]);
         let pick=if cands.len()==1{Some(cands[0].physical_offset)}else{
             let mut hit=None;
@@ -1509,14 +1624,14 @@ fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max
     use crate::sweep as s;
     let RepairPlan{snap,readers:mut blobs,frames,groups,rebuilt,recomputed,new_ordinals}=profile_mark_repairing(dir,profile,dek,budget,max_records)?;
     let h=snap.h.clone();let source=dir.join(format!("generation-{:016X}",h.generation_id));let keys=derive_keys(dek,&h.archive_id);
-    let lines=snap.objects.values().try_fold(0usize,|a,(_,ls)|a.checked_add(s::lines(ls.len())).ok_or_else(bad))?;if lines>max_records{return Err(bad())}
+    let mut lines=0usize;for o in snap.objects.iter()?{let (_,_,ls)=o?;lines=lines.checked_add(s::lines(ls.len())).ok_or_else(bad)?;}if lines>max_records{return Err(bad())}
     let (dest,g)=s::reserve(dir,&h)?;s::write_alloc(&g,&dest,2,0,lines as u64+1)?;for b in 0..h.blob_count{let a=s::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),&h,3,b)?;let limit=a.reserved_through.max(new_ordinals.get(&b).copied().unwrap_or(0));if frames.iter().any(|f|f.dest_blob==b&&f.record.frame_ordinal>=limit){return Err(bad())}s::write_alloc(&g,&dest,3,b,limit)?;}if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;if groups.iter().any(|id|u64::from(*id)>=a.reserved_through){return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through)?;}s::sync(&g.join("alloc"))?;s::sync(&g)?;
     release(&g)?;
     let bytes=s::copy_frames_planned(&dest,&g,&mut blobs,&frames,budget as u64,|h,b|crate::profile_recovery::verify_member(h,Some(&keys),b,budget))?;
     let mut journal=OpenOptions::new().create_new(true).write(true).open(g.join("manifest.jsonl"))?;let mut chain=ManifestChain::new(&h.archive_id,dest.generation_id,"manifest.jsonl").map_err(err)?;let mut seq=1u64;
-    for (p,(v,ls)) in &snap.objects{let loc:Vec<_>=ls.iter().map(|(b,hash,off,len)|format!("[{b},\"{}\",\"{off}\",\"{len}\"]",hex(hash))).collect();s::manifest_records(p,*v,&loc,|op,fields|{let line=if h.encrypted(){chain.seal_record(&keys,seq,&format!("{op}_ENC"),fields,budget).map_err(err)?}else{format!("{{\"seq\":\"{seq}\",\"op\":\"{op}\",{}\n",&fields[1..]).into_bytes()};if line.len()>budget||line.len()>1048577{return Err(bad())}journal.write_all(&line)?;seq+=1;Ok(())})?;}journal.sync_all()?;s::finish(&g)?;
+    for o in snap.objects.iter()?{let (p,v,ls)=o?;let (p,v)=(&p,&v);let loc:Vec<_>=ls.iter().map(|(b,hash,off,len)|format!("[{b},\"{}\",\"{off}\",\"{len}\"]",hex(hash))).collect();s::manifest_records(p,*v,&loc,|op,fields|{let line=if h.encrypted(){chain.seal_record(&keys,seq,&format!("{op}_ENC"),fields,budget).map_err(err)?}else{format!("{{\"seq\":\"{seq}\",\"op\":\"{op}\",{}\n",&fields[1..]).into_bytes()};if line.len()>budget||line.len()>1048577{return Err(bad())}journal.write_all(&line)?;seq+=1;Ok(())})?;}journal.sync_all()?;s::finish(&g)?;
     let mut check=ProfileSnapshot::open_generation(dir,Root{generation_id:dest.generation_id,archive_id:dest.archive_id},profile,dek,budget,max_records)?;
-    if check.objects!=snap.objects{return Err(bad())}
+    if !check.objects.same_as(&snap.objects)?{return Err(bad())}
     for o in check.list(){check.read_range(&o.path,0,o.length,io::sink())?;}
     Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:frames.len()-rebuilt-recomputed,copied_bytes:bytes,rebuilt_frames:rebuilt,recomputed_parity:recomputed})
 }
@@ -1540,5 +1655,5 @@ pub fn collect_profile_generation(dir:&Path,profile:Profile,dek:&[u8;32],id:u64,
     let current=profile_json::replay_profile_graph(&g,h,&mut chain,&keys,budget,max_records).map_err(err)?;
     let mut chain=ManifestChain::new(&h.archive_id,old_h.generation_id,"manifest.jsonl").map_err(err)?;
     let prior=profile_json::replay_profile_graph(old,old_h,&mut chain,&keys,budget,max_records).map_err(err)?;
-    for (path,v) in prior.objects{if current.applied_max.get(&path).is_none_or(|n|*n<v.0){return Err(bad())}if let Some(now)=current.objects.get(&path){if now.0==v.0&&*now!=v{return Err(bad())}}}Ok(())
+    for o in prior.objects.iter()?{let (path,ver,locs)=o?;if current.applied_max.get(&path)?.is_none_or(|n|n<ver){return Err(bad())}if let Some(now)=current.objects.get(&path)?{if now.0==ver&&now.1!=locs{return Err(bad())}}}Ok(())
 })}

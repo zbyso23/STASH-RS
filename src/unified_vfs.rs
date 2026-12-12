@@ -52,16 +52,34 @@ impl UnifiedSnapshot {
     /// BASELINE uses the original BASELINE reader; every other wire-legal
     /// combination uses the profile engine.
     pub fn open_detected(dir: &Path, dek: &[u8; 32], budget: usize, max_records: usize) -> io::Result<Self> {
-        match Profile::detect(dir)? {
-            Profile::Baseline => Self::open(dir, ArchiveProfile::Baseline, dek, budget, max_records),
-            p => Ok(Self::Advanced(ProfileSnapshot::open(dir, p, dek, budget, max_records)?)),
-        }
+        // P3: every profile, BASELINE included, through the profile engine
+        // (bounded memory); the legacy BASELINE reader stays for `open`.
+        Ok(Self::Advanced(ProfileSnapshot::open(dir, Profile::detect(dir)?, dek, budget, max_records)?))
     }
     /// Number of extents of the live version (Go `stash stat` "extents").
     pub fn extents(&self, path: &str) -> Option<usize> {
         match self {
             Self::Baseline(s) => s.extents(path),
             Self::Advanced(s) => s.extents(path),
+        }
+    }
+    /// Live objects under `prefix` in path order, streamed (P3). `f` returns
+    /// false to stop.
+    pub fn walk(&self, prefix: &str, f: impl FnMut(ObjectInfo) -> io::Result<bool>) -> io::Result<()> {
+        self.walk_from(prefix, prefix, f)
+    }
+    /// Like `walk`, starting at the first path >= `start`.
+    pub fn walk_from(&self, start: &str, prefix: &str, mut f: impl FnMut(ObjectInfo) -> io::Result<bool>) -> io::Result<()> {
+        match self {
+            Self::Baseline(s) => {
+                for o in s.list().into_iter().filter(|o| o.path.starts_with(prefix) && o.path.as_str() >= start) {
+                    if !f(o)? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Self::Advanced(s) => s.walk_from(start, prefix, f),
         }
     }
     pub fn stat(&self, path: &str) -> Option<ObjectInfo> {
