@@ -15,6 +15,8 @@ All 30 Rust tests passed in debug and release on Rust 1.100.1, with no ignored t
 bash tools/verify-wire.sh /path/to/STASH-master.zip
 ```
 
+Golden vectors (SPEC §17.1, P8): `tools/golden-gen` is an independent generator (its own crate, RustCrypto + reference BLAKE3, no stash-rs code). `cargo run --offline --manifest-path tools/golden-gen/Cargo.toml -- check` cross-checks it against the Go fixtures and compares every generated file (tests/vectors/p8, tests/structured_golden.rs, the canonical-path corpus, src/unicode15_tables.rs) byte for byte; `-- write` regenerates them. tests/p8_golden.rs checks the production encoders and decoders against the vectors; the former Python generators are retired.
+
 The context oracle uses the Unicode 15.0 normalization package bundled with the local Go toolchain; it reports its dependency version explicitly. Exact STASH `x/text v0.20.0` and the complete Go archivator remain unavailable offline. See `docs/RS1B-F.md` and `docs/UNICODE.md` for the three observed strict-NFC versus stream-safe discrepancies.
 
 For an offline Rust installation whose executable symlink cannot locate its sysroot automatically, set `PATH`, `RUSTFLAGS` and `RUSTDOCFLAGS` using the local installed toolchain prefix:

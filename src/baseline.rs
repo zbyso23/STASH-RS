@@ -675,6 +675,8 @@ impl VfsSnapshot {
     }
 }
 
+/// P8: canonical manifest record codec (every build).
+pub mod manifest_codec;
 // Shared strict JSON parser for the encrypted envelope and fresh profile reader.
 #[cfg(feature="crypto-system")]
 pub(crate) mod profile_json {

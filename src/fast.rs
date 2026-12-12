@@ -1,7 +1,8 @@
 //! FAST DATA frame primitives, without archive-level publication.
 use crate::{blake3::blake3, wire::*};
 /// Unencrypted `object_id` (§6.5): first 16 bytes of HASH(hash_id, msg).
-pub(crate) fn identity_with(hash_id: u8, path: &str, ver: u64) -> Result<[u8; 16]> {
+/// Unkeyed object_id for `hash_id` (SPEC §6.5).
+pub fn identity_with(hash_id: u8, path: &str, ver: u64) -> Result<[u8; 16]> {
     validate_path(path.as_bytes())?;
     let mut msg = b"STASH-OBJECT-ID-V2".to_vec();
     msg.extend_from_slice(path.as_bytes());

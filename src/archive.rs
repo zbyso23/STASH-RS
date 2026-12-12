@@ -337,6 +337,12 @@ impl Archive {
         Ok((r.staged, r.delta, removed))
     }
 
+    /// Conservative re-initialization of missing or corrupt Allocator State
+    /// files (SPEC §2.1.3.4); returns the log lines (empty: nothing to do).
+    pub fn reinit_allocators(&self) -> io::Result<Vec<String>> {
+        profiles::reinit_allocators(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records)
+    }
+
     /// Remove every older generation that GC may collect; returns removed ids.
     pub fn gc(&self) -> io::Result<Vec<u64>> {
         let cur = info(&self.dir)?.generation;
@@ -447,8 +453,31 @@ pub struct ArchiveWriter {
     hk: Option<crate::health::HealthKeys>,
 }
 impl ArchiveWriter {
+    /// Blobs SEALED at open (SPEC §10.4.2, SPEC_ADDON A7.3): not written to.
+    pub fn sealed(&self) -> Vec<u8> {
+        self.w.sealed()
+    }
+    /// Store one object; a small one (up to `pack_max`) goes into a PACKED
+    /// frame like Go `Put` (SPEC §8).
     pub fn put(&mut self, path: &str, length: u64, reader: &mut dyn Read) -> io::Result<u64> {
+        if length > 0 && length <= self.w.pack_max(path) as u64 {
+            let mut b = Vec::with_capacity(length as usize);
+            reader.take(length).read_to_end(&mut b)?;
+            if b.len() as u64 != length {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{path}: shorter than its length")));
+            }
+            return Ok(self.w.put_packed(vec![(path.to_string(), b)])?[0]);
+        }
         self.w.put(path, length, reader)
+    }
+    /// The largest object of `path` stored PACKED (Go `packMax`).
+    pub fn pack_max(&self, path: &str) -> usize {
+        self.w.pack_max(path)
+    }
+    /// Store small objects together in PACKED frames, one group commit
+    /// (Go group commit of concurrent `Put`s); versions in input order.
+    pub fn put_batch(&mut self, items: Vec<(String, Vec<u8>)>) -> io::Result<Vec<u64>> {
+        self.w.put_packed(items)
     }
     pub fn put_stream(&mut self, path: &str, reader: &mut dyn Read) -> io::Result<u64> {
         self.w.put_stream(path, reader)

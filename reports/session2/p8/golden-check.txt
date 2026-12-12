@@ -1,0 +1,3 @@
+cross-check against the Go fixtures: 161 equal, 0 different
+generated files: 66 compared, 0 mismatched
+exit=0

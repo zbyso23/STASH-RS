@@ -80,6 +80,7 @@ fn commands() -> Vec<Cmd> {
         Cmd { name: "mount", args: "<archive> <mountpoint>", help: "mount a read-only snapshot of the archive (FUSE) until unmounted", min: 2, max: Some(2), flags: &[
             ("allow-other", true, "let other users access the mount (needs user_allow_other in /etc/fuse.conf)"),
         ], run: cmd_mount },
+        Cmd { name: "reinit-alloc", args: "<archive>", help: "re-initialize missing or corrupt allocator files conservatively (SPEC §2.1.3.4)", min: 1, max: Some(1), flags: &[], run: cmd_reinit_alloc },
         Cmd { name: "recover", args: "<archive>", help: "raw recovery scan from the blob files (read-only; exit 3 on damage)", min: 1, max: Some(1), flags: RECOVER_FLAGS, run: cmd_recover },
         Cmd { name: "salvage", args: "<archive> <new-archive>", help: "recover the current versions into a new archive", min: 2, max: Some(2), flags: RECOVER_FLAGS, run: cmd_salvage },
     ]
@@ -246,6 +247,13 @@ fn main() -> ExitCode {
 }
 
 // ---- helpers
+
+/// SPEC §10.4.2: writes continue on the other blobs (SPEC_ADDON A7.3).
+fn warn_sealed(sealed: &[u8]) {
+    for b in sealed {
+        eprintln!("warning: blob {b:02X} is SEALED (committed data beyond a damaged region, SPEC §10.4.2): writes go to the other blobs; stash-rs compact rewrites it");
+    }
+}
 
 /// Hints an operator can act on (Go `explain`).
 fn explain(m: String) -> String {
@@ -464,9 +472,10 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
         return fail("invalid: -as takes exactly one source");
     }
     let mut ar = open(f, &a[0])?.writer()?;
+    warn_sealed(&ar.sealed());
     let (mut files, mut bytes) = (0u64, 0u64);
     // len None: a stream of unknown length (stdin), written like Go PutReader
-    let mut store = |name: String, len: Option<u64>, r: &mut dyn Read| -> Result<(), Failure> {
+    let store = |ar: &mut stash_rs::archive::ArchiveWriter, files: &mut u64, bytes: &mut u64, name: String, len: Option<u64>, r: &mut dyn Read| -> Result<(), Failure> {
         let mut counted = CountingReader(r, 0);
         let ver = match len {
             Some(l) => ar.put(&name, l, &mut counted),
@@ -474,8 +483,8 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
         }
         .map_err(|e| Failure::Error(format!("{name}: {e}")))?;
         let len = counted.1;
-        files += 1;
-        bytes += len;
+        *files += 1;
+        *bytes += len;
         if !quiet {
             println!("{name}\tv{ver}\t{len}");
         }
@@ -487,7 +496,7 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
                 return fail("invalid: stdin needs -as <path>");
             }
             // stdin has no length: streamed extent by extent (Go PutReader)
-            store(format!("{prefix}{as_}"), None, &mut io::stdin().lock())?;
+            store(&mut ar, &mut files, &mut bytes, format!("{prefix}{as_}"), None, &mut io::stdin().lock())?;
             continue;
         }
         let p = Path::new(src);
@@ -496,7 +505,7 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
             let name = if as_.is_empty() { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { as_.to_string() };
             let mut file = fs::File::open(p)?;
             let len = file.metadata()?.len();
-            store(format!("{prefix}{name}"), Some(len), &mut file)?;
+            store(&mut ar, &mut files, &mut bytes, format!("{prefix}{name}"), Some(len), &mut file)?;
             continue;
         }
         let base = if as_.is_empty() {
@@ -507,12 +516,44 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
         };
         let mut list = vec![];
         walk_files(p, &mut list)?;
+        // small files are committed together in PACKED frames (SPEC §8; Go group commit)
+        let mut batch: Vec<(String, Vec<u8>)> = vec![];
+        let mut batch_bytes = 0usize;
+        let flush = |ar: &mut stash_rs::archive::ArchiveWriter, batch: &mut Vec<(String, Vec<u8>)>, files: &mut u64, bytes: &mut u64| -> Result<(), Failure> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let items = std::mem::take(batch);
+            let lens: Vec<(String, u64)> = items.iter().map(|(n, b)| (n.clone(), b.len() as u64)).collect();
+            let vers = ar.put_batch(items).map_err(|e| Failure::Error(e.to_string()))?;
+            for ((name, len), ver) in lens.into_iter().zip(vers) {
+                *files += 1;
+                *bytes += len;
+                if !quiet {
+                    println!("{name}\tv{ver}\t{len}");
+                }
+            }
+            Ok(())
+        };
         for file in list {
             let rel: Vec<String> = file.strip_prefix(p).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            let name = format!("{prefix}{}", join(&base, &rel.join("/")));
             let mut fh = fs::File::open(&file)?;
             let len = fh.metadata()?.len();
-            store(format!("{prefix}{}", join(&base, &rel.join("/"))), Some(len), &mut fh)?;
+            if len > 0 && len <= ar.pack_max(&name) as u64 {
+                let mut b = Vec::with_capacity(len as usize);
+                fh.read_to_end(&mut b)?;
+                batch_bytes += b.len();
+                batch.push((name, b));
+                if batch.len() >= 4096 || batch_bytes >= 8 << 20 {
+                    flush(&mut ar, &mut batch, &mut files, &mut bytes)?;
+                    batch_bytes = 0;
+                }
+                continue;
+            }
+            store(&mut ar, &mut files, &mut bytes, name, Some(len), &mut fh)?;
         }
+        flush(&mut ar, &mut batch, &mut files, &mut bytes)?;
     }
     ar.close()?;
     eprintln!("stored {files} objects, {}", size(bytes));
@@ -672,6 +713,7 @@ fn cmd_stat(f: &Flags, a: &[String]) -> Result<(), Failure> {
 
 fn cmd_rm(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let mut ar = open(f, &a[0])?.writer()?;
+    warn_sealed(&ar.sealed());
     for p in &a[1..] {
         ar.delete(p).map_err(|e| Failure::Error(format!("{p}: {e}")))?;
     }
@@ -838,6 +880,17 @@ fn cmd_mount(f: &Flags, a: &[String]) -> Result<(), Failure> {
     }
     eprintln!("mounted {} on {} (read-only snapshot of generation {}; mount again to see later commits); Ctrl-C or umount ends it", a[0], a[1], s.generation);
     m.run(Path::new(&a[1]), &stash_rs::mount::MountOptions { allow_other: f.bool("allow-other") })?;
+    Ok(())
+}
+
+fn cmd_reinit_alloc(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let lines = open(f, &a[0])?.reinit_allocators()?;
+    if lines.is_empty() {
+        println!("every allocator is valid; nothing to do");
+    }
+    for l in lines {
+        println!("{l}");
+    }
     Ok(())
 }
 

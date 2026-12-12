@@ -32,6 +32,22 @@ pub fn build_data_group(
     parity_ordinals: &[u64],
     budget: usize,
 ) -> Result<BuiltGroup> {
+    let all: Vec<u8> = (0..h.blob_count).collect();
+    build_data_group_on(h, id, q, data, parity_ordinals, budget, &all)
+}
+/// `build_data_group` with member `i` on blob `place[i % place.len()]`.
+pub(crate) fn build_data_group_on(
+    h: &Header,
+    id: u32,
+    q: u32,
+    data: &[DataMember<'_>],
+    parity_ordinals: &[u64],
+    budget: usize,
+    place: &[u8],
+) -> Result<BuiltGroup> {
+    if place.is_empty() || place.iter().any(|b| *b >= h.blob_count) {
+        return Err(Error::Invalid);
+    }
     h.validate()?;
     h.check_quanta(q)?;
     if h.encrypted() || h.hash_id != 2 || h.codec_id != 0 {
@@ -55,7 +71,7 @@ pub fn build_data_group(
     }
     let mut frames = Vec::with_capacity(n);
     let mut shards = Vec::with_capacity(k);
-    let blobs: Vec<u8> = (0..n).map(|i| (i % h.blob_count as usize) as u8).collect();
+    let blobs: Vec<u8> = (0..n).map(|i| place[i % place.len()]).collect();
     let mut seen = BTreeSet::new();
     for (i, ordinal) in data
         .iter()

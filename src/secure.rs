@@ -344,7 +344,8 @@ impl ManifestChain {
     }
 }
 /// Low-level STORE DATA writer; caller must reserve nonce before calling.
-pub(crate) fn build_secure_data(
+/// Encrypted DATA frame builder of the profile writer (public for the SPEC §17.1 golden tests).
+pub fn build_secure_data(
     h: &Header,
     keys: &Keys,
     blob: u8,

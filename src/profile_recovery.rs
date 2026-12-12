@@ -149,6 +149,25 @@ pub fn build_profile_group(
     parity_ordinals: &[u64],
     budget: usize,
 ) -> Result<crate::recovery::BuiltGroup> {
+    let all: Vec<u8> = (0..h.blob_count).collect();
+    build_profile_group_on(h, keys, id, q, data, parity_ordinals, budget, &all)
+}
+/// Like `build_profile_group`, member `i` on blob `place[i % place.len()]`
+/// (the writable blobs, SPEC §10.4.2: SEALED blobs are skipped).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_profile_group_on(
+    h: &Header,
+    keys: Option<&Keys>,
+    id: u32,
+    q: u32,
+    data: &[crate::recovery::DataMember<'_>],
+    parity_ordinals: &[u64],
+    budget: usize,
+    place: &[u8],
+) -> Result<crate::recovery::BuiltGroup> {
+    if place.len() < 2 || place.iter().any(|b| *b >= h.blob_count) {
+        return Err(Error::Invalid);
+    }
     use crate::{
         parity::canonical_shard_wire,
         recovery::BuiltGroup,
@@ -156,7 +175,7 @@ pub fn build_profile_group(
     h.validate()?;
     h.check_quanta(q)?;
     if !h.encrypted() && h.hash_id == 2 && h.codec_id == 0 {
-        return crate::recovery::build_data_group(h, id, q, data, parity_ordinals, budget);
+        return crate::recovery::build_data_group_on(h, id, q, data, parity_ordinals, budget, place);
     }
     if h.encrypted() && keys.is_none() {
         return Err(Error::Unsupported);
@@ -177,7 +196,7 @@ pub fn build_profile_group(
     if needed > budget {
         return Err(Error::Overflow);
     }
-    let blobs: Vec<u8> = (0..n).map(|i| (i % h.blob_count as usize) as u8).collect();
+    let blobs: Vec<u8> = (0..n).map(|i| place[i % place.len()]).collect();
     let mut seen = std::collections::BTreeSet::new();
     for (i, ordinal) in data
         .iter()
@@ -279,6 +298,15 @@ pub(crate) struct RegroupMember {
 /// destination generation (Go `writeRegroup`). Every member keeps its
 /// frame_quanta `q`.
 pub(crate) fn build_regroup(h: &Header, keys: Option<&Keys>, id: u32, q: u32, data: &[RegroupMember], parity_ordinals: &[u64], budget: usize) -> Result<crate::recovery::BuiltGroup> {
+    let all: Vec<u8> = (0..h.blob_count).collect();
+    build_regroup_on(h, keys, id, q, data, parity_ordinals, budget, &all)
+}
+/// `build_regroup` with member `i` on blob `place[i % place.len()]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_regroup_on(h: &Header, keys: Option<&Keys>, id: u32, q: u32, data: &[RegroupMember], parity_ordinals: &[u64], budget: usize, place: &[u8]) -> Result<crate::recovery::BuiltGroup> {
+    if place.len() < 2 || place.iter().any(|b| *b >= h.blob_count) {
+        return Err(Error::Invalid);
+    }
     h.validate()?;
     h.check_quanta(q)?;
     if h.encrypted() && keys.is_none() {
@@ -291,7 +319,7 @@ pub(crate) fn build_regroup(h: &Header, keys: Option<&Keys>, id: u32, q: u32, da
         return Err(Error::Invalid);
     }
     let len = usize::try_from(parity_shard_len(q)?).map_err(|_| Error::Overflow)?;
-    let blobs: Vec<u8> = (0..n).map(|i| (i % h.blob_count as usize) as u8).collect();
+    let blobs: Vec<u8> = (0..n).map(|i| place[i % place.len()]).collect();
     let mut frames = Vec::with_capacity(n);
     let mut shards = Vec::with_capacity(k);
     for (i, d) in data.iter().enumerate() {
@@ -309,12 +337,13 @@ pub(crate) fn build_regroup(h: &Header, keys: Option<&Keys>, id: u32, q: u32, da
         frames.push(f);
     }
     frames.extend(encode_profile_parity(h, keys, id, q, &shards, parity_ordinals, budget)?);
-    Ok(crate::recovery::BuiltGroup { frames, blobs, blob_loss_tolerant: n.div_ceil(h.blob_count as usize) <= m })
+    Ok(crate::recovery::BuiltGroup { frames, blobs, blob_loss_tolerant: n.div_ceil(place.len()) <= m })
 }
 /// One DATA/PACKED frame from its trailer (group fields and ordinal set),
 /// stored payload in the clear and plaintext entries; encrypted: sealed with
 /// the nonce of `(h.generation_id, blob, frame_ordinal)`.
-pub(crate) fn seal_member(h: &Header, keys: Option<&Keys>, blob: u8, mut t: MasterTrailer, plain: &[u8], body: &[u8], budget: usize) -> Result<Vec<u8>> {
+/// Frame sealer of the profile writer for PACKED frames and regrouped members (public for the SPEC §17.1 golden tests).
+pub fn seal_member(h: &Header, keys: Option<&Keys>, blob: u8, mut t: MasterTrailer, plain: &[u8], body: &[u8], budget: usize) -> Result<Vec<u8>> {
     let size = usize::try_from(u64::from(t.frame_quanta) * QUANTUM).map_err(|_| Error::Overflow)?;
     t.data_len = u32::try_from(plain.len() + if h.encrypted() { 28 } else { 0 }).map_err(|_| Error::Overflow)?;
     t.hash_payload = [0; 32];

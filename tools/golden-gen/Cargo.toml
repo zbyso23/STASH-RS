@@ -1,0 +1,30 @@
+[package]
+name = "stash-golden"
+version = "0.1.0"
+edition = "2021"
+description = "P8: STASH golden-vector generator, independent of the stash-rs production encoder (SPEC §17.1)"
+publish = false
+
+# Own workspace root: never a member of the stash-rs package, never depends on it.
+[workspace]
+
+[[bin]]
+name = "stash-golden"
+path = "src/main.rs"
+
+[dependencies]
+# Independent primitives (RustCrypto, the reference BLAKE3 crate); production uses
+# its own SHA-256, OpenSSL AES-GCM/HMAC/HKDF and its own CRC32C.
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes-gcm = "0.10"
+blake3 = "1.8"
+# Unicode 15.0.0 normalization data (replaces Python's unicodedata 15.1 for the
+# Unicode tables and the canonical-path corpus).
+unicode-normalization = "=0.1.22"
+# Reads the Go fixture JSON keeping key order.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.dev]
+opt-level = 2

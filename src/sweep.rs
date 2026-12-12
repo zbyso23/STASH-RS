@@ -36,7 +36,7 @@ pub(crate) fn copy_frames(h:&Header,g:&Path,source:&mut[BlobReader<File>],frames
     }Ok(bytes)}
 pub(crate) fn finish(g:&Path)->io::Result<()>{for d in ["alloc","frames","index","submanifests"]{sync(&g.join(d))?;}sync(g)?;sync(g.parent().ok_or_else(bad)?)}
 /// Emit bounded manifest records, including transactions for long extent lists.
-pub(crate) fn manifest_records(path:&str,ver:u64,loc:&[String],mut emit:impl FnMut(&str,&str)->io::Result<()>)->io::Result<()>{let p=crate::core::json_string(path);if loc.len()<=256{return emit("ADD",&format!("{{\"path\":{p},\"file_ver\":\"{ver}\",\"loc\":[{}]}}",loc.join(",")))}let mut id=[0;16];use std::io::Read;File::open("/dev/urandom")?.read_exact(&mut id)?;let tx=crate::core::hex(&id);emit("ADD_BEGIN",&format!("{{\"path\":{p},\"file_ver\":\"{ver}\",\"tx_id\":\"{tx}\"}}"))?;for(i,b)in loc.chunks(256).enumerate(){emit("ADD_EXTENT",&format!("{{\"tx_id\":\"{tx}\",\"extent_sequence\":{i},\"loc\":[{}]}}",b.join(",")))?;}emit("ADD_COMMIT",&format!("{{\"tx_id\":\"{tx}\",\"extent_record_count\":{},\"extent_count\":{}}}",loc.len().div_ceil(256),loc.len()))}
+pub(crate) fn manifest_records(path:&str,ver:u64,loc:&[String],mut emit:impl FnMut(&str,&str)->io::Result<()>)->io::Result<()>{use crate::manifest as mc;if loc.len()<=256{return emit("ADD",&mc::add_fields(path,ver,&loc.join(",")))}let mut id=[0;16];use std::io::Read;File::open("/dev/urandom")?.read_exact(&mut id)?;let tx=crate::core::hex(&id);emit("ADD_BEGIN",&mc::begin_fields(&tx,path,ver))?;for(i,b)in loc.chunks(256).enumerate(){emit("ADD_EXTENT",&mc::extent_fields(&tx,i,&b.join(",")))?;}emit("ADD_COMMIT",&mc::commit_fields(&tx,loc.len().div_ceil(256),loc.len()))}
 pub(crate) fn lines(n:usize)->usize{if n<=256{1}else{n.div_ceil(256)+2}}
 
 /// Publication boundaries for fault injection. Errors at RootReplaced or later
@@ -46,6 +46,45 @@ pub enum SwitchStage { DestinationDurable, RootPrepared, RootReplaced, RootDurab
 /// Only callable from a continuous exclusive writer-gate scope, after building
 /// and verifying a fresh destination in that same scope. Never publishes a stale
 /// externally supplied StagedGeneration.
+/// Verified checkpoints of a staged destination (SPEC §10.4.2, SPEC_ADDON A8):
+/// its frames were verified by the staging read-back, its blobs and indexes
+/// are durable; End = blob length, the frame ending there from the index.
+fn checkpoint_staged(g:&Path,h:&Header)->io::Result<()>{
+    use std::io::Read;
+    let mut ends=Vec::new();
+    for b in 0..h.blob_count{
+        let end=fs::metadata(g.join(format!("frames/blob-{b:02X}.stash")))?.len();
+        let mut last:Option<(u64,[u8;32],u32)>=None;
+        let mut f=std::io::BufReader::new(File::open(g.join(format!("index/blob-{b:02X}.idx")))?);let mut hd=[0u8;64];f.read_exact(&mut hd)?;
+        let mut r=[0u8;64];
+        loop{match f.read_exact(&mut r){Ok(())=>{let x=IndexRecord::decode(&r,h).map_err(err)?;if last.is_none_or(|l|x.physical_offset>l.0){last=Some((x.physical_offset,x.frame_hash,x.frame_quanta));}}Err(e) if e.kind()==io::ErrorKind::UnexpectedEof=>break,Err(e)=>return Err(e)}}
+        ends.push(match last{Some((o,hh,q)) if o+u64::from(q)*crate::wire::QUANTUM==end=>(end,o,hh),_=>(0,0,[0;32])});
+    }
+    write_checkpoints(g,h,&ends)
+}
+/// Verified checkpoints (SPEC §10.4.2, SPEC_ADDON A8; Go `health/verified.bin`
+/// in the generation directory): per blob (End, offset of the frame ending at
+/// End, its frame hash). `None` when missing, damaged or of another archive.
+#[cfg_attr(not(all(feature="crypto-system",feature="zstd-system")),allow(dead_code))]
+pub(crate) fn read_checkpoints(g:&Path,h:&Header)->Option<Vec<(u64,u64,[u8;32])>>{
+    let n=8+32+8+1+usize::from(h.blob_count)*48+4;
+    let b=fs::read(g.join("health/verified.bin")).ok()?;
+    if b.len()!=n||&b[..8]!=b"STVERIFY"||u32::from_le_bytes(b[n-4..].try_into().ok()?)!=crate::wire::crc32c(&[&b[..n-4]])||b[8..40]!=h.archive_id||u64::from_le_bytes(b[40..48].try_into().ok()?)!=h.generation_id||b[48]!=h.blob_count{return None;}
+    Some((0..usize::from(h.blob_count)).map(|i|{let p=&b[49+i*48..49+(i+1)*48];(u64::from_le_bytes(p[..8].try_into().unwrap()),u64::from_le_bytes(p[8..16].try_into().unwrap()),p[16..48].try_into().unwrap())}).collect())
+}
+/// Record, after the blobs are durable, where each fully validated blob ends
+/// and which frame ends there. Blobs in `skip` (SEALED) get an empty entry.
+pub(crate) fn write_checkpoints(g:&Path,h:&Header,ends:&[(u64,u64,[u8;32])])->io::Result<()>{
+    let mut b=b"STVERIFY".to_vec();b.extend_from_slice(&h.archive_id);b.extend_from_slice(&h.generation_id.to_le_bytes());b.push(h.blob_count);
+    for (e,o,hh) in ends{b.extend_from_slice(&e.to_le_bytes());b.extend_from_slice(&o.to_le_bytes());b.extend_from_slice(hh);}
+    let c=crate::wire::crc32c(&[&b]);b.extend_from_slice(&c.to_le_bytes());
+    let d=g.join("health");fs::create_dir_all(&d)?;
+    let tmp=d.join("verified.bin.tmp");let _=fs::remove_file(&tmp);
+    {let mut f=OpenOptions::new().create_new(true).write(true).open(&tmp)?;f.write_all(&b)?;f.sync_all()?;}
+    fs::rename(&tmp,d.join("verified.bin"))?;sync(&d)
+}
+
+
 pub(crate) fn publish(dir:&Path,s:&StagedGeneration,mut observe:impl FnMut(SwitchStage)->io::Result<()>)->io::Result<()> {
     match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
     let root=Root::decode(&fs::read(dir.join("root.current"))?).map_err(err)?;
@@ -53,6 +92,7 @@ pub(crate) fn publish(dir:&Path,s:&StagedGeneration,mut observe:impl FnMut(Switc
     let g=dir.join(format!("generation-{:016X}",s.generation_id));
     let mut f=File::open(g.join("frames/blob-00.stash"))?;let mut h=[0;64];use std::io::Read;f.read_exact(&mut h)?;let h=Header::decode(&h).map_err(err)?;
     if h.archive_id!=root.archive_id||h.generation_id!=s.generation_id{return Err(bad())}
+    checkpoint_staged(&g,&h)?;
     observe(SwitchStage::DestinationDurable)?;
     let tmp=dir.join(format!("root.switch-{:016X}.tmp",s.generation_id));
     durable(&tmp,&Root{generation_id:s.generation_id,archive_id:root.archive_id}.encode())?;
@@ -132,6 +172,7 @@ pub fn pinned_generations(dir:&Path)->io::Result<std::collections::BTreeSet<u64>
 /// (the writer gate is held, so no compaction is staging it).
 /// Leftovers of an interrupted GC deletion (`retired-<16 hex>`, SPEC_ADDON
 /// A7): already unlinked from the archive's state; removed under the gate.
+#[cfg_attr(not(all(feature="crypto-system",feature="zstd-system")),allow(dead_code))]
 pub(crate) fn collect_retired(dir:&Path)->io::Result<Vec<u64>>{
     standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;let mut out=Vec::new();
     for e in fs::read_dir(dir)?{

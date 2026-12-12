@@ -330,7 +330,7 @@ part fixes the view, so that two implementations show the same tree.
    SIGINT/SIGTERM unmount cleanly. A reader's lease lock lives in
    `pins/<GEN>.readers.lock` (never inside a generation directory).
 
-**Status:** proposed 2026-12-05 with the P6 implementation (points 1, 2, 4–6
+**Status:** confirmed 2026-12-05 with the P6 implementation (points 1, 2, 4–6
 match the Go reference; point 3 differs from it: Go answers `ENOENT` for an
 UNRECOVERABLE path, contrary to SPEC §13.9).
 
@@ -351,10 +351,67 @@ UNRECOVERABLE path, contrary to SPEC §13.9).
    interrupted deletion) and leftover `generation-*` directories other than
    `root.current` that are not pinned (SPEC §13.1.1).
 3. **Blob tails at writer open** follow SPEC §10.4.2. A SEALED blob is
-   recorded and reported; an implementation that cannot yet continue writing
-   on the other blobs MUST refuse to write rather than append to or truncate
-   the SEALED blob, and MUST name compaction as the remedy.
+   reported (`warning: blob BB is SEALED …`) and skipped: new frames go to the
+   writable blobs in turn (member `i` of a group on `writable[i mod n]`);
+   with no writable blob, or fewer than two in a parity archive, writes fail
+   and name compaction as the remedy.
+4. **KEK rotation (SPEC §15.9.1)** happens outside the format: both
+   implementations take the archive DEK itself; wrapping it with a KEK/KMS is
+   deployment state (SPEC §15.1). Rewrapping changes no archive byte.
 
-**Status:** proposed 2026-12-05 with P7. The Go reference reports point 1 as
+**Status:** confirmed 2026-12-05 (A6, A7). The Go reference reports point 1 as
 damage ("PROBLEMS FOUND") and does not know point 2's `retired-*` names
 (it removes `generation-*` directly); patches after the Rust step.
+
+
+---
+
+## A8. Verified checkpoint (SPEC §10.4.2, E1-23)
+
+The verified checkpoint of a generation lives in
+`generation-<ID>/health/verified.bin` (format of the Go reference):
+
+```text
+"STVERIFY" || archive_id[32] || generation_id (u64 LE) || blob_count (u8)
+|| per blob: End (u64 LE) || offset of the frame ending at End (u64 LE) || its frame_hash[32]
+|| CRC32C of all preceding bytes (u32 LE)
+```
+
+An entry with `End = 0` means "no checkpoint" for that blob (a SEALED blob,
+or no frame). A file that is missing, damaged, or of another archive or
+generation is ignored: the open then validates every frame completely.
+
+A writer records it (atomic replacement) only after the blobs are durable:
+at the end of a clean session, after its open-time walk (the valid run just
+validated — so repeated crashes do not re-validate the same frames), and for
+a compaction destination before the Switch (its frames were verified by the
+staging read-back). Below `End` the next open checks Prefix, Master Trailer
+and outer Pre-Trailer CRC of every frame and validates the frame ending at
+`End` completely; a walk that does not end exactly there ignores the
+checkpoint. Readers of the format ignore the file.
+
+**Status:** fixed 2026-12-05 (format of the Go reference, as A1).
+
+
+---
+
+## A9. Writer packing policy (SPEC §8 MAY)
+
+Objects of length 1 … `pack_max` are written into PACKED frames, where
+`pack_max = min(65,536, capacity of an otherwise empty frame for the path)`
+and the capacity is `MAX_FRAME_SIZE − 116 − 4 − entry bytes − 4 − 56·encrypted
+− 112·parity` (entry bytes = LEB128 path length + path + 24). Empty objects
+keep the single-frame empty-object form of SPEC §6.4.5.
+
+A batch (one group commit) is sorted bytewise by path and packed greedily;
+a frame is closed at MAX_PACKED_ENTRIES, when its payload plus entry bytes
+reach `target = max(16 KiB, ⌈batch bytes / want⌉)` (`want = parity_k` with
+parity, else implementation-chosen, ≥ 1), or when the next object does not
+fit. With parity, consecutive frames form groups of up to `parity_k`, every
+member sized to the largest of its group. One path appears at most once per
+batch. Frames are durable before the commit; the commit appends one `ADD`
+per object (`loc [blob, frame_hash, 0, length]`) and flushes once.
+
+**Status:** fixed 2026-12-05 with P7b (the policy of the Go reference;
+`want` without parity: Go uses the number of CPUs, Rust 1 — the layout is
+not part of interoperability).

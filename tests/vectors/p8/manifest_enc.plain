@@ -1,0 +1,11 @@
+{"path":"db/data.bin","file_ver":"7","loc":[[0,"3f524cdc07a11d7c6220bdb049fe8dd41b27483c96cc59b581e022d547290d69","0","4096"],[1,"e4ab4e3b1493d5a997b4e51cdefbaa10570ef3ea9432bd72e7b6a89654ceb7f6","4096","904"]],"prev":"a550f43235a53dea90575c68912d8c2ea0a139a104d9f49460c119268d7161f6"}
+{"path":"small/packed.txt","file_ver":"8","loc":[[2,"f64551fcd6f07823cb87971cfb91446425da18286b3ab1ef935e0cbd7a69f68a","0","100"]],"prev":"723dd6a485e4ed4be7df6202eabb68ac6fc2e3d2fc3f333feb4a2dc677c4b882"}
+{"tx_id":"00112233445566778899aabbccddeeff","path":"big/huge.bin","file_ver":"9","prev":"f9e5dd259d2d2e536f8a814d9db1aa38d0f67bd65d6bde9cbab0560b13868120"}
+{"tx_id":"00112233445566778899aabbccddeeff","extent_sequence":0,"loc":[[0,"608cdb524384f5ee06edc2830d6b13a92047229398768ff88e28ad68d02569e8","0","4096"],[1,"b6e1288527a6032c0f29c9da2c599202cc250fb404e4783820d4ce0b09459989","4096","4096"]],"prev":"8b1b4a0708971ff962efc963b8a5e8276a234d11bf4bbc4d5468629af858ecde"}
+{"tx_id":"00112233445566778899aabbccddeeff","extent_sequence":1,"loc":[[2,"3efda6ee78c31bab6995b1122ec13f6adf73e55fb20b18be11027cba91bcc254","8192","1"]],"prev":"6ee5d80fd4676b2dde23ba9722078b092eef159be1e4efb749e891e1b4ea1470"}
+{"tx_id":"00112233445566778899aabbccddeeff","extent_record_count":2,"extent_count":3,"prev":"ac5c03f5724ff356322b9a5687207d1dbdf645ade49e8601f09035424ffff3ef"}
+{"tx_id":"ffeeddccbbaa99887766554433221100","path":"big/aborted.bin","file_ver":"10","prev":"d50c5d7c5d5b8e6004aaae7d7f61b160e01ed449a451dd4a5688fb1765d3c816"}
+{"tx_id":"ffeeddccbbaa99887766554433221100","prev":"e82f8d979be78c33c1b4524b855ad0ad6c0611030db28b0a694c2e4e790c324a"}
+{"path":"db/data.bin","file_ver":"7","prev":"eaa8daf046ebc8c17675dc670a52ba063c613d5bc930a82f4b915f2629e7a21a"}
+{"path":"dir/q\"uote é/ü","file_ver":"11","loc":[[0,"9327ca99aaea2b8f025e61e53b64fcdd38d7e5c0ad893c4ed271d3622ac14548","0","0"]],"prev":"7ccf71db99cf53f67093b0547bb1cfdadfcdbe4932349be107003e090312d1d9"}
+{"path":"submanifests/part-0001.jsonl","hash_id":2,"hash":"a9f87a8bc4b271569a2fe9edcf8509394e6f8832a99588668f3bdd9ee46c5d76","lines":"2","prev":"1614fe370a387520af69d103dd777e34b79356a6096601b70d57d33814ca0ea3"}

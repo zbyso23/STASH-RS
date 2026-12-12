@@ -11,6 +11,8 @@ mod entries;
 mod unicode15_tables;
 pub mod core;
 pub mod baseline;
+/// Canonical manifest record codec (SPEC §10.1.1, §10.1.2).
+pub use baseline::manifest_codec as manifest;
 
 pub mod parity;
 pub mod recovery;
