@@ -87,14 +87,30 @@ pub fn gen_dir(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("generation-{id:016X}"))
 }
 
+/// The Archive Header of the first blob of a generation that has a readable
+/// one (every blob carries the same header, §2.2; a lost blob 00 is repairable).
+pub fn first_header(gen: &Path) -> io::Result<Header> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no blob with a readable archive header");
+    for b in 0..=254u8 {
+        let mut hb = [0u8; 64];
+        match File::open(gen.join(format!("frames/blob-{b:02X}.stash"))).and_then(|mut f| f.read_exact(&mut hb)) {
+            Ok(()) => match Header::decode(&hb) {
+                Ok(h) => return Ok(h),
+                Err(_) => last = io::Error::new(io::ErrorKind::InvalidData, "invalid archive header"),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// Header and generation facts; no key needed.
 pub fn info(dir: &Path) -> io::Result<Info> {
     let mut rb = [0u8; 64];
     File::open(dir.join("root.current"))?.read_exact(&mut rb)?;
     let root = Root::decode(&rb).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid root.current"))?;
-    let mut hb = [0u8; 64];
-    File::open(gen_dir(dir, root.generation_id).join("frames/blob-00.stash"))?.read_exact(&mut hb)?;
-    let header = Header::decode(&hb).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid archive header"))?;
+    let header = first_header(&gen_dir(dir, root.generation_id))?;
     if header.archive_id != root.archive_id || header.generation_id != root.generation_id {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "archive header does not match root.current"));
     }
@@ -160,8 +176,14 @@ impl Archive {
     }
 
     /// Store one object of exactly `length` bytes; returns its `file_ver`.
+    /// Store one object of exactly `length` bytes; returns its `file_ver`.
     pub fn put(&self, path: &str, length: u64, reader: &mut dyn Read) -> io::Result<u64> {
         profiles::append_profile_transaction(&self.dir, self.profile, &self.key, path, length, reader, self.limits.budget, self.limits.max_records, self.limits.batch)
+    }
+
+    /// Store one object from a stream of unknown length (Go `PutReader`).
+    pub fn put_stream(&self, path: &str, reader: &mut dyn Read) -> io::Result<u64> {
+        profiles::append_profile_stream(&self.dir, self.profile, &self.key, path, reader, self.limits.budget, self.limits.max_records, self.limits.batch)
     }
 
     pub fn delete(&self, path: &str) -> io::Result<()> {

@@ -32,6 +32,8 @@ pub mod profile_recovery;
 mod profile_packed;
 #[cfg(all(feature="crypto-system",feature="zstd-system"))]
 pub mod archive;
+#[cfg(all(feature="crypto-system",feature="zstd-system"))]
+pub mod rescue;
 
 pub mod resources;
 

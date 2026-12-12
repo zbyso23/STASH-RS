@@ -1,7 +1,9 @@
 //! Offline staged Sweep: never publishes root.current. Caller holds writer gate.
 use crate::{baseline::MarkedFrame,core::BlobReader,wire::*};
 use std::{fs::{self,File,OpenOptions},io::{self,Write},path::{Path,PathBuf}};
-#[derive(Debug)]pub struct StagedGeneration{pub generation_id:u64,pub source_generation:u64,pub copied_frames:usize,pub copied_bytes:u64}
+#[derive(Debug)]pub struct StagedGeneration{pub generation_id:u64,pub source_generation:u64,pub copied_frames:usize,pub copied_bytes:u64,
+/// P2 repairing compaction: DATA/PACKED members rebuilt from parity and PARITY frames recomputed
+pub rebuilt_frames:usize,pub recomputed_parity:usize}
 pub(crate) fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"invalid or unsupported Sweep")}
 pub(crate) fn err(_:Error)->io::Error{bad()}
 pub(crate) fn gate(dir:&Path)->io::Result<File>{let f=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("writer.lock"))?;f.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"writer active"))?;Ok(f)}
@@ -82,10 +84,59 @@ pub(crate) fn collect(dir:&Path,id:u64,verify:impl FnOnce(&Path,&Header)->io::Re
     standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;if id>=root.generation_id{return Err(bad())}
     let g=dir.join(format!("generation-{id:016X}"));if !fs::symlink_metadata(&g)?.file_type().is_dir(){return Err(bad())}
     let lease=match crate::leases::GenerationLease::try_exclusive(&g){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(GcOutcome::Pinned),Err(e)=>return Err(e)};
-    let mut f=File::open(g.join("frames/blob-00.stash"))?;let mut b=[0;64];use std::io::Read;f.read_exact(&mut b)?;let h=Header::decode(&b).map_err(err)?;if h.archive_id!=root.archive_id||h.generation_id!=id{return Err(bad())}drop(f);
+    let h=first_header(&g)?;if h.archive_id!=root.archive_id||h.generation_id!=id{return Err(bad())}
     if verify(&g,&h).is_err(){return Ok(GcOutcome::Blocked)}
     // A previous Switch may have returned after rename but before fsync.
     sync(&dir.join("root.current"))?;sync(dir)?;
     let retired=dir.join(format!("retired-{id:016X}"));match fs::symlink_metadata(&retired){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
     fs::rename(&g,&retired)?;sync(dir)?;fs::remove_dir_all(&retired)?;sync(dir)?;drop(lease);Ok(GcOutcome::Collected)
+}
+
+/// Source of one destination frame of a repairing compaction (P2): a verified
+/// frame of a source blob, or reconstructed bytes (a DATA/PACKED member rebuilt
+/// from parity, byte-identical to the lost frame, or a recomputed PARITY frame).
+pub(crate) enum FrameSrc { Source{blob:u8,offset:u64}, Bytes(Vec<u8>) }
+pub(crate) struct PlannedFrame { pub dest_blob:u8, pub src:FrameSrc, pub record:IndexRecord }
+/// `copy_frames` for a repair plan: every frame is verified again before it is
+/// written, indexes are written and read back, nothing of the source changes.
+pub(crate) fn copy_frames_planned(h:&Header,g:&Path,source:&mut [(u8,BlobReader<File>)],plan:&[PlannedFrame],budget:u64,mut verify:impl FnMut(&Header,&[u8])->Result<MasterTrailer>)->io::Result<u64>{
+    let mut bytes=0u64;
+    for b in 0..h.blob_count{
+        let mut f=OpenOptions::new().create_new(true).write(true).open(g.join(format!("frames/blob-{b:02X}.stash")))?;
+        f.write_all(&h.encode().map_err(err)?)?;
+        let mut records=Vec::new();let mut offset=64u64;
+        for p in plan.iter().filter(|p|p.dest_blob==b){
+            let raw=match &p.src{
+                FrameSrc::Source{blob,offset}=>{let r=&mut source.iter_mut().find(|(x,_)|x==blob).ok_or_else(bad)?.1;r.read_raw_at_bounded(*offset,budget).map_err(err)?}
+                FrameSrc::Bytes(v)=>v.clone(),
+            };
+            let t=verify(h,&raw).map_err(err)?;
+            let m=&p.record;
+            if (t.hash_payload,t.frame_ordinal,t.frame_quanta,t.block_type)!=(m.frame_hash,m.frame_ordinal,m.frame_quanta,m.block_type){return Err(bad())}
+            f.write_all(&raw)?;
+            let mut r=m.clone();r.physical_offset=offset;records.push(r);
+            offset=offset.checked_add(raw.len() as u64).ok_or_else(bad)?;bytes=bytes.checked_add(raw.len() as u64).ok_or_else(bad)?;
+        }
+        f.sync_all()?;
+        records.sort_by_key(|r|(r.frame_hash,r.physical_offset));
+        let mut idx=OpenOptions::new().create_new(true).write(true).open(g.join(format!("index/blob-{b:02X}.idx")))?;
+        idx.write_all(&IndexHeader{generation_id:h.generation_id,archive_id:h.archive_id,blob_ordinal:b,hash_id:h.hash_id,record_count:records.len() as u64}.encode().map_err(err)?)?;
+        for r in &records{idx.write_all(&r.encode().map_err(err)?)?;}
+        idx.sync_all()?;drop(idx);
+        use std::io::Read;
+        let mut idx=File::open(g.join(format!("index/blob-{b:02X}.idx")))?;let mut raw=[0;64];idx.read_exact(&mut raw)?;
+        let ih=IndexHeader::decode(&raw).map_err(err)?;
+        if ih.archive_id!=h.archive_id||ih.generation_id!=h.generation_id||ih.blob_ordinal!=b||ih.hash_id!=h.hash_id||ih.record_count!=records.len() as u64||ih.file_size().map_err(err)?!=idx.metadata()?.len(){return Err(bad())}
+        let mut reader=BlobReader::open(File::open(g.join(format!("frames/blob-{b:02X}.stash")))?,budget).map_err(err)?;
+        if reader.header!=*h{return Err(bad())}
+        for r in &records{idx.read_exact(&mut raw)?;let actual=IndexRecord::decode(&raw,h).map_err(err)?;if actual.encode().map_err(err)?!=r.encode().map_err(err)?{return Err(bad())}let frame=reader.read_raw_at_bounded(r.physical_offset,budget).map_err(err)?;let t=verify(h,&frame).map_err(err)?;if (t.hash_payload,t.frame_ordinal,t.frame_quanta,t.block_type)!=(r.frame_hash,r.frame_ordinal,r.frame_quanta,r.block_type){return Err(bad())}}
+    }
+    Ok(bytes)
+}
+
+/// Header of the first blob with a readable one (a damaged generation may have lost blob 00).
+pub(crate) fn first_header(g:&Path)->io::Result<Header>{
+    use std::io::Read;
+    for b in 0..=254u8{let mut hb=[0;64];if File::open(g.join(format!("frames/blob-{b:02X}.stash"))).and_then(|mut f|f.read_exact(&mut hb)).is_ok(){if let Ok(h)=Header::decode(&hb){return Ok(h);}}}
+    Err(io::Error::new(io::ErrorKind::NotFound,"no blob with a readable archive header"))
 }

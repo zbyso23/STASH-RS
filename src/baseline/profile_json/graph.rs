@@ -30,11 +30,14 @@ struct Graph<'a> {
     count: usize,
     root_committed_bytes:u64,
     last: u64,
+    /// lookahead error of the next line, raised after the current record (P2: Go applies
+    /// every record before the damaged one)
+    deferred: Option<Error>,
 }
 impl<'a> Graph<'a> {
     fn open(generation: &'a Path, header: &'a Header, keys: &'a Keys, root_chain: &'a mut ManifestChain, budget: usize, max: usize) -> Result<Self> {
         if max==0 || max>1_000_000 { return Err(Error::Overflow); }
-        let mut s=Self { generation, header, keys, root_chain, cursors:BTreeMap::new(), ready:BTreeMap::new(), links:BTreeSet::new(), #[cfg(unix)] files:BTreeSet::new(), ready_bytes:0, used:0, budget, max, count:0, root_committed_bytes:0, last:0 };
+        let mut s=Self { generation, header, keys, root_chain, cursors:BTreeMap::new(), ready:BTreeMap::new(), links:BTreeSet::new(), #[cfg(unix)] files:BTreeSet::new(), ready_bytes:0, used:0, budget, max, count:0, root_committed_bytes:0, last:0, deferred:None };
         let (file,size)=s.open_file("manifest.jsonl")?;
         s.cursors.insert(0,Cursor { reader:BufReader::with_capacity(4096,file.take(size)), chain:None, last:0 });
         s.advance(0)?;
@@ -106,6 +109,7 @@ impl<'a> Graph<'a> {
         self.advance(source)
     }
     fn next(&mut self)->Result<Option<(usize,usize,BTreeMap<String,J>)>> {
+        if let Some(e)=self.deferred.take(){return Err(e);}
         while let Some(((seq,source),r))=self.ready.pop_first(){
             self.ready_bytes-=r.charge;
             if seq<=self.last{return Err(Error::Invalid);}self.last=seq;
@@ -114,10 +118,11 @@ impl<'a> Graph<'a> {
             let locations=match r.fields.get("loc"){Some(J::A(a))=>a.len(),_=>0};
             self.used=self.used.checked_add(128).and_then(|v|v.checked_add(path_bytes.checked_mul(3)?)).and_then(|v|v.checked_add(locations.checked_mul(64)?)).ok_or(Error::Overflow)?;
             self.check_budget()?;
-            self.advance(source)?;
+            let lookahead=self.advance(source);
             if matches!(r.fields.get("op"),Some(J::S(op)) if op=="LINK_MANIFEST") {
+                lookahead?;
                 if source!=0{return Err(Error::Invalid);}self.add_link(r.fields,seq)?;
-            }else{return Ok(Some((source,r.bytes,r.fields)));}
+            }else{if let Err(e)=lookahead{self.deferred=Some(e);}return Ok(Some((source,r.bytes,r.fields)));}
         }
         Ok(None)
     }
@@ -148,4 +153,52 @@ pub(crate) fn hash_manifest_file(reader:&mut impl Read,size:u64,hash_id:u8,max_l
     }
     if last.is_some_and(|b|b!=10){return Err(Error::Invalid);}
     Ok((if hash_id==1{b3.finish()}else{sha.finish()},lines))
+}
+
+/// Raw recovery labels (§11.2.2): the versions surviving manifest records
+/// commit, with their lengths, and the live state when the whole graph
+/// loads. Loading stops at the first damaged record; `records` counts the
+/// records applied before it.
+pub(crate) struct ManifestLabels {
+    pub records: usize,
+    pub committed: BTreeMap<(String, u64), u64>,
+    pub live: Option<BTreeMap<String, u64>>,
+    pub error: Option<Error>,
+}
+pub(crate) fn manifest_labels(generation: &Path, header: &Header, keys: &Keys, budget: usize, max: usize) -> ManifestLabels {
+    let mut committed = BTreeMap::new();
+    let mut records = 0usize;
+    let mut from_source = false;
+    let mut chain = match ManifestChain::new(&header.archive_id, header.generation_id, "manifest.jsonl") {
+        Ok(c) => c,
+        Err(e) => return ManifestLabels { records: 0, committed, live: None, error: Some(e) },
+    };
+    let r = (|| {
+        let mut source = Graph::open(generation, header, keys, &mut chain, budget, max)?;
+        replay_fields_history(
+            max,
+            || {
+                from_source = true;
+                let n = source.next()?;
+                from_source = false;
+                if n.is_some() {
+                    records += 1;
+                }
+                Ok(n)
+            },
+            |p, v| {
+                committed.insert((p.to_string(), v.ver), v.loc.iter().map(|l| l.len).sum::<u64>());
+                Ok(())
+            },
+            false,
+        )
+    })();
+    match r {
+        Ok(rep) => ManifestLabels { records, committed, live: Some(rep.live.into_iter().map(|(p, v)| (p, v.ver)).collect()), error: None },
+        Err(e) => {
+            // the record that failed to apply is not counted
+            let records = if from_source { records } else { records.saturating_sub(1) };
+            ManifestLabels { records, committed, live: None, error: Some(e) }
+        }
+    }
 }

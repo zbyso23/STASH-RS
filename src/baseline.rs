@@ -681,7 +681,7 @@ pub(crate) mod profile_json {
     #[cfg(feature="zstd-system")]
     mod graph;
     #[cfg(feature="zstd-system")]
-    pub(crate) use graph::{replay_profile_graph,replay_profile_history,hash_manifest_file};
+    pub(crate) use graph::{replay_profile_graph,replay_profile_history,hash_manifest_file,manifest_labels};
 }
 
 /// Conservative explicit BASELINE repair. Verify every historical reference,
@@ -838,7 +838,7 @@ fn stage_with_release(dir:&Path,budget:u64,max_records:usize,release:&mut dyn Fn
     let indices=scan_blobs(&mut check,max_records).map_err(s::err)?;
     let replay=replay_graph(&g,max_records,false,|path,v|{for l in &v.loc{let i=l.blob as usize;resolve_extent(check.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())}).map_err(s::err)?;
     if replay.live!=state.live{return Err(s::bad())}
-    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:plan.frames.len(),copied_bytes:bytes})
+    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:plan.frames.len(),copied_bytes:bytes,rebuilt_frames:0,recomputed_parity:0})
 }
 
 /// Offline STANDARD compaction. Holds writer gate from Mark through durable Switch.

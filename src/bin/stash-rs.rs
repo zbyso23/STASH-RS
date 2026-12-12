@@ -4,6 +4,7 @@
 //! flags before arguments) and exit codes: 0 ok, 1 error, 2 usage, 3 damage.
 use stash_rs::{
     archive::{self, Archive, CreateOptions, Limits},
+    rescue::{self, RecoverOptions},
     profiles::{Codecs, Profile, ProfileParity},
 };
 use std::{
@@ -27,6 +28,13 @@ struct Cmd {
     flags: &'static [(&'static str, bool, &'static str)], // name, is_bool, help
     run: fn(&Flags, &[String]) -> Result<(), Failure>,
 }
+
+const RECOVER_FLAGS: &[(&str, bool, &str)] = &[
+    ("no-manifest", true, "ignore the manifest"),
+    ("generation", false, "generation id to scan (default: root.current, else the newest)"),
+    ("all", true, "recover: list every version found, not only the default selection"),
+    ("work-dir", false, "directory for the scan's working files, outside the archive (default: the system temp directory)"),
+];
 
 const COMMON: &[(&str, bool, &str)] = &[
     ("key-file", false, "archive key file (or $STASH_KEY, 64 hex digits)"),
@@ -62,6 +70,8 @@ fn commands() -> Vec<Cmd> {
         Cmd { name: "verify", args: "<archive>", help: "read and check everything (exit 3 on damage)", min: 1, max: Some(1), flags: &[], run: cmd_verify },
         Cmd { name: "compact", args: "<archive>", help: "copy live data into a new generation", min: 1, max: Some(1), flags: &[("keep-old", true, "keep the previous generation (stash-rs gc removes it)")], run: cmd_compact },
         Cmd { name: "gc", args: "<archive>", help: "remove unused old generations", min: 1, max: Some(1), flags: &[], run: cmd_gc },
+        Cmd { name: "recover", args: "<archive>", help: "raw recovery scan from the blob files (read-only; exit 3 on damage)", min: 1, max: Some(1), flags: RECOVER_FLAGS, run: cmd_recover },
+        Cmd { name: "salvage", args: "<archive> <new-archive>", help: "recover the current versions into a new archive", min: 2, max: Some(2), flags: RECOVER_FLAGS, run: cmd_salvage },
     ]
 }
 
@@ -412,8 +422,15 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
     }
     let ar = open(f, &a[0])?;
     let (mut files, mut bytes) = (0u64, 0u64);
-    let mut store = |name: String, len: u64, r: &mut dyn Read| -> Result<(), Failure> {
-        let ver = ar.put(&name, len, r).map_err(|e| Failure::Error(format!("{name}: {e}")))?;
+    // len None: a stream of unknown length (stdin), written like Go PutReader
+    let mut store = |name: String, len: Option<u64>, r: &mut dyn Read| -> Result<(), Failure> {
+        let mut counted = CountingReader(r, 0);
+        let ver = match len {
+            Some(l) => ar.put(&name, l, &mut counted),
+            None => ar.put_stream(&name, &mut counted),
+        }
+        .map_err(|e| Failure::Error(format!("{name}: {e}")))?;
+        let len = counted.1;
         files += 1;
         bytes += len;
         if !quiet {
@@ -426,14 +443,8 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
             if as_.is_empty() {
                 return fail("invalid: stdin needs -as <path>");
             }
-            // stdin has no length; it is buffered up to the working budget
-            let cap = ar_budget(f)?;
-            let mut buf = vec![];
-            io::stdin().lock().take(cap as u64 + 1).read_to_end(&mut buf)?;
-            if buf.len() > cap {
-                return fail(format!("stdin is larger than the working budget ({}); store it from a file or raise -memory-mib", size(cap as u64)));
-            }
-            store(format!("{prefix}{as_}"), buf.len() as u64, &mut &buf[..])?;
+            // stdin has no length: streamed extent by extent (Go PutReader)
+            store(format!("{prefix}{as_}"), None, &mut io::stdin().lock())?;
             continue;
         }
         let p = Path::new(src);
@@ -442,7 +453,7 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
             let name = if as_.is_empty() { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { as_.to_string() };
             let mut file = fs::File::open(p)?;
             let len = file.metadata()?.len();
-            store(format!("{prefix}{name}"), len, &mut file)?;
+            store(format!("{prefix}{name}"), Some(len), &mut file)?;
             continue;
         }
         let base = if as_.is_empty() {
@@ -457,15 +468,20 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
             let rel: Vec<String> = file.strip_prefix(p).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
             let mut fh = fs::File::open(&file)?;
             let len = fh.metadata()?.len();
-            store(format!("{prefix}{}", join(&base, &rel.join("/"))), len, &mut fh)?;
+            store(format!("{prefix}{}", join(&base, &rel.join("/"))), Some(len), &mut fh)?;
         }
     }
     eprintln!("stored {files} objects, {}", size(bytes));
     Ok(())
 }
 
-fn ar_budget(f: &Flags) -> Result<usize, Failure> {
-    Ok(limits(f)?.budget)
+struct CountingReader<R>(R, u64);
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(b)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
 }
 
 fn cmd_get(f: &Flags, a: &[String]) -> Result<(), Failure> {
@@ -605,7 +621,8 @@ fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
 
 fn cmd_compact(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let (staged, removed) = open(f, &a[0])?.compact(f.bool("keep-old"))?;
-    println!("generation {} -> {}: frames copied {}, {}", staged.source_generation, staged.generation_id, staged.copied_frames, size(staged.copied_bytes));
+    println!("generation {} -> {}: {}", staged.source_generation, staged.generation_id, size(staged.copied_bytes));
+    println!("frames copied {}, rebuilt {}; parity recomputed {}", staged.copied_frames, staged.rebuilt_frames, staged.recomputed_parity);
     if !removed.is_empty() {
         println!("removed generations {removed:?}");
     }
@@ -615,5 +632,128 @@ fn cmd_compact(f: &Flags, a: &[String]) -> Result<(), Failure> {
 fn cmd_gc(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let removed = open(f, &a[0])?.gc()?;
     println!("removed generations {removed:?}");
+    Ok(())
+}
+
+// ---- recover / salvage
+
+fn scan(f: &Flags, dir: &str) -> Result<rescue::Recovery, Failure> {
+    let generation = match f.get("generation") {
+        None => None,
+        Some(g) => Some(if let Some(h) = g.strip_prefix("0x").or_else(|| g.strip_prefix("0X")) { u64::from_str_radix(h, 16) } else { g.parse() }
+            .map_err(|_| Failure::Error(format!("invalid: generation {g:?}")))?),
+    };
+    let o = RecoverOptions { key: read_key(f)?, generation, no_manifest: f.bool("no-manifest"), work_dir: f.get("work-dir").map(PathBuf::from) };
+    Ok(rescue::recover(Path::new(dir), &o, limits(f)?)?)
+}
+
+/// Go text/tabwriter(minwidth 2, tabwidth 8, padding 2, flags 0): left-aligned
+/// cells padded to the column width plus 2; the last cell of a line is not padded.
+fn tab_block(out: &mut dyn Write, rows: &[Vec<String>]) -> io::Result<()> {
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut w = vec![0usize; cols];
+    for r in rows {
+        for (i, c) in r.iter().enumerate().take(r.len().saturating_sub(1)) {
+            w[i] = w[i].max(c.chars().count() + 2).max(2);
+        }
+    }
+    for r in rows {
+        let mut line = String::new();
+        for (i, c) in r.iter().enumerate() {
+            if i + 1 < r.len() {
+                line.push_str(&format!("{c:<width$}", width = w[i]));
+            } else {
+                line.push_str(c);
+            }
+        }
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
+}
+
+fn cmd_recover(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let rc = scan(f, &a[0])?;
+    let mut w = io::stdout().lock();
+    let auth = if rc.authoritative { "root.current" } else { "newest on disk (root.current unusable)" };
+    writeln!(w, "generation {} ({auth})", rc.generation)?;
+    if rc.keyless {
+        writeln!(w, "manifest   not read: encrypted archive scanned without the key (structure only)")?;
+    } else if rc.manifest.loaded {
+        writeln!(w, "manifest   loaded, {} records", rc.manifest.records)?;
+    } else if f.bool("no-manifest") {
+        writeln!(w, "manifest   ignored")?;
+    } else {
+        writeln!(w, "manifest   damaged after {} records: {}", rc.manifest.records, rc.manifest.error.as_deref().unwrap_or("?"))?;
+    }
+    let mut damaged = false;
+    for b in &rc.blobs {
+        let state = if let Some(e) = &b.error {
+            damaged = true;
+            format!("unavailable: {e}")
+        } else if b.damaged_regions > 0 {
+            damaged = true;
+            format!("{} damaged regions ({}), {} resync candidates", b.damaged_regions, size(b.damaged_bytes), b.candidates)
+        } else {
+            "ok".into()
+        };
+        writeln!(w, "blob {:02X}    {} frames, {state}", b.ordinal, b.frames)?;
+    }
+    let g = &rc.groups;
+    if g.total > 0 {
+        writeln!(w, "groups     {}: {} intact, {} degraded, {} unrecoverable; {} frames rebuilt", g.total, g.intact, g.degraded, g.unrecoverable, g.rebuilt_frames)?;
+        damaged |= g.degraded + g.unrecoverable > 0;
+    }
+    let sel: Vec<&rescue::Version> = if f.bool("all") || rc.keyless { rc.all().iter().collect() } else { rc.default_selection() };
+    writeln!(w)?;
+    let mut rows: Vec<Vec<String>> = vec![vec!["VERSION".into(), "SIZE".into(), "STATE".into(), "PATH".into()]];
+    let mut listed = 0usize;
+    for v in &sel {
+        listed += 1;
+        let mut st = vec![];
+        if v.complete {
+            st.push("complete".to_string());
+        } else {
+            st.push(format!("{} gaps", v.gaps.len()));
+            damaged = true;
+        }
+        st.push(if v.current { "current" } else if v.committed { "committed" } else { "not known committed" }.into());
+        if v.unverified {
+            st.push("unverified".into());
+        }
+        if v.conflict {
+            st.push("CONFLICT".into());
+        }
+        let name = if v.opaque { format!("<object {}>", v.object_id.iter().map(|b| format!("{b:02x}")).collect::<String>()) } else { v.path.clone() };
+        let n = if v.length_known { v.length } else { v.end };
+        rows.push(vec![format!("v{}", v.file_ver), n.to_string(), st.join(", "), name]);
+        if listed % 4096 == 0 {
+            tab_block(&mut w, &rows)?; // the listing streams in blocks like Go's tabwriter flushes
+            rows.clear();
+        }
+    }
+    tab_block(&mut w, &rows)?;
+    writeln!(w, "{listed} of {} versions listed", rc.n_versions())?;
+    if rc.opaque_packed > 0 {
+        writeln!(w, "{} PACKED frames hold small objects that stay unknown without the key", rc.opaque_packed)?;
+    }
+    if damaged {
+        let _ = writeln!(io::stderr(), "stash-rs recover: damage found (stash-rs salvage copies what was recovered into a new archive)");
+        return Err(Failure::Problems);
+    }
+    Ok(())
+}
+
+fn cmd_salvage(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let rc = scan(f, &a[0])?;
+    let sel = rc.default_selection();
+    let res = rc.salvage(Path::new(&a[1]), &sel, limits(f)?)?;
+    println!("salvaged {} versions, {}, into {}", res.written, size(res.bytes), a[1]);
+    for (p, e) in &res.failed {
+        println!("FAILED {p}: {e}");
+    }
+    if !res.failed.is_empty() {
+        let _ = writeln!(io::stderr(), "stash-rs salvage: {} versions could not be salvaged", res.failed.len());
+        return Err(Failure::Problems);
+    }
     Ok(())
 }

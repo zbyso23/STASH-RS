@@ -1,0 +1,97 @@
+baseline-b1	FAIL(verify=1 export=0)	stash verify: open generation-0000000000000000/alloc/manifest.alloc: no such file or directory exported 46 objects 
+baseline-b4	FAIL(verify=1 export=0)	stash verify: open generation-0000000000000000/alloc/manifest.alloc: no such file or directory exported 46 objects 
+baseline-linked	FAIL(verify=1 export=0)	stash verify: open generation-0000000000000000/alloc/manifest.alloc: no such file or directory exported 46 objects 
+baseline-packed	FAIL(verify=1 export=0)	stash verify: open generation-0000000000000000/alloc/manifest.alloc: no such file or directory exported 42 objects 
+baseline-b1-mut	FAIL(verify=1 export=0)	stash verify: open generation-0000000000000000/alloc/manifest.alloc: no such file or directory exported 45 objects 
+baseline-b4-mut	FAIL(verify=1 export=0)	stash verify: open generation-0000000000000000/alloc/manifest.alloc: no such file or directory exported 45 objects 
+baseline-b1-mut-compact	FAIL(verify=1 export=0)	stash verify: open generation-0000000000000001/alloc/manifest.alloc: no such file or directory exported 45 objects 
+baseline-b4-mut-compact	FAIL(verify=1 export=0)	stash verify: open generation-0000000000000001/alloc/manifest.alloc: no such file or directory exported 45 objects 
+pbaseline-b1	PASS	46 objects
+pbaseline-b4	PASS	46 objects
+pbaseline-linked	PASS	46 objects
+pbaseline-xor	PASS	46 objects
+pbaseline-rs	PASS	46 objects
+pbaseline-packed	PASS	42 objects
+pbaseline-b1-mut	PASS	45 objects
+pbaseline-xor-mut	PASS	45 objects
+pbaseline-b1-mut-compact	PASS	45 objects
+pbaseline-xor-mut-compact	PASS	45 objects
+pbaseline-linked-mut	PASS	45 objects
+fast-b1	PASS	46 objects
+fast-b4	PASS	46 objects
+fast-linked	PASS	46 objects
+fast-xor	PASS	46 objects
+fast-rs	PASS	46 objects
+fast-packed	PASS	42 objects
+fast-b1-mut	PASS	45 objects
+fast-xor-mut	PASS	45 objects
+fast-b1-mut-compact	PASS	45 objects
+fast-xor-mut-compact	PASS	45 objects
+fast-linked-mut	PASS	45 objects
+secure-b1	PASS	46 objects
+secure-b4	PASS	46 objects
+secure-linked	PASS	46 objects
+secure-xor	PASS	46 objects
+secure-rs	PASS	46 objects
+secure-packed	PASS	42 objects
+secure-b1-mut	PASS	45 objects
+secure-xor-mut	PASS	45 objects
+secure-b1-mut-compact	PASS	45 objects
+secure-xor-mut-compact	PASS	45 objects
+secure-linked-mut	PASS	45 objects
+c100-b1	PASS	46 objects
+c100-b4	PASS	46 objects
+c100-linked	PASS	46 objects
+c100-xor	PASS	46 objects
+c100-rs	PASS	46 objects
+c100-packed	PASS	42 objects
+c100-b1-mut	PASS	45 objects
+c100-xor-mut	PASS	45 objects
+c100-b1-mut-compact	PASS	45 objects
+c100-xor-mut-compact	PASS	45 objects
+c100-linked-mut	PASS	45 objects
+c120-b1	PASS	46 objects
+c120-b4	PASS	46 objects
+c120-linked	PASS	46 objects
+c120-xor	PASS	46 objects
+c120-rs	PASS	46 objects
+c120-packed	PASS	42 objects
+c120-b1-mut	PASS	45 objects
+c120-xor-mut	PASS	45 objects
+c120-b1-mut-compact	PASS	45 objects
+c120-xor-mut-compact	PASS	45 objects
+c120-linked-mut	PASS	45 objects
+c131-b1	PASS	46 objects
+c131-b4	PASS	46 objects
+c131-linked	PASS	46 objects
+c131-xor	PASS	46 objects
+c131-rs	PASS	46 objects
+c131-packed	PASS	42 objects
+c131-b1-mut	PASS	45 objects
+c131-xor-mut	PASS	45 objects
+c131-b1-mut-compact	PASS	45 objects
+c131-xor-mut-compact	PASS	45 objects
+c131-linked-mut	PASS	45 objects
+c211-b1	PASS	46 objects
+c211-b4	PASS	46 objects
+c211-linked	PASS	46 objects
+c211-xor	PASS	46 objects
+c211-rs	PASS	46 objects
+c211-packed	PASS	42 objects
+c211-b1-mut	PASS	45 objects
+c211-xor-mut	PASS	45 objects
+c211-b1-mut-compact	PASS	45 objects
+c211-xor-mut-compact	PASS	45 objects
+c211-linked-mut	PASS	45 objects
+c101-b1	PASS	46 objects
+c101-b4	PASS	46 objects
+c101-linked	PASS	46 objects
+c101-xor	PASS	46 objects
+c101-rs	PASS	46 objects
+c101-packed	PASS	42 objects
+c101-b1-mut	PASS	45 objects
+c101-xor-mut	PASS	45 objects
+c101-b1-mut-compact	PASS	45 objects
+c101-xor-mut-compact	PASS	45 objects
+c101-linked-mut	PASS	45 objects
+DONE

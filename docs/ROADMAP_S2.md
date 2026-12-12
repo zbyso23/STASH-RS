@@ -89,3 +89,40 @@ matrix, the interop matrices (`tools/interop/*.sh`) and a full ZIP checkpoint.
 - Evidence (`reports/session2/interop/*-s2.4.tsv`): Go→Rust 67/67; Rust→Go 88/96 (the 8 failures are the legacy `core::*` BASELINE writer, see below); mixed writers 24/24; CLI-vs-CLI 14/14; damage verdicts 20/21 equal (deleted blob without parity: Go exit 1, Rust exit 3 — both fail).
 - Legacy note: `core::create_snapshot*`/`append_*` (the original BASELINE writer) do not write the RECOMMENDED kind 2/3 allocators; the Go reference refuses to `verify` such archives (reads/exports them fine). Old APIs are kept unchanged for their tests; new code should use `Profile::Baseline` or `archive::Archive`.
 - Known limits: profile reader caps `max_records` at 1,000,000; `put -` buffers stdin up to the working budget; HARDENED archives are refused (S2.6); no recover/salvage/health/mount/enroll commands yet.
+
+## 2026-12-05 — Target redefined: full functional parity with the Go reference
+
+User decision: STASH-RS must reach the complete functionality of the Go
+reference (library + CLI), not a subset. Milestones from here, in order:
+
+| # | Milestone | Content | Go reference |
+|---|---|---|---|
+| P1 | Streaming `put -` | ADD transaction of unknown length, extents streamed, COMMIT at EOF; no temporary plaintext | `PutReader` |
+| P2 | recover / salvage / repair compaction | raw scan CLI with Go-equal verdicts (exit 3), salvage into a new archive, compaction rebuilding damaged frames from parity (§7.3, §11, §13.7) | `internal/recovery`, `archive/repair.go`, `lost.go` |
+| P3 | Archive-scale memory | port of disk-backed table, external sort and memory budget; manifest state, indexes, compaction, GC, recovery streamable under `-memory-mib` (§16.1 MUST); removes the 1,000,000-record cap | `kvtab`, `extsort`, `membudget` |
+| P4 | HARDENED | authoritative anchored open, commit anchoring (§10.4.1), reservation binding (§2.1.3.5), anchored switch + crash recovery (§13.6.1), `enroll`/`leave-hardened`/`authorize`, operator flags, Go-identical anchor file format | `archive/hardened.go`, `internal/anchor` |
+| P5 | RS.7D/E completion | incremental online delta merge, regrouping, GC retirement evidence, Emergency Pruning, `health`, `ls -pruned` | `archive/compact.go`, `prune.go` |
+| P6 | FUSE `mount` | read-only, one pinned verified generation, EROFS, via system libfuse3 (thin FFI crate, core stays `forbid(unsafe_code)`) | `fusefs` |
+| P7 | Crash lab and final conformance | fault injection at every durability boundary, R11 §17/§19 checklists, full Go↔Rust matrix, release audit | `internal/vfs/crashfs.go` |
+
+The legacy `core::*` BASELINE writer stays for its tests; all new paths use the profile engine.
+
+## 2026-12-05 01:49 — user decisions (supersede the table above where they differ)
+
+- Dependency policy changed: well-maintained ("healthy") crates.io dependencies are allowed in the Rust port (system native libraries too). The core keeps `#![forbid(unsafe_code)]`; unsafe stays inside dependencies or thin FFI crates. Each new dependency is listed with version and reason in `docs/DEPENDENCIES.md`.
+- P1 streaming `put -`: approved, DONE (see status below).
+- Order from here: P2 recover/salvage/repair compaction → P3 archive-scale memory (may use crates instead of a line-by-line port of kvtab/extsort/membudget) → P5 RS.7D/E incl. Emergency Pruning and `health` → P6 FUSE `mount` (crate or libfuse3) → P7 crash lab and final conformance → **then** P4 HARDENED as the next roadmap.
+- `health` belongs to P5 (agreed).
+
+### P1 status (2026-12-05)
+`profiles::append_profile_stream`, `Archive::put_stream`, CLI `put -` streams stdin; objects above 4096 extents (known or unknown length) use the streaming writer; block-wise reservations (1024 ordinals, 64 group ids per durable extension). Tests `tests/s2_stream_put.rs` (3; RED was compile-level, missing API, not logged). 300 MB stdin: peak RSS 13 MiB, Go `verify` OK, Go `get` byte-identical.
+
+### P8 (end of the current roadmap, before HARDENED) — Rust golden-vector generator
+User request (2026-12-05 01:50): replace the Python golden-vector tooling (`tools/gen_structured_golden.py`, `tools/gen_path_cases.py`, `tools/gen_unicode_tables.py`) with a Rust generator (e.g. `cargo run --bin stash-golden` or an `xtask`), producing byte-identical vectors to the current corpus, with a test that regenerates and compares. Python stays only as historical reference until the Rust output is proven identical.
+
+### P2 status (2026-12-05) — DONE
+- `rescue` module + CLI `recover` (`-no-manifest -generation -all -work-dir`) and `salvage`: raw scan with resynchronization, parity rebuild of lost DATA/PACKED members, manifest labels (committed / current, lengths), gaps, provenance (scanned/resynced/rebuilt, unverified), conflicts, keyless opaque scan of encrypted archives, Go `Default` selection, salvage into a new archive with the source parameters (streaming).
+- Manifest graph replay now applies every record before a damaged line (lookahead errors are deferred): matches Go record counts and labels.
+- Repairing compaction (Go compactor `group`): raw-scan Mark; lost/damaged live DATA/PACKED frames rebuilt from parity and copied byte for byte to the blob their `loc` (or, encrypted, their nonce) names; lost PARITY recomputed with fresh ordinals; works with a lost blob 00; unrepairable committed extents fail as GC-blocked without changes. GC of a damaged old generation works.
+- Evidence: recover-diff 29 scenarios: exit codes 29/29 equal, output byte-identical 25/29 (the 4 differ only in the detail text of the manifest parse error), salvage content identical and Go-verifiable 28/28; repair compaction vs Go 45/45 equal outcome (39 repaired + Go `verify` OK + identical content, 6 GC-blocked in both: non-tolerant RS k=4 m=2 on 2 blobs losing a blob). Tests `tests/s2_recover.rs` (4, written after the implementation as characterization tests). Matrix 198/198 + 132/132 debug and release.
+- Known differences: Go's per-record parse error details are not reproduced (Rust reports `Invalid`); keyless scans do not rebuild groups (Go does, structure only); recovery state is in memory until P3.
