@@ -532,10 +532,11 @@ fn fixed<const N: usize>(p: &Path) -> io::Result<[u8; N]> {
     }
     Ok(b)
 }
-/// A read-only view of a supported single-blob profile archive. Open requires a quiescent archive.
-/// No reader lease. Metadata accounting is conservative, not a global RSS bound.
+/// A read-only multi-blob snapshot. Opening is protected by the shared writer gate.
+/// A generation lease remains held until drop. Metadata accounting is not a global RSS bound.
 type Location = (u8, [u8; 32], u64, u64);
 pub struct ProfileSnapshot {
+    _lease:crate::leases::GenerationLease,
     objects: std::collections::BTreeMap<String, (u64, Vec<Location>)>,
     blobs: Vec<File>,
     h: Header,
@@ -551,6 +552,11 @@ impl ProfileSnapshot {
         budget: usize,
         max_records: usize,
     ) -> io::Result<Self> {
+        let _gate=crate::leases::snapshot_gate(dir)?;
+        Self::open_under_writer_gate(dir,profile,dek,budget,max_records)
+    }
+    // Caller holds the shared open gate or the exclusive mutation lock.
+    fn open_under_writer_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
         if max_records == 0
             || max_records > 1000000
         {
@@ -562,6 +568,7 @@ impl ProfileSnapshot {
         }
         let root = Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err)?;
         let g = dir.join(format!("generation-{:016X}", root.generation_id));
+        let lease=crate::leases::GenerationLease::try_shared(&g)?;
         let mut blob = File::open(g.join("frames/blob-00.stash"))?;
         let mut hb = [0; 64];
         blob.read_exact(&mut hb)?;
@@ -608,7 +615,7 @@ impl ProfileSnapshot {
             if !index.windows(2).all(|p|(p[0].frame_hash,p[0].physical_offset)<(p[1].frame_hash,p[1].physical_offset)){return Err(bad());}
             indices.push(index);
         }
-        Ok(Self{objects,blobs,h,keys,indices,budget})
+        Ok(Self{_lease:lease,objects,blobs,h,keys,indices,budget})
     }
     pub fn stat(&self, path: &str) -> Option<crate::baseline::ObjectInfo> {
         let (v, loc) = self.objects.get(path)?;
@@ -786,7 +793,7 @@ impl Mutation {
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
     lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
     // Validate all live references using existing snapshot reader before mutation.
-    let mut snap=ProfileSnapshot::open(dir,profile,dek,budget,max)?;
+    let mut snap=ProfileSnapshot::open_under_writer_gate(dir,profile,dek,budget,max)?;
     if snap.h.generation_id!=0 || (snap.h.parity_scheme==0&&snap.h.mode!=0) || snap.h.max_frame_size()>64*1024*1024{return Err(bad())}
     for e in fs::read_dir(dir)? {let e=e?;let n=e.file_name();if n.to_string_lossy().starts_with("generation-") && n!="generation-0000000000000000"{return Err(bad())}}
     for obj in snap.list(){snap.read_range(&obj.path,0,obj.length,io::sink())?;}
@@ -936,4 +943,73 @@ pub fn delete_profile(dir:&Path,profile:Profile,dek:&[u8;32],path:&str,budget:us
     m.trim_root_tail()?;
     let mut journal=OpenOptions::new().append(true).open(m.g.join("manifest.jsonl"))?;m.close_pending(&mut journal,&mut seq)?;
     m.record(&mut journal,seq,"DEL",&format!("{{\"path\":{},\"file_ver\":\"{ver}\"}}",quoted(path)))?;journal.sync_all()
+}
+
+/// Explicit, conservative STANDARD generation-zero repair. Never rebuilds an
+/// allocator or discards a referenced frame, incomplete group, or resync hit.
+pub fn repair_profile_blob_tail(dir:&Path,profile:Profile,dek:&[u8;32],ordinal:u8,budget:usize,max_records:usize,resync_budget:u64)->io::Result<u64>{
+    use crate::core::BlobReader;
+    if !(1..=1_000_000).contains(&max_records){return Err(bad());}
+    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
+    lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"writer active"))?;
+    match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
+    let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err)?;
+    if root.generation_id!=0{return Err(bad());}
+    let g=dir.join(format!("generation-{:016X}",root.generation_id));
+    let _lease=crate::leases::GenerationLease::try_exclusive(&g)?;
+    let first=BlobReader::open(File::open(g.join("frames/blob-00.stash"))?,budget as u64).map_err(err)?;
+    let h=first.header.clone();let secure=profile==Profile::Secure;
+    if ordinal>=h.blob_count||h.archive_id!=root.archive_id||h.generation_id!=root.generation_id||h.encrypted()!=secure||h.hash_id!=if secure{2}else{1}||h.codec_id!=if secure{0}else{1}{return Err(bad());}
+    if secure{verify_key_check(dek,&h.archive_id,&fixed::<44>(&dir.join("key.check"))?).map_err(err)?;}
+    let keys=derive_keys(dek,&h.archive_id);
+    let ga=allocator(&dir.join("alloc/generation.alloc"),&h,0,0)?;let va=allocator(&dir.join("alloc/filever.alloc"),&h,1,0)?;let ma=allocator(&g.join("alloc/manifest.alloc"),&h,2,0)?;
+    if ga.reserved_through==0||va.reserved_through==0||ma.reserved_through==0{return Err(bad());}
+    let gr=if h.parity_scheme!=0{check_parity_geometry(&h,budget)?;let a=allocator(&g.join("alloc/groups.alloc"),&h,4,0)?;if a.reserved_through==0||a.reserved_through>1u64<<32{return Err(bad());}Some(a)}else{None};
+    let mut groups=std::collections::BTreeMap::<u32,(u8,u8,u32,BTreeSet<u8>)>::new();
+    let mut blobs=Vec::new();let mut indices=Vec::new();let mut end=64u64;let mut remaining=max_records;
+    for i in 0..h.blob_count{
+        let mut b=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash")))?,budget as u64).map_err(err)?;
+        if b.header!=h{return Err(bad());}
+        let a=allocator(&g.join(format!("alloc/blob-{i:02X}.alloc")),&h,3,i)?;
+        if secure&&a.reserved_through>1u64<<56{return Err(bad());}
+        let report=b.scan_recovery_with(remaining,resync_budget,|h,f|crate::profile_recovery::verify_member(h,Some(&keys),f,budget)).map_err(err)?;
+        if report.unscanned_from.is_some()||report.frames.iter().any(|f|f.resync_candidate||f.overlap_conflict)||(i!=ordinal&&!report.damaged.is_empty()){return Err(bad());}
+        let mut records:Vec<_>=report.frames.into_iter().map(|f|f.record).collect();remaining-=records.len();
+        if (max_records-remaining).checked_mul(192).ok_or_else(bad)?>budget{return Err(bad());}
+        let mut ordinals=BTreeSet::new();let mut prefix_end=64;
+        for r in &records{
+            let raw=b.read_raw_at_bounded(r.physical_offset,budget as u64).map_err(err)?;
+            let t=decode_frame_tail(&raw).map_err(err)?.trailer;
+            prefix_end=r.physical_offset+u64::from(r.frame_quanta)*4096;
+            if t.frame_ordinal>=a.reserved_through||!ordinals.insert(t.frame_ordinal){return Err(bad());}
+            if let Some(gr)=&gr{if t.group_id==0||u64::from(t.group_id)>=gr.reserved_through{return Err(bad());}let state=groups.entry(t.group_id).or_insert((t.group_k,t.group_m,t.frame_quanta,BTreeSet::new()));if (state.0,state.1,state.2)!=(t.group_k,t.group_m,t.frame_quanta)||!state.3.insert(t.group_index)||t.group_index%h.blob_count!=i{return Err(bad());}}
+            else if t.group_id!=0||t.block_type==1{return Err(bad());}
+            if t.block_type!=1{
+                let ver=if secure{if raw.get(16..28)!=Some(&frame_nonce(h.generation_id,i,t.frame_ordinal).map_err(err)?){return Err(bad());}let o=open_frame(&h,&keys,&raw,budget).map_err(err)?;let m=crate::crypto::SecretBytes::new(o.metadata);let _p=crate::crypto::SecretBytes::new(o.payload);decode_entries(&m).map_err(err)?.iter().map(|e|e.file_ver).max()}else{parse_plain_frame(&raw,&h).map_err(err)?.entries.iter().map(|e|e.file_ver).max()};
+                if ver.is_some_and(|v|v>=va.reserved_through){return Err(bad());}
+            }
+        }
+        if i==ordinal{
+            end=prefix_end;
+            if let Ok(raw)=b.read_raw_at_bounded(end,budget as u64){if let Ok(t)=decode_frame_tail(&raw){if t.trailer.group_id!=0||t.trailer.frame_ordinal>=a.reserved_through{return Err(bad());}}}
+            if secure{let mut f=File::open(g.join(format!("frames/blob-{i:02X}.stash")))?;f.seek(SeekFrom::Start(end))?;let mut p=[0u8;28];if f.read_exact(&mut p).is_ok()&&decode_prefix(&p[..16],&h).is_ok(){let n=frame_nonce(h.generation_id,i,0).map_err(err)?;if p[16..21]==n[..5]{let mut v=[0;8];v[..7].copy_from_slice(&p[21..28]);if u64::from_le_bytes(v)>=a.reserved_through{return Err(bad());}}}}
+        }
+        records.sort_unstable_by_key(|r|(r.frame_hash,r.physical_offset));
+        let mut idx=File::open(g.join(format!("index/blob-{i:02X}.idx")))?;let mut raw=[0;64];idx.read_exact(&mut raw)?;let ih=IndexHeader::decode(&raw).map_err(err)?;
+        if ih.archive_id!=h.archive_id||ih.generation_id!=h.generation_id||ih.blob_ordinal!=i||ih.hash_id!=h.hash_id||ih.record_count>max_records as u64||ih.file_size().map_err(err)?!=idx.metadata()?.len(){return Err(bad());}
+        let mut seen=BTreeSet::new();for _ in 0..ih.record_count{idx.read_exact(&mut raw)?;let r=IndexRecord::decode(&raw,&h).map_err(err)?;if !seen.insert(r.physical_offset)||!records.binary_search_by_key(&(r.frame_hash,r.physical_offset),|x|(x.frame_hash,x.physical_offset)).ok().is_some_and(|j|records[j]==r){return Err(bad());}}
+        blobs.push(b);indices.push(records);
+    }
+    if groups.values().any(|(k,m,_,seen)|seen.len()!=usize::from(*k)+usize::from(*m)){return Err(bad());}
+    let mut chain=ManifestChain::new(&h.archive_id,h.generation_id,"manifest.jsonl").map_err(err)?;
+    let replay=profile_json::replay_profile_history(&g,&h,&mut chain,&keys,budget,max_records,|path,ver,blob,hash,off,len,single|{
+        let records=&indices[blob as usize];let first=records.partition_point(|r|r.frame_hash<hash);let mut found=false;
+        for r in records[first..].iter().take_while(|r|r.frame_hash==hash){if r.block_type==1{continue;}let raw=blobs[blob as usize].read_raw_at_bounded(r.physical_offset,budget as u64)?;
+            let matches=|entries:&[Entry<'_>]|entries.iter().any(|e|e.path==path&&e.file_ver==ver&&e.length==len&&if r.block_type==0{e.offset==off}else{single&&off==0});
+            let yes=if secure{let o=open_frame(&h,&keys,&raw,budget)?;let m=crate::crypto::SecretBytes::new(o.metadata);let _p=crate::crypto::SecretBytes::new(o.payload);matches(&decode_entries(&m)?)}else{matches(&parse_plain_frame(&raw,&h)?.entries)};
+            if yes{if found{return Err(Error::Invalid);}found=true;}
+        }if found{Ok(())}else{Err(Error::Invalid)}
+    }).map_err(err)?;
+    if replay.max_ver.is_some_and(|v|v>=va.reserved_through)||replay.last_seq>=ma.reserved_through{return Err(bad());}
+    let f=OpenOptions::new().write(true).open(g.join(format!("frames/blob-{ordinal:02X}.stash")))?;let removed=f.metadata()?.len().checked_sub(end).ok_or_else(bad)?;if removed!=0{f.set_len(end)?;f.sync_all()?;}Ok(removed)
 }

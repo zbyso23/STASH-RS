@@ -542,6 +542,19 @@ pub fn create_snapshot_stream(dir: &Path, max_quanta: u32, objects: &mut [(&str,
 }
 /// Multi-blob fresh BASELINE snapshot; distribute extents round-robin.
 pub fn create_snapshot_stream_multi(dir:&Path,max_quanta:u32,blob_count:u8,objects:&mut [(&str,u64,&mut dyn Read)],buffer_budget:u64,max_records:usize)->io::Result<()> {
+    create_baseline_layout(dir,max_quanta,blob_count,objects,buffer_budget,max_records,false,None)
+}
+pub fn create_snapshot_stream_linked(dir:&Path,max_quanta:u32,blob_count:u8,objects:&mut [(&str,u64,&mut dyn Read)],buffer_budget:u64,max_records:usize)->io::Result<()> {
+    create_baseline_layout(dir,max_quanta,blob_count,objects,buffer_budget,max_records,true,None)
+}
+/// Explicit packed fresh snapshot. Oversize batches fall back to streaming DATA.
+pub fn create_packed_snapshot(dir:&Path,max_quanta:u32,objects:&[(&str,&[u8])],buffer_budget:u64,max_records:usize)->io::Result<()> {
+    let mut sorted=objects.to_vec();sorted.sort_by_key(|x|x.0);
+    let mut readers:Vec<_>=sorted.iter().map(|x|x.1).collect();
+    let mut inputs:Vec<_>=sorted.iter().zip(readers.iter_mut()).map(|((p,b),r)|(*p,b.len() as u64,r as &mut dyn Read)).collect();
+    create_baseline_layout(dir,max_quanta,1,&mut inputs,buffer_budget,max_records,false,Some(&sorted))
+}
+fn create_baseline_layout(dir:&Path,max_quanta:u32,blob_count:u8,objects:&mut [(&str,u64,&mut dyn Read)],buffer_budget:u64,max_records:usize,linked:bool,packed:Option<&[(&str,&[u8])]>) -> io::Result<()> {
     if blob_count==0 || !(2..=16384).contains(&max_quanta) || objects.len() > 65535 || 2*u64::from(max_quanta)*QUANTUM > buffer_budget || max_records == 0 || max_records > 1000000 {
         return Err(invalid(Error::Invalid));
     }
@@ -552,6 +565,7 @@ pub fn create_snapshot_stream_multi(dir:&Path,max_quanta:u32,blob_count:u8,objec
             return Err(invalid(Error::Invalid));
         }
     }
+    if objects.len().checked_add(usize::from(linked)).ok_or_else(||invalid(Error::Overflow))?>max_records{return Err(invalid(Error::Overflow));}
     let mut id = [0; 32];
     File::open("/dev/urandom")?.read_exact(&mut id)?;
     let h = Header {
@@ -567,6 +581,23 @@ pub fn create_snapshot_stream_multi(dir:&Path,max_quanta:u32,blob_count:u8,objec
         generation_id: 0,
         archive_id: id,
     };
+    // Preflight all physical/manifest/extent counts before consuming input or
+    // creating the archive. PACKED batches are deterministic sorted ranges.
+    const FRESH_BATCH:usize=256;
+    struct Plan{start:usize,end:usize,packed:bool,extents:usize,lines:usize}
+    let mut plans=Vec::new();let mut i=0usize;let mut frames=0usize;let mut locs=0usize;let mut lines=usize::from(linked);
+    while i<objects.len(){
+        let mut j=i;let mut used=124u64;
+        if packed.is_some(){while j<objects.len(){let (p,n,_)=&objects[j];let overhead=24+p.len()+encode_path_len(p.len() as u16).map_err(invalid)?.1;
+            let Some(next)=used.checked_add(*n).and_then(|v|v.checked_add(overhead as u64)) else{break};if next>h.max_frame_size(){break;}used=next;j+=1;}}
+        let plan=if j>i{Plan{start:i,end:j,packed:true,extents:j-i,lines:j-i}}
+            else{let (p,n,_)=&objects[i];let count=usize::try_from(object_geometry(&h,p,i as u64+1,*n)?.2).map_err(|_|invalid(Error::Overflow))?;
+                Plan{start:i,end:i+1,packed:false,extents:count,lines:if count>FRESH_BATCH{count.div_ceil(FRESH_BATCH)+2}else{1}}};
+        frames=frames.checked_add(if plan.packed{1}else{plan.extents}).ok_or_else(||invalid(Error::Overflow))?;
+        locs=locs.checked_add(plan.extents).ok_or_else(||invalid(Error::Overflow))?;lines=lines.checked_add(plan.lines).ok_or_else(||invalid(Error::Overflow))?;
+        if frames>max_records||locs>max_records||lines>max_records{return Err(invalid(Error::Overflow));}
+        i=plan.end;plans.push(plan);
+    }
     fs::create_dir(dir)?;
     let g = dir.join("generation-0000000000000000");
     fs::create_dir(dir.join("alloc"))?;
@@ -598,18 +629,46 @@ pub fn create_snapshot_stream_multi(dir:&Path,max_quanta:u32,blob_count:u8,objec
     let mut manifest = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(g.join("manifest.jsonl"))?;
+        .open(g.join(if linked{"submanifests/initial.jsonl"}else{"manifest.jsonl"}))?;
     let mut ordinals = vec![0u64;usize::from(blob_count)];
-    let mut records_written=0usize;
-    for (i, (path, length, data)) in objects.iter_mut().enumerate() {
-        let ver = i as u64 + 1;
-        let line=write_object(&h,&mut blobs,path,ver,ver,*length,*data,&mut ordinals,&mut records_written,max_records)?;
-        for b in &blobs{b.sync_all()?;}
-        manifest.write_all(line.as_bytes())?;
+    let mut records_written=0usize;let mut seq=1+u64::from(linked);
+    for plan in plans {
+        if plan.packed {
+            let items=packed.ok_or_else(||invalid(Error::Invalid))?;let mut payload=Vec::new();let mut entries=Vec::new();
+            for i in plan.start..plan.end{let (path,b)=items[i];entries.push(Entry{path,offset:payload.len() as u64,length:b.len() as u64,file_ver:i as u64+1});payload.extend_from_slice(b);}
+            let which=records_written%blobs.len();let frame=build_packed(&h,ordinals[which],&entries,&payload,buffer_budget/2).map_err(invalid)?;
+            ordinals[which]+=1;records_written+=1;
+            let hash=hex(&decode_frame_tail(&frame).map_err(invalid)?.trailer.hash_payload);blobs[which].write_all(&frame)?;blobs[which].sync_all()?;
+            for i in plan.start..plan.end{let (path,length,_)=&objects[i];let ver=i+1;writeln!(manifest,"{{\"seq\":\"{seq}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{ver}\",\"loc\":[[{which},\"{hash}\",\"0\",\"{length}\"]]}}",json_string(path))?;seq+=1;}
+        }else{
+            let (path,length,data)=&mut objects[plan.start];let ver=plan.start as u64+1;
+            if plan.extents>FRESH_BATCH {
+                let mut random=[0u8;16];File::open("/dev/urandom")?.read_exact(&mut random)?;let tx=hex(&random);
+                let begin=seq;seq+=1;
+                let scratch=g.join(format!(".tx-{tx}.tmp"));let mut spool=OpenOptions::new().read(true).write(true).create_new(true).open(&scratch)?;fs::remove_file(&scratch)?;
+                let mut batch=Vec::<String>::new();let mut batches=0usize;let mut count=0usize;
+                let mut flush=|batch:&mut Vec<String>|->io::Result<()> {writeln!(spool,"{{\"seq\":\"{seq}\",\"op\":\"ADD_EXTENT\",\"tx_id\":\"{tx}\",\"extent_sequence\":{batches},\"loc\":[{}]}}",batch.join(","))?;seq+=1;batches+=1;batch.clear();Ok(())};
+                // Stage transaction metadata off-manifest until every referenced frame is durable.
+                write_object_extents(&h,&mut blobs,path,ver,*length,*data,&mut ordinals,&mut records_written,max_records,|tuple|{count+=1;batch.push(tuple);if batch.len()==FRESH_BATCH{flush(&mut batch)?;}Ok(())})?;
+                if !batch.is_empty(){flush(&mut batch)?;}drop(flush);
+                if count!=plan.extents||batches+2!=plan.lines{return Err(invalid(Error::Invalid));}
+                for b in &blobs{b.sync_all()?;}writeln!(manifest,"{{\"seq\":\"{begin}\",\"op\":\"ADD_BEGIN\",\"tx_id\":\"{tx}\",\"path\":{},\"file_ver\":\"{ver}\"}}",json_string(path))?;spool.seek(SeekFrom::Start(0))?;io::copy(&mut spool,&mut manifest)?;writeln!(manifest,"{{\"seq\":\"{seq}\",\"op\":\"ADD_COMMIT\",\"tx_id\":\"{tx}\",\"extent_record_count\":{batches},\"extent_count\":{count}}}")?;seq+=1;
+            }else{
+                let line=write_object(&h,&mut blobs,path,ver,seq,*length,*data,&mut ordinals,&mut records_written,max_records)?;
+                for b in &blobs{b.sync_all()?;}manifest.write_all(line.as_bytes())?;seq+=1;
+            }
+        }
         manifest.sync_all()?;
     }
     for b in &blobs{b.sync_all()?;}
     manifest.sync_all()?;
+    if records_written!=frames||seq-1!=lines as u64{return Err(invalid(Error::Invalid));}
+    if linked{
+        sync_dir(&g.join("submanifests"))?;let mut hash=Sha256::new();let mut f=File::open(g.join("submanifests/initial.jsonl"))?;let mut b=[0u8;16384];let mut count=0usize;
+        loop{let n=f.read(&mut b)?;if n==0{break;}hash.update(&b[..n]).map_err(invalid)?;count+=b[..n].iter().filter(|&&c|c==10).count();}
+        if count!=lines-1{return Err(invalid(Error::Invalid));}let hash=hex(&hash.finish());
+        durable_new(&g.join("manifest.jsonl"),format!("{{\"seq\":\"1\",\"op\":\"LINK_MANIFEST\",\"path\":\"submanifests/initial.jsonl\",\"hash_id\":2,\"hash\":\"{hash}\",\"lines\":\"{count}\"}}\n").as_bytes())?;
+    }
     let mut remaining=max_records;
     for i in 0..blob_count{
         let mut reader=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash")))?,h.max_frame_size()).map_err(invalid)?;
@@ -655,7 +714,7 @@ pub fn append_snapshot(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_
     append_snapshot_observed(dir,path,length,data,buffer_budget,max_records,|_|Ok(()))
 }
 pub fn append_snapshot_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
-    append_impl(dir,path,length,data,buffer_budget,max_records,None,observe)
+    append_impl(dir,path,length,data,buffer_budget,max_records,None,false,observe)
 }
 /// Append a transaction with at most `batch_size` extents in each manifest record.
 pub fn append_transaction(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,batch_size:usize)->io::Result<u64>{
@@ -663,14 +722,19 @@ pub fn append_transaction(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buff
 }
 pub fn append_transaction_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,batch_size:usize,observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
     if !(1..=4096).contains(&batch_size){return Err(invalid(Error::Overflow));}
-    append_impl(dir,path,length,data,buffer_budget,max_records,Some(batch_size),observe)
+    append_impl(dir,path,length,data,buffer_budget,max_records,Some(batch_size),false,observe)
 }
-fn append_impl(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,batch_size:Option<usize>,mut observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+/// Explicit opt-in graph-aware append; legacy append keeps its single-manifest contract.
+pub fn append_linked_snapshot(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,batch_size:Option<usize>)->io::Result<u64>{
+ if batch_size.is_some_and(|n|!(1..=4096).contains(&n)){return Err(invalid(Error::Overflow));}
+ append_impl(dir,path,length,data,buffer_budget,max_records,batch_size,true,|_|Ok(()))
+}
+fn append_impl(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,batch_size:Option<usize>,linked:bool,mut observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
     validate_path(path.as_bytes()).map_err(invalid)?;
     if max_records==0||max_records>1000000{return Err(invalid(Error::Overflow));}
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
     lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
-    let mut inspected=crate::baseline::inspect_append(dir,buffer_budget/2,max_records).map_err(invalid)?;
+    let mut inspected=crate::baseline::inspect_append_graph_mode(dir,buffer_budget/2,max_records,false,linked).map_err(invalid)?;
     let header=inspected.header.clone();let h=&header;
     if h.max_frame_size()>64*1024*1024{return Err(invalid(Error::Overflow));}
     // This subset never creates optional manifest/frame/group allocators. A
@@ -759,11 +823,13 @@ fn close_open_transactions(inspected:&mut crate::baseline::AppendInspection)->io
  f.sync_all()?;inspected.open.clear();Ok(())
 }
 /// Logical DEL; immutable frame bytes remain untouched.
-pub fn delete_object(dir:&Path,path:&str,budget:u64,max_records:usize)->io::Result<()> {
+pub fn delete_object(dir:&Path,path:&str,budget:u64,max_records:usize)->io::Result<()> {delete_impl(dir,path,budget,max_records,false)}
+pub fn delete_linked_object(dir:&Path,path:&str,budget:u64,max_records:usize)->io::Result<()> {delete_impl(dir,path,budget,max_records,true)}
+fn delete_impl(dir:&Path,path:&str,budget:u64,max_records:usize,linked:bool)->io::Result<()> {
  validate_path(path.as_bytes()).map_err(invalid)?;
  let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
  lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
- let mut inspected=crate::baseline::inspect_append(dir,budget,max_records).map_err(invalid)?;
+ let mut inspected=crate::baseline::inspect_append_graph_mode(dir,budget,max_records,false,linked).map_err(invalid)?;
  let ver=*inspected.live.get(path).ok_or_else(||invalid(Error::Invalid))?;
  let required=inspected.open.len().checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
  if required>max_records.saturating_sub(inspected.manifest_records){return Err(invalid(Error::Overflow));}
@@ -777,8 +843,15 @@ pub fn delete_object(dir:&Path,path:&str,budget:u64,max_records:usize)->io::Resu
 /// Fresh parity-protected snapshot with multi-extent objects. Whole-object
 /// inputs are borrowed; group buffers are bounded, metadata separately limited.
 /// Reject configurations unable to tolerate one blob loss.
-pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],budget:usize)->io::Result<()> {
-    use crate::recovery::{build_data_group,DataMember};
+pub fn create_parity_snapshot(dir:&Path,h:Header,objects:&[(&str,&[u8])],budget:usize)->io::Result<()> {
+    create_parity_snapshot_impl(dir,h,objects,budget,false)
+}
+/// Explicit PACKED parity snapshot; when the batch cannot fit, use DATA.
+pub fn create_packed_parity_snapshot(dir:&Path,h:Header,objects:&[(&str,&[u8])],budget:usize)->io::Result<()> {
+    let mut sorted=objects.to_vec();sorted.sort_by_key(|x|x.0);create_parity_snapshot_impl(dir,h,&sorted,budget,true)
+}
+fn create_parity_snapshot_impl(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],budget:usize,packed:bool)->io::Result<()> {
+    use crate::recovery::{build_data_group,build_packed_group,DataMember};
     h.generation_id=0;File::open("/dev/urandom")?.read_exact(&mut h.archive_id)?;
     h.validate().map_err(invalid)?;
     if h.parity_scheme==0||h.hash_id!=2||h.codec_id!=0||h.encrypted()||objects.is_empty(){return Err(invalid(Error::Unsupported));}
@@ -787,11 +860,14 @@ pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],bud
     let q=h.max_frame_quanta;let size=usize::try_from(h.max_frame_size()).map_err(|_|invalid(Error::Overflow))?;
     let shard=usize::try_from(parity_shard_len(q).map_err(invalid)?).map_err(|_|invalid(Error::Overflow))?;
     if size.checked_add(shard).and_then(|v|v.checked_mul(k+m)).ok_or_else(||invalid(Error::Overflow))?>budget{return Err(invalid(Error::Overflow));}
+    if objects.len()>65535{return Err(invalid(Error::Overflow));}
     let mut paths=std::collections::BTreeSet::new();
+    let mut packed_entries=Vec::new();let mut packed_size=0usize;let mut packed_body=4usize;
+    for (i,(p,b)) in objects.iter().enumerate(){validate_path(p.as_bytes()).map_err(invalid)?;if !paths.insert(*p){return Err(invalid(Error::Invalid));}
+        if packed{packed_entries.push(Entry{path:p,offset:packed_size as u64,length:b.len() as u64,file_ver:i as u64+1});packed_size=packed_size.checked_add(b.len()).ok_or_else(||invalid(Error::Overflow))?;packed_body=packed_body.checked_add(p.len()+24+encode_path_len(p.len() as u16).map_err(invalid)?.1).ok_or_else(||invalid(Error::Overflow))?;}}
+    let packed=packed&&packed_size.checked_add(packed_body).and_then(|v|v.checked_add(232)).is_some_and(|v|v<=size)&&size.checked_add(shard).and_then(|v|v.checked_mul(1+m)).and_then(|v|v.checked_add(packed_size)).is_some_and(|v|v<=budget);
     let mut parts=Vec::new();
-    for (i,(p,b)) in objects.iter().enumerate() {
-        validate_path(p.as_bytes()).map_err(invalid)?;
-        if !paths.insert(*p){return Err(invalid(Error::Invalid));}
+    if !packed{for (i,(p,b)) in objects.iter().enumerate() {
         let ver=i as u64+1;
         let body=encode_entries(&[Entry{path:p,offset:0,length:0,file_ver:ver}]).map_err(invalid)?;
         let cap=size.checked_sub(body.len()+232).ok_or_else(||invalid(Error::Overflow))?;
@@ -805,8 +881,8 @@ pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],bud
             parts.push(DataMember{path:p,file_ver:ver,offset:off as u64,ordinal:0,payload:&b[off..off+n]});
             count+=1;off+=n;if off==b.len(){break;}
         }
-    }
-    let groups=parts.len().div_ceil(k);
+    }}
+    let groups=if packed{1}else{parts.len().div_ceil(k)};
     if groups>=u32::MAX as usize{return Err(invalid(Error::Overflow));}
     let mut locations=vec![String::new();objects.len()];
     fs::create_dir(dir)?;
@@ -820,17 +896,22 @@ pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],bud
     for i in 0..h.blob_count{let mut b=OpenOptions::new().write(true).create_new(true).open(g.join(format!("frames/blob-{i:02X}.stash")))?;b.write_all(&hb)?;blobs.push(b);}
     let mut manifest=OpenOptions::new().write(true).create_new(true).open(g.join("manifest.jsonl"))?;
     let mut ord=0u64;
-    for (gi,chunk) in parts.chunks_mut(k).enumerate(){
+    if packed{
+        let mut payload=Vec::new();for (_,b) in objects{payload.extend_from_slice(b);}
+        let po:Vec<_>=(1..=m as u64).collect();let built=build_packed_group(&h,1,q,0,&packed_entries,&payload,&po,budget).map_err(invalid)?;
+        for (f,&b) in built.frames.iter().zip(&built.blobs){blobs[b as usize].write_all(f)?;}
+        let hash=hex(&sha256(&payload));for (i,(_,b)) in objects.iter().enumerate(){locations[i]=format!("[0,\"{hash}\",\"0\",\"{}\"]",b.len());}
+    }else{for (gi,chunk) in parts.chunks_mut(k).enumerate(){
         for d in chunk.iter_mut(){d.ordinal=ord;ord+=1;}
         let parity_ord:Vec<_>=(ord..ord+m as u64).collect();ord+=m as u64;
         let built=build_data_group(&h,gi as u32+1,q,chunk,&parity_ord,budget).map_err(invalid)?;
         for (f,&b) in built.frames.iter().zip(&built.blobs){blobs[b as usize].write_all(f)?;}
         for (i,d) in chunk.iter().enumerate(){let loc=&mut locations[d.file_ver as usize-1];if !loc.is_empty(){loc.push(',');}loc.push_str(&format!("[{},\"{}\",\"{}\",\"{}\"]",built.blobs[i],hex(&sha256(d.payload)),d.offset,d.payload.len()));}
-    }
+    }}
     for b in &blobs{b.sync_all()?;}sync_dir(&g.join("frames"))?;
     for (i,((path,_),loc)) in objects.iter().zip(&locations).enumerate(){let v=i+1;let line=format!("{{\"seq\":\"{v}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{v}\",\"loc\":[{loc}]}}\n",json_string(path));if line.len()>1048576{return Err(invalid(Error::Overflow));}manifest.write_all(line.as_bytes())?;}
     manifest.sync_all()?;
-    for i in 0..h.blob_count{let mut r=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash")))?,h.max_frame_size()).map_err(invalid)?;let records=r.scan_index(parts.len()+groups*m).map_err(invalid)?;let mut idx=OpenOptions::new().write(true).create_new(true).open(g.join(format!("index/blob-{i:02X}.idx")))?;idx.write_all(&IndexHeader{generation_id:0,archive_id:h.archive_id,blob_ordinal:i,hash_id:2,record_count:records.len() as u64}.encode().map_err(invalid)?)?;for r in records{idx.write_all(&r.encode().map_err(invalid)?)?;}idx.sync_all()?;}
+    for i in 0..h.blob_count{let mut r=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash")))?,h.max_frame_size()).map_err(invalid)?;let records=r.scan_index(if packed{1+m}else{parts.len()+groups*m}).map_err(invalid)?;let mut idx=OpenOptions::new().write(true).create_new(true).open(g.join(format!("index/blob-{i:02X}.idx")))?;idx.write_all(&IndexHeader{generation_id:0,archive_id:h.archive_id,blob_ordinal:i,hash_id:2,record_count:records.len() as u64}.encode().map_err(invalid)?)?;for r in records{idx.write_all(&r.encode().map_err(invalid)?)?;}idx.sync_all()?;}
     for d in ["alloc","frames","index","submanifests"]{sync_dir(&g.join(d))?;}sync_dir(&g)?;sync_dir(dir)?;
     durable_new(&dir.join("root.tmp"),&Root{generation_id:0,archive_id:h.archive_id}.encode())?;fs::rename(dir.join("root.tmp"),dir.join("root.current"))?;sync_dir(dir)?;
     if let Some(parent)=dir.parent(){sync_dir(if parent.as_os_str().is_empty(){Path::new(".")}else{parent})?;}Ok(())
@@ -841,8 +922,24 @@ pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],bud
 pub fn append_parity_snapshot(dir:&Path,path:&str,data:&[u8],budget:usize,max_records:usize)->io::Result<u64>{
     append_parity_snapshot_observed(dir,path,data,budget,max_records,|_|Ok(()))
 }
-pub fn append_parity_snapshot_observed(dir:&Path,path:&str,data:&[u8],budget:usize,max_records:usize,mut observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+pub fn append_parity_snapshot_observed(dir:&Path,path:&str,data:&[u8],budget:usize,max_records:usize,observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+    append_parity_impl(dir,path,ParityInput::Slice(data),budget,max_records,None,observe)
+}
+/// Bounded streaming parity append. Each group is built from at most k input
+/// buffers; transaction locations are staged on an unlinked scratch file.
+pub fn append_parity_transaction(dir:&Path,path:&str,length:u64,reader:&mut dyn Read,budget:usize,max_records:usize,batch_size:usize)->io::Result<u64>{
+    append_parity_transaction_observed(dir,path,length,reader,budget,max_records,batch_size,|_|Ok(()))
+}
+pub fn append_parity_transaction_observed(dir:&Path,path:&str,length:u64,reader:&mut dyn Read,budget:usize,max_records:usize,batch_size:usize,observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+    if !(1..=4096).contains(&batch_size){return Err(invalid(Error::Overflow));}
+    let length=usize::try_from(length).map_err(|_|invalid(Error::Overflow))?;
+    append_parity_impl(dir,path,ParityInput::Stream{length,reader},budget,max_records,Some(batch_size),observe)
+}
+enum ParityInput<'a>{Slice(&'a [u8]),Stream{length:usize,reader:&'a mut dyn Read}}
+impl ParityInput<'_>{fn length(&self)->usize{match self{Self::Slice(b)=>b.len(),Self::Stream{length,..}=>*length}}}
+fn append_parity_impl(dir:&Path,path:&str,mut input:ParityInput<'_>,budget:usize,max_records:usize,batch_size:Option<usize>,mut observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
     use crate::recovery::{build_data_group,DataMember};
+    use std::borrow::Cow;
     validate_path(path.as_bytes()).map_err(invalid)?;
     if !(1..=1_000_000).contains(&max_records){return Err(invalid(Error::Overflow));}
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
@@ -866,33 +963,69 @@ pub fn append_parity_snapshot_observed(dir:&Path,path:&str,data:&[u8],budget:usi
     let q=h.max_frame_quanta;let size=usize::try_from(h.max_frame_size()).map_err(|_|invalid(Error::Overflow))?;
     let slen=usize::try_from(parity_shard_len(q).map_err(invalid)?).map_err(|_|invalid(Error::Overflow))?;
     if size.checked_add(slen).and_then(|v|v.checked_mul(k+m)).ok_or_else(||invalid(Error::Overflow))?>budget{return Err(invalid(Error::Overflow));}
+    if matches!(&input,ParityInput::Stream{..})&&size.checked_add(slen).and_then(|v|v.checked_mul(k+m)).and_then(|v|v.checked_add(size.checked_mul(k)?)).ok_or_else(||invalid(Error::Overflow))?>budget{return Err(invalid(Error::Overflow));}
     let body=encode_entries(&[Entry{path,offset:0,length:0,file_ver:ver}]).map_err(invalid)?;
     let cap=size.checked_sub(body.len()+232).ok_or_else(||invalid(Error::Overflow))?;let chunk=cap/4096*4096;
-    if data.len()>cap && chunk==0{return Err(invalid(Error::Overflow));}
-    let mut parts=Vec::new();let mut off=0;
-    loop {if parts.len()>=4096{return Err(invalid(Error::Overflow));}let n=if data.len()-off<=cap{data.len()-off}else{chunk};parts.push(DataMember{path,file_ver:ver,offset:off as u64,ordinal:0,payload:&data[off..off+n]});off+=n;if off==data.len(){break;}}
-    let groups=parts.len().div_ceil(k);let end=first.checked_add(groups as u64).ok_or_else(||invalid(Error::Overflow))?;
+    let length=input.length();if length>cap && chunk==0{return Err(invalid(Error::Overflow));}
+    let parts=if length<=cap{1}else{(length-cap).div_ceil(chunk)+1};
+    if batch_size.is_none()&&parts>4096{return Err(invalid(Error::Overflow));}
+    let groups=parts.div_ceil(k);let end=first.checked_add(groups as u64).ok_or_else(||invalid(Error::Overflow))?;
     if end>u64::from(u32::MAX)+1{return Err(invalid(Error::Overflow));}
-    let physical=parts.len().checked_add(groups*m).ok_or_else(||invalid(Error::Overflow))?;
-    let required=inspected.open.len()+1;
-    if physical>max_records.saturating_sub(inspected.records)||parts.len()>max_records.saturating_sub(inspected.extent_records)||required>max_records.saturating_sub(inspected.manifest_records){return Err(invalid(Error::Overflow));}
-    let seq=inspected.last_seq.checked_add(required as u64).ok_or_else(||invalid(Error::Overflow))?;
-    let mut loc=Vec::new();for group in parts.chunks(k){for (i,d) in group.iter().enumerate(){loc.push(format!("[{},\"{}\",\"{}\",\"{}\"]",i%h.blob_count as usize,hex(&sha256(d.payload)),d.offset,d.payload.len()));}}
-    let line=format!("{{\"seq\":\"{seq}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{ver}\",\"loc\":[{}]}}\n",json_string(path),loc.join(","));
-    if line.len()>1048576{return Err(invalid(Error::Overflow));}
-    drop(loc);
+    let physical=parts.checked_add(groups.checked_mul(m).ok_or_else(||invalid(Error::Overflow))?).ok_or_else(||invalid(Error::Overflow))?;
+    let batches=batch_size.map_or(0,|n|parts.div_ceil(n));
+    let lines=if batch_size.is_some(){batches.checked_add(2).ok_or_else(||invalid(Error::Overflow))?}else{1};
+    let required=inspected.open.len().checked_add(lines).ok_or_else(||invalid(Error::Overflow))?;
+    if physical>max_records.saturating_sub(inspected.records)||parts>max_records.saturating_sub(inspected.extent_records)||required>max_records.saturating_sub(inspected.manifest_records){return Err(invalid(Error::Overflow));}
+    let terminal=inspected.last_seq.checked_add(required as u64).ok_or_else(||invalid(Error::Overflow))?;
+    let seq=terminal-(lines as u64-1);
     let mut ord=inspected.next_ordinals.iter().copied().max().unwrap_or(0);
     ord.checked_add(physical as u64).ok_or_else(||invalid(Error::Overflow))?;
+    // Stage bounded manifest batches before committing any new version.
+    let mut tx=String::new();let mut spool=None;
+    if batch_size.is_some(){let mut random=[0u8;16];File::open("/dev/urandom")?.read_exact(&mut random)?;tx=hex(&random);let name=g.join(format!(".tx-{tx}.tmp"));let f=OpenOptions::new().read(true).write(true).create_new(true).open(&name)?;fs::remove_file(name)?;spool=Some(f);}
     let replace=|p:&Path,a:&AllocState|->io::Result<()>{let tmp=p.with_extension("alloc.tmp");match fs::remove_file(&tmp){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)};durable_new(&tmp,&a.encode().map_err(invalid)?)?;fs::rename(tmp,p)?;sync_dir(p.parent().ok_or_else(||invalid(Error::Invalid))?)};
     close_open_transactions(&mut inspected)?;
     va.reserved_through=ver.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;replace(&vp,&va)?;
     while gr.reserved_through<end {gr.reserved_through=end.min(gr.reserved_through+256);replace(&gp,&gr)?;}
     observe(AppendStage::VersionReserved)?;
     let mut blobs=Vec::new();for i in 0..h.blob_count{blobs.push(OpenOptions::new().append(true).open(g.join(format!("frames/blob-{i:02X}.stash")))?);}
-    for (gi,part) in parts.chunks_mut(k).enumerate(){for d in part.iter_mut(){d.ordinal=ord;ord+=1;}let po:Vec<_>=(ord..ord+m as u64).collect();ord+=m as u64;
-        let group=build_data_group(&h,(first+gi as u64) as u32,q,part,&po,budget).map_err(invalid)?;
+    let mut loc=Vec::new();let mut offset=0usize;let mut written=0usize;let mut batch_index=0usize;
+    let mut flush=|loc:&mut Vec<String>|->io::Result<()> {
+        let f=spool.as_mut().ok_or_else(||invalid(Error::Invalid))?;
+        let s=seq.checked_add(batch_index as u64+1).ok_or_else(||invalid(Error::Overflow))?;
+        writeln!(f,"{{\"seq\":\"{s}\",\"op\":\"ADD_EXTENT\",\"tx_id\":\"{tx}\",\"extent_sequence\":{batch_index},\"loc\":[{}]}}",loc.join(","))?;
+        batch_index+=1;loc.clear();Ok(())
+    };
+    for gi in 0..groups {
+        let n=(parts-written).min(k);let mut payloads:Vec<(usize,Cow<'_,[u8]>)>=Vec::with_capacity(n);
+        match &mut input {
+            ParityInput::Slice(data)=>for _ in 0..n{let len=if length-offset<=cap{length-offset}else{chunk};payloads.push((offset,Cow::Borrowed(&data[offset..offset+len])));offset+=len;},
+            ParityInput::Stream{reader,..}=>for _ in 0..n{let len=if length-offset<=cap{length-offset}else{chunk};let mut bytes=vec![0;len];reader.read_exact(&mut bytes)?;payloads.push((offset,Cow::Owned(bytes)));offset+=len;},
+        }
+        let members:Vec<_>=payloads.iter().map(|(off,payload)|{let d=DataMember{path,file_ver:ver,offset:*off as u64,ordinal:ord,payload};ord+=1;d}).collect();
+        let po:Vec<_>=(ord..ord+m as u64).collect();ord+=m as u64;
+        let group=build_data_group(&h,(first+gi as u64) as u32,q,&members,&po,budget).map_err(invalid)?;
         for (f,&b) in group.frames.iter().zip(&group.blobs){blobs[b as usize].write_all(f)?;}
+        for (i,d) in members.iter().enumerate(){let digest=decode_frame_tail(&group.frames[i]).map_err(invalid)?.trailer.hash_payload;loc.push(format!("[{},\"{}\",\"{}\",\"{}\"]",group.blobs[i],hex(&digest),d.offset,d.payload.len()));if batch_size.is_some_and(|n|loc.len()==n){flush(&mut loc)?;}}
+        written+=n;
     }
+    if let ParityInput::Stream{reader,..}=&mut input{if reader.read(&mut[0;1])?!=0{return Err(invalid(Error::Invalid));}}
+    if offset!=length||written!=parts{return Err(invalid(Error::Invalid));}
+    if batch_size.is_some()&&!loc.is_empty(){flush(&mut loc)?;}
+    drop(flush);
     for f in &blobs{f.sync_all()?;}observe(AppendStage::FramesDurable)?;
-    let mut manifest=OpenOptions::new().append(true).open(g.join("manifest.jsonl"))?;manifest.write_all(line.as_bytes())?;observe(AppendStage::ManifestAppended)?;manifest.sync_all()?;observe(AppendStage::ManifestDurable)?;Ok(ver)
+    let mut manifest=OpenOptions::new().append(true).open(g.join("manifest.jsonl"))?;
+    if let Some(mut f)=spool {
+        if batch_index!=batches{return Err(invalid(Error::Invalid));}f.seek(SeekFrom::Start(0))?;
+        writeln!(manifest,"{{\"seq\":\"{seq}\",\"op\":\"ADD_BEGIN\",\"tx_id\":\"{tx}\",\"path\":{},\"file_ver\":\"{ver}\"}}",json_string(path))?;
+        io::copy(&mut f,&mut manifest)?;
+        if let Err(e)=observe(AppendStage::TransactionStaged){writeln!(manifest,"{{\"seq\":\"{terminal}\",\"op\":\"ADD_ABORT\",\"tx_id\":\"{tx}\"}}")?;manifest.sync_all()?;return Err(e);}
+        writeln!(manifest,"{{\"seq\":\"{terminal}\",\"op\":\"ADD_COMMIT\",\"tx_id\":\"{tx}\",\"extent_record_count\":{batches},\"extent_count\":{parts}}}")?;
+    }else{
+        let line=format!("{{\"seq\":\"{seq}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{ver}\",\"loc\":[{}]}}\n",json_string(path),loc.join(","));
+        if line.len()>1048576{return Err(invalid(Error::Overflow));}manifest.write_all(line.as_bytes())?;
+    }
+    observe(AppendStage::ManifestAppended)?;manifest.sync_all()?;observe(AppendStage::ManifestDurable)?;Ok(ver)
 }
+
+pub use crate::baseline::repair_blob_tail;

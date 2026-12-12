@@ -94,6 +94,26 @@ pub fn build_data_group(
         shards.push(parity::canonical_shard(&f, h, slen)?);
         frames.push(f);
     }
+    finish_group(h,id,q,frames,shards,blobs,parity_ordinals,size,slen)
+}
+/// Build a short parity group with a single canonical PACKED member.
+pub fn build_packed_group(h:&Header,id:u32,q:u32,ordinal:u64,entries:&[Entry<'_>],payload:&[u8],parity_ordinals:&[u64],budget:usize)->Result<BuiltGroup>{
+    h.validate()?;h.check_quanta(q)?;
+    let m=parity_ordinals.len();if id==0||h.encrypted()||h.hash_id!=2||h.codec_id!=0||h.parity_k==0||m==0||m!=h.parity_m as usize{return Err(Error::Invalid);}
+    let n=1+m;let size=usize::try_from(u64::from(q)*QUANTUM).map_err(|_|Error::Overflow)?;
+    let slen=usize::try_from(parity_shard_len(q)?).map_err(|_|Error::Overflow)?;
+    if size.checked_add(slen).and_then(|v|v.checked_mul(n)).ok_or(Error::Overflow)?>budget{return Err(Error::Overflow);}
+    let blobs:Vec<u8>=(0..n).map(|i|(i%h.blob_count as usize) as u8).collect();let mut seen=BTreeSet::new();
+    for (i,o) in std::iter::once(ordinal).chain(parity_ordinals.iter().copied()).enumerate(){if !seen.insert((blobs[i],o)){return Err(Error::Invalid);}}
+    let body=encode_entries(entries)?;
+    if 232usize.checked_add(payload.len()).and_then(|v|v.checked_add(body.len())).ok_or(Error::Overflow)?>size{return Err(Error::Overflow);}
+    let t=MasterTrailer{hash_id:2,codec_id:0,block_type:2,group_id:id,group_index:0,group_k:1,group_m:h.parity_m,data_len:u32::try_from(payload.len()).map_err(|_|Error::Overflow)?,frame_quanta:q,object_id:[0;16],logical_offset:0,logical_length:0,frame_ordinal:ordinal,hash_payload:core::sha256(payload)};
+    if validate_entry_placement(entries,&t,h)?!=payload.len() as u64{return Err(Error::Invalid);}
+    let f=make_frame(h,&t,&body,payload,size)?;let shard=parity::canonical_shard(&f,h,slen)?;
+    finish_group(h,id,q,vec![f],vec![shard],blobs,parity_ordinals,size,slen)
+}
+fn finish_group(h:&Header,id:u32,q:u32,mut frames:Vec<Vec<u8>>,shards:Vec<Vec<u8>>,blobs:Vec<u8>,parity_ordinals:&[u64],size:usize,slen:usize)->Result<BuiltGroup>{
+    let k=shards.len();let m=parity_ordinals.len();let n=k+m;
     let coded = Code::new(h.parity_scheme, k, m)?.encode(&shards, slen * m)?;
     for (i, p) in coded.iter().enumerate() {
         let t = MasterTrailer {

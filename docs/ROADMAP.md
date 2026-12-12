@@ -148,3 +148,7 @@ Q/R linked manifest graph and multi-blob profile writer/VFS implemented. S durab
 ## Pre-RS.7 gap closure A
 
 See RS0_6_GAP_AUDIT.md for current gap inventory and verification. Fixed ProfileIo fresh record ceiling and implemented explicit fresh FAST/SECURE PACKED parity (short group, DATA fallback, linked/multi-blob support). Full local matrix 140/140, 140/140, 99/99, 99/99. RS.7 still gated; older BASELINE and torn-blob gaps remain.
+
+## Pre-RS.7 FIX.B–F
+
+See FIX_BF_AUDIT.md: explicit Go path policy, conservative three-profile blob-tail repair, BASELINE PACKED/linked writers and streaming parity transactions, cooperative VFS generation leases. These are implemented subsets, not certification of every R11 behavior. FIX.G–I residuals remain; RS.7 is still gated.

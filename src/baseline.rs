@@ -245,9 +245,10 @@ fn replay(mut reader: impl BufRead, max:usize, allow_torn:bool, check:impl FnMut
         if line.last()!=Some(&b'\n'){return Err(Error::Truncated);}Ok(Some(0))
     },check)
 }
-fn replay_lines(max:usize,mut next_line:impl FnMut(&mut Vec<u8>)->Result<Option<usize>>,check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {
+fn replay_lines(max:usize,next_line:impl FnMut(&mut Vec<u8>)->Result<Option<usize>>,check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {replay_lines_history(max,next_line,check,false)}
+fn replay_lines_history(max:usize,mut next_line:impl FnMut(&mut Vec<u8>)->Result<Option<usize>>,check:impl FnMut(&str,&Version)->Result<()>,all_extents:bool) -> Result<Replay> {
     let mut line=Vec::new();
-    replay_fields(max, || {
+    replay_fields_history(max, || {
         line.clear();
         let Some(source)=next_line(&mut line)? else{return Ok(None)};
         let n=line.len(); line.pop();
@@ -255,9 +256,9 @@ fn replay_lines(max:usize,mut next_line:impl FnMut(&mut Vec<u8>)->Result<Option<
         let J::O(m)=p.value(0)? else{return Err(Error::Invalid)};
         p.ws(); if p.i!=line.len(){return Err(Error::Invalid)};
         Ok(Some((source,n,m)))
-    },check)
+    },check,all_extents)
 }
-fn replay_fields(max:usize,mut next:impl FnMut()->Result<Option<(usize,usize,BTreeMap<String,J>)>>,mut check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {
+fn replay_fields_history(max:usize,mut next:impl FnMut()->Result<Option<(usize,usize,BTreeMap<String,J>)>>,mut check:impl FnMut(&str,&Version)->Result<()>,all_extents:bool) -> Result<Replay> {
     let mut live = BTreeMap::new();
     let mut versions = BTreeSet::new();
     let mut applied_max = BTreeMap::<String, u64>::new();
@@ -301,9 +302,12 @@ fn replay_fields(max:usize,mut next:impl FnMut()->Result<Option<(usize,usize,BTr
           "ADD_EXTENT"|"ADD_COMMIT"|"ADD_ABORT"=>{
             let id=tx_id(pop(&mut m,"tx_id")?)?;
             if op=="ADD_EXTENT"{
-                let batch=number(pop(&mut m,"extent_sequence")?)?;let loc=parse_loc(pop(&mut m,"loc")?)?;
+                let batch=number(pop(&mut m,"extent_sequence")?)?;let mut loc=parse_loc(pop(&mut m,"loc")?)?;
                 total=total.checked_add(loc.len()).ok_or(Error::Overflow)?;if total>max{return Err(Error::Overflow);}
                 let t=pending.get_mut(&id).ok_or(Error::Invalid)?;if t.source!=source{return Err(Error::Invalid);}
+                // Repair must validate every durable extent reference, even if
+                // the transaction is later aborted, incomplete or duplicated.
+                if all_extents{let v=Version{ver:t.ver,loc};check(&t.path,&v)?;loc=v.loc;}
                 if t.batches.contains_key(&batch){t.duplicate=true;}else{t.batches.insert(batch,loc);}
             }else{
                 let t=pending.remove(&id).ok_or(Error::Invalid)?;if t.source!=source{return Err(Error::Invalid);}
@@ -409,14 +413,14 @@ fn extract_impl(dir:&Path,path:&str,budget:u64,max_records:usize,mut out:impl Wr
 /// Strict validation for the clean append writer. All historical ADDs must
 /// resolve; no unsupported transactions or torn tails are silently accepted.
 pub(crate) struct AppendInspection {pub max_group:u32,pub header:Header,pub generation:std::path::PathBuf,pub last_seq:u64,pub max_ver:Option<u64>,pub next_ordinals:Vec<u64>,pub records:usize,pub manifest_records:usize,pub extent_records:usize,pub open:Vec<String>,pub live:BTreeMap<String,u64>}
-pub(crate) fn inspect_append(dir:&Path,budget:u64,max_records:usize)->Result<AppendInspection>{
-    inspect_append_mode(dir,budget,max_records,false)
-}
-pub(crate) fn inspect_append_mode(dir:&Path,budget:u64,max_records:usize,parity:bool)->Result<AppendInspection>{
+pub(crate) fn inspect_append_mode(dir:&Path,budget:u64,max_records:usize,parity:bool)->Result<AppendInspection>{inspect_append_graph_mode(dir,budget,max_records,parity,false)}
+pub(crate) fn inspect_append_graph_mode(dir:&Path,budget:u64,max_records:usize,parity:bool,linked:bool)->Result<AppendInspection>{
     let (root,g,mut blobs)=open_blobs(dir,budget)?;
     if root.generation_id!=0 || (blobs[0].header.parity_scheme!=0)!=parity || (!parity && blobs[0].header.mode!=0){return Err(Error::Unsupported);}
     let indices=scan_blobs(&mut blobs,max_records)?;
-    let state=replay(BufReader::new(File::open(g.join("manifest.jsonl")).map_err(|_|Error::Truncated)?),max_records,false,|path,v|{for l in &v.loc{let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())})?;
+    let check=|path:&str,v:&Version|{for l in &v.loc{let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())};
+    let state=if linked{replay_graph(&g,max_records,false,check)?}else{replay(BufReader::new(File::open(g.join("manifest.jsonl")).map_err(|_|Error::Truncated)?),max_records,false,check)?};
+    if state.open_linked{return Err(Error::Unsupported);}
     let mut max_group=0;let mut max_ver=state.max_ver;let mut next_ordinals=Vec::new();let mut records=0;
     for (blob,index) in blobs.iter_mut().zip(&indices){let mut next=0;records+=index.len();for r in index{
         next=next.max(r.frame_ordinal.checked_add(1).ok_or(Error::Overflow)?);
@@ -569,16 +573,17 @@ impl GraphSource {
         }Ok(None)
     }
 }
-fn replay_graph(g:&Path,max:usize,allow_torn:bool,check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay>{
+fn replay_graph(g:&Path,max:usize,allow_torn:bool,check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay>{replay_graph_history(g,max,allow_torn,check,false)}
+fn replay_graph_history(g:&Path,max:usize,allow_torn:bool,check:impl FnMut(&str,&Version)->Result<()>,all_extents:bool) -> Result<Replay>{
     let mut source=GraphSource::open(g,max,allow_torn)?;
-    let mut state=replay_lines(max,|line|source.next(line),check)?;
-    state.committed_bytes=source.root_bytes;state.last_seq=source.last_seq;Ok(state)
+    let mut state=replay_lines_history(max,|line|source.next(line),check,all_extents)?;
+    state.committed_bytes=source.root_bytes;state.last_seq=source.last_seq;state.manifest_records=source.records;Ok(state)
 }
 
-/// Experimental read-only logical snapshot, for a quiescent open on a BASELINE
-/// generation with no concurrent compaction/GC. Immutable frames remain valid
-/// across cooperating append/DEL operations. No cross-process reader lease yet.
+/// Read-only snapshot. Shared writer gate during open; generation lease held
+/// until drop. All future destructive GC must honor the same lease protocol.
 pub struct VfsSnapshot {
+    _lease:crate::leases::GenerationLease,
     generation_id:u64,
     manifest_length:u64,
     live:BTreeMap<String,Version>,
@@ -587,12 +592,14 @@ pub struct VfsSnapshot {
 }
 impl VfsSnapshot {
     pub fn open(dir:&Path,budget:u64,max_records:usize)->Result<Self>{
+        let _gate=crate::leases::snapshot_gate(dir).map_err(|_|Error::Invalid)?;
         let (root,g,mut blobs)=open_blobs(dir,budget)?;
+        let lease=crate::leases::GenerationLease::try_shared(&g).map_err(|_|Error::Invalid)?;
         let indices=scan_blobs(&mut blobs,max_records)?;
         let state=replay_graph(&g,max_records,true,|path,v|{
             for l in &v.loc {let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())
         })?;
-        Ok(Self{generation_id:root.generation_id,manifest_length:state.committed_bytes,live:state.live,blobs,indices})
+        Ok(Self{_lease:lease,generation_id:root.generation_id,manifest_length:state.committed_bytes,live:state.live,blobs,indices})
     }
     pub fn generation_id(&self)->u64{self.generation_id}
     pub fn manifest_length(&self)->u64{self.manifest_length}
@@ -654,5 +661,43 @@ pub(crate) mod profile_json {
     #[cfg(feature="zstd-system")]
     mod graph;
     #[cfg(feature="zstd-system")]
-    pub(crate) use graph::{replay_profile_graph,hash_manifest_file};
+    pub(crate) use graph::{replay_profile_graph,replay_profile_history,hash_manifest_file};
+}
+
+/// Conservative explicit BASELINE repair. Verify every historical reference,
+/// including aborted transactions and linked manifests. Refuse resync candidates,
+/// incomplete parity groups and unresolved index records rather than guessing.
+pub fn repair_blob_tail(dir:&Path,ordinal:u8,budget:u64,max_records:usize,resync_budget:u64)->std::io::Result<u64>{
+    use std::fs::OpenOptions;
+    let bad=|_|std::io::Error::new(std::io::ErrorKind::InvalidData,"unsafe or unsupported blob repair");
+    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
+    lock.try_lock().map_err(|_|std::io::Error::new(std::io::ErrorKind::WouldBlock,"writer active"))?;
+    let (_,g,mut blobs)=open_blobs(dir,budget).map_err(bad)?;
+    let _lease=crate::leases::GenerationLease::try_exclusive(&g)?;
+    if ordinal as usize>=blobs.len()||!(1..=1_000_000).contains(&max_records){return Err(bad(Error::Invalid));}
+    let mut indices=Vec::new();let mut end=64;let mut remaining=max_records;
+    for (i,b) in blobs.iter_mut().enumerate(){
+      let idx=if i==ordinal as usize{let r=b.scan_recovery(remaining,resync_budget).map_err(bad)?;if r.unscanned_from.is_some()||r.frames.iter().any(|f|f.resync_candidate||f.overlap_conflict){return Err(bad(Error::Invalid));}let v:Vec<_>=r.frames.into_iter().map(|f|f.record).collect();for rec in &v{end=rec.physical_offset+u64::from(rec.frame_quanta)*4096;}v}else{b.scan_index(remaining).map_err(bad)?};
+      remaining-=idx.len();let mut idx=idx;idx.sort_unstable_by_key(|r|(r.frame_hash,r.physical_offset));indices.push(idx);
+    }
+    // A conservative subset of R11: never truncate if ANY physical group in
+    // the intact prefixes is incomplete, duplicated or inconsistent. Check
+    // group identity even for the invalid payload at the first fault.
+    if blobs[0].header.parity_scheme!=0 {
+        let mut groups=BTreeMap::<u32,(u8,u8,u32,BTreeSet<u8>)>::new();
+        for (i,b) in blobs.iter_mut().enumerate(){for r in &indices[i]{let bytes=b.read_at(r.physical_offset).map_err(bad)?;let t=verify_store(&bytes,&b.header).map_err(bad)?.trailer;
+            if t.group_id==0{continue;}
+            let state=groups.entry(t.group_id).or_insert((t.group_k,t.group_m,t.frame_quanta,BTreeSet::new()));
+            if (state.0,state.1,state.2)!=(t.group_k,t.group_m,t.frame_quanta)||!state.3.insert(t.group_index){return Err(bad(Error::Invalid));}
+        }}
+        if groups.values().any(|(k,m,_,seen)|seen.len()!=usize::from(*k)+usize::from(*m)){return Err(bad(Error::Invalid));}
+        let b=&mut blobs[ordinal as usize];
+        if let Ok(raw)=b.read_raw_at_bounded(end,budget){if let Ok(t)=decode_frame_tail(&raw){if t.trailer.group_id!=0{return Err(bad(Error::Invalid));}}}
+    }
+    replay_graph_history(&g,max_records,false,|path,v|{for l in &v.loc{let i=l.blob as usize;resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())},true).map_err(bad)?;
+    // Existing index is an additional conservative guard, including stale references.
+    let mut index=File::open(g.join(format!("index/blob-{ordinal:02X}.idx")))?;let mut hb=[0;64];index.read_exact(&mut hb)?;let ih=IndexHeader::decode(&hb).map_err(bad)?;
+    if ih.archive_id!=blobs[ordinal as usize].header.archive_id||ih.generation_id!=blobs[ordinal as usize].header.generation_id||ih.blob_ordinal!=ordinal||ih.hash_id!=2||ih.record_count>max_records as u64||ih.file_size().map_err(bad)?!=index.metadata()?.len(){return Err(bad(Error::Invalid));}
+    for _ in 0..ih.record_count{let mut b=[0;64];index.read_exact(&mut b)?;let r=IndexRecord::decode(&b,&blobs[ordinal as usize].header).map_err(bad)?;if !indices[ordinal as usize].binary_search_by_key(&(r.frame_hash,r.physical_offset),|x|(x.frame_hash,x.physical_offset)).ok().is_some_and(|i|indices[ordinal as usize][i]==r){return Err(bad(Error::Invalid));}}
+    let f=OpenOptions::new().write(true).open(g.join(format!("frames/blob-{ordinal:02X}.stash")))?;let removed=f.metadata()?.len().checked_sub(end).ok_or_else(||bad(Error::Invalid))?;if removed!=0{f.set_len(end)?;f.sync_all()?;}Ok(removed)
 }

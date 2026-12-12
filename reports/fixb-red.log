@@ -1,0 +1,30 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+warning: function `inspect_append` is never used
+   --> src/baseline.rs:412:15
+    |
+412 | pub(crate) fn inspect_append(dir:&Path,budget:u64,max_records:usize)->Result<AppendInspection>{
+    |               ^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `stash-rs` (lib) generated 1 warning
+error[E0425]: cannot find function `validate_go_compatible_path` in this scope
+  --> tests/fix_bf.rs:14:14
+   |
+14 |   assert_eq!(validate_go_compatible_path(&b).is_ok(),p[2]=="OK","{}",p[1]);count+=1;
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `validate_go_compatible_path` in this scope
+  --> tests/fix_bf.rs:17:97
+   |
+17 | ...te_path(p.as_bytes()).is_ok());assert!(validate_go_compatible_path(p.as_bytes()).is_err());
+   |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `validate_go_compatible_path` in this scope
+  --> tests/fix_bf.rs:18:82
+   |
+18 |  let p=format!("x{}\u{34f}{}","\u{301}".repeat(30),"\u{301}".repeat(30));assert!(validate_go_compatible_path(p.as_bytes()).is_ok());
+   |                                                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "fix_bf") due to 3 previous errors

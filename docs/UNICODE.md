@@ -21,3 +21,7 @@ For `x` followed by n U+0301 COMBINING ACUTE ACCENT characters:
 U+0078 does not compose with U+0301; equal combining classes remain in canonical order, and all code points are assigned in 15.0. The sequence is strict NFC. The original Go canonpath.Validate calls x/text norm.NFC.IsNormalString, which applies a stream-safe nonstarter constraint in both tested toolchain versions. Original go.mod pins x/text v0.20.0; that exact dependency has not been available, so the exact-version full archive behavior still needs confirmation. This is an observed discrepancy in the isolated reference, not a confirmed full-archive defect under the original lockfile.
 
 Decision: follow the specification in Rust, assert each of these three discrepancies explicitly and fail on any additional discrepancy. Do not normalize/insert CGJ into stored paths or change the wire format. Cross-implementation writer policy or Go fix requires a separate explicit decision; verify with the exact original dependency when vendor becomes available.
+
+## FIX.B: explicit compatibility policy
+
+`validate_go_compatible_path` first applies normative strict validation, then checks the stream-safe nonstarter constraint using generated Go Unicode 15.0 tables (`tools/gen_go_stream_safe.sh`, bundled x/text v0.32.0). All 33,590 existing Go path corpus cases agree. The default wire validator remains strict NFC; no path rewriting, no implicit CGJ insertion. Exact v0.20.0 verification remains pending.

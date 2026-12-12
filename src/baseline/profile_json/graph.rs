@@ -124,8 +124,14 @@ impl<'a> Graph<'a> {
 }
 
 pub(crate) fn replay_profile_graph(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize)->Result<ProfileReplay>{
+    replay_profile_graph_impl(generation,header,chain,keys,budget,max,false,|_,_,_,_,_,_,_|Ok(()))
+}
+pub(crate) fn replay_profile_history(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize,verify:impl FnMut(&str,u64,u8,[u8;32],u64,u64,bool)->Result<()>)->Result<ProfileReplay>{
+    replay_profile_graph_impl(generation,header,chain,keys,budget,max,true,verify)
+}
+fn replay_profile_graph_impl(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize,all_extents:bool,mut verify:impl FnMut(&str,u64,u8,[u8;32],u64,u64,bool)->Result<()>)->Result<ProfileReplay>{
     let mut source=Graph::open(generation,header,keys,chain,budget,max)?;
-    let replay=replay_fields(max,||source.next(),|_,v|if v.loc.iter().any(|l|l.blob>=header.blob_count){Err(Error::Invalid)}else{Ok(())})?;
+    let replay=replay_fields_history(max,||source.next(),|path,v|{for l in &v.loc {if l.blob>=header.blob_count{return Err(Error::Invalid);}verify(path,v.ver,l.blob,l.hash,l.offset,l.len,v.loc.len()==1)?;}Ok(())},all_extents)?;
     Ok(ProfileReplay{objects:replay.live.into_iter().map(|(p,v)|(p,(v.ver,v.loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))).collect(),metadata_used:source.used,root_committed_bytes:source.root_committed_bytes,last_seq:source.last,max_ver:replay.max_ver,records:source.count,extent_records:replay.extent_records,open:replay.open,open_linked:replay.open_linked})
 }
 

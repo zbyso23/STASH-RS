@@ -303,5 +303,5 @@ pub use crate::tail::*;
 
 pub use crate::records::*;
 
-pub use crate::canonpath::validate_path;
+pub use crate::canonpath::{validate_path,validate_go_compatible_path};
 pub use crate::entries::*;

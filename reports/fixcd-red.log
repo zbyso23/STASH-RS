@@ -1,0 +1,230 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+warning: function `inspect_append` is never used
+   --> src/baseline.rs:412:15
+    |
+412 | pub(crate) fn inspect_append(dir:&Path,budget:u64,max_records:usize)->Result<AppendInspection>{
+    |               ^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `stash-rs` (lib) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.58s
+     Running tests/fix_bf.rs (target/debug/build/stash-rs/fce585b4334414bf/out/fix_bf-fce585b4334414bf)
+
+running 11 tests
+test conservative_torn_blob ... ok
+test lease_blocks_gc_not_append ... ok
+test baseline_packed_parity_reconstruct ... ok
+test linked_writer_and_mutation ... ok
+test packed_writer ... ok
+test multiple_packed_batches_and_automatic_fresh_transaction ... FAILED
+test repair_protects_aborted_history_and_parity ... FAILED
+test profile_leases_preserve_old_snapshots ... ok
+test repair_refuses_resync_and_active_reader ... ok
+test baseline_parity_stream_transaction ... ok
+test explicit_go_path_policy_matches_oracle ... ok
+
+failures:
+
+---- multiple_packed_batches_and_automatic_fresh_transaction stdout ----
+
+thread 'multiple_packed_batches_and_automatic_fresh_transaction' (20218) panicked at tests/fix_bf.rs:26:221:
+assertion `left == right` failed
+  left: 0
+ right: 2
+stack backtrace:
+   0:     0x55a988dd31a1 - std[487760b4f280168c]::backtrace_rs::backtrace::libunwind::trace
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/../../backtrace/src/backtrace/libunwind.rs:117:9
+   1:     0x55a988dd31a1 - std[487760b4f280168c]::backtrace_rs::backtrace::trace_unsynchronized::<std[487760b4f280168c]::sys::backtrace::_print_fmt::{closure#1}>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/../../backtrace/src/backtrace/mod.rs:66:14
+   2:     0x55a988dd31a1 - std[487760b4f280168c]::sys::backtrace::_print_fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:74:9
+   3:     0x55a988dd31a1 - <<std[487760b4f280168c]::sys::backtrace::BacktraceLock>::print::DisplayBacktrace as core[dae7ea8d17805511]::fmt::Display>::fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:44:26
+   4:     0x55a988de827a - <core[dae7ea8d17805511]::fmt::rt::Argument>::fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/fmt/rt.rs:152:76
+   5:     0x55a988de827a - core[dae7ea8d17805511]::fmt::write
+   6:     0x55a988dd77dc - core[dae7ea8d17805511]::io::write::default_write_fmt::<alloc[446d15fa658b091b]::vec::Vec<u8>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/io/write.rs:402:11
+   7:     0x55a988dd77dc - <alloc[446d15fa658b091b]::vec::Vec<u8> as core[dae7ea8d17805511]::io::write::Write>::write_fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/io/write.rs:335:13
+   8:     0x55a988dac586 - <std[487760b4f280168c]::sys::backtrace::BacktraceLock>::print
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:47:9
+   9:     0x55a988dac586 - std[487760b4f280168c]::panicking::default_hook::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:289:27
+  10:     0x55a988dc9d59 - std[487760b4f280168c]::panicking::default_hook
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:313:9
+  11:     0x55a988b859b0 - <alloc[446d15fa658b091b]::boxed::Box<dyn for<'a, 'b> core[dae7ea8d17805511]::ops::function::Fn<(&'a std[487760b4f280168c]::panic::PanicHookInfo<'b>,), Output = ()> + core[dae7ea8d17805511]::marker::Send + core[dae7ea8d17805511]::marker::Sync> as core[dae7ea8d17805511]::ops::function::Fn<(&std[487760b4f280168c]::panic::PanicHookInfo,)>>::call
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/boxed.rs:2409:9
+  12:     0x55a988b859b0 - test[b4d16315c834bd4f]::test_main_inner::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:137:21
+  13:     0x55a988dc9f12 - <alloc[446d15fa658b091b]::boxed::Box<dyn for<'a, 'b> core[dae7ea8d17805511]::ops::function::Fn<(&'a std[487760b4f280168c]::panic::PanicHookInfo<'b>,), Output = ()> + core[dae7ea8d17805511]::marker::Send + core[dae7ea8d17805511]::marker::Sync> as core[dae7ea8d17805511]::ops::function::Fn<(&std[487760b4f280168c]::panic::PanicHookInfo,)>>::call
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/boxed.rs:2409:9
+  14:     0x55a988dc9f12 - std[487760b4f280168c]::panicking::panic_with_hook
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:819:13
+  15:     0x55a988dac632 - std[487760b4f280168c]::panicking::panic_handler::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:685:13
+  16:     0x55a988da4e29 - std[487760b4f280168c]::sys::backtrace::__rust_end_short_backtrace::<std[487760b4f280168c]::panicking::panic_handler::{closure#0}, !>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:182:18
+  17:     0x55a988dad32d - __rustc[488137f9e312a25f]::rust_begin_unwind
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:676:5
+  18:     0x55a988de8a4c - core[dae7ea8d17805511]::panicking::panic_fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panicking.rs:80:14
+  19:     0x55a988de8903 - core[dae7ea8d17805511]::panicking::assert_failed_inner
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panicking.rs:452:17
+  20:     0x55a988de4e3d - core[dae7ea8d17805511]::panicking::assert_failed::<usize, usize>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panicking.rs:407:5
+  21:     0x55a988b78101 - fix_bf[5dc994792880d973]::multiple_packed_batches_and_automatic_fresh_transaction
+                               at /tmp/stashwork/stash-rs/tests/fix_bf.rs:26:221
+  22:     0x55a988b6dec7 - fix_bf[5dc994792880d973]::multiple_packed_batches_and_automatic_fresh_transaction::{closure#0}
+                               at /tmp/stashwork/stash-rs/tests/fix_bf.rs:23:68
+  23:     0x55a988b5cda6 - <fix_bf[5dc994792880d973]::multiple_packed_batches_and_automatic_fresh_transaction::{closure#0} as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/function.rs:250:5
+  24:     0x55a988b78dfb - <fn() -> core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String> as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/function.rs:250:5
+  25:     0x55a988b78dfb - test[b4d16315c834bd4f]::__rust_begin_short_backtrace::<core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>, fn() -> core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:701:18
+  26:     0x55a988b85fd5 - test[b4d16315c834bd4f]::run_test_in_process::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:724:74
+  27:     0x55a988b85fd5 - <core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<test[b4d16315c834bd4f]::run_test_in_process::{closure#0}> as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panic/unwind_safe.rs:275:9
+  28:     0x55a988b85fd5 - std[487760b4f280168c]::panicking::catch_unwind::do_call::<core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<test[b4d16315c834bd4f]::run_test_in_process::{closure#0}>, core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:573:43
+  29:     0x55a988b85fd5 - std[487760b4f280168c]::panicking::catch_unwind::<core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>, core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<test[b4d16315c834bd4f]::run_test_in_process::{closure#0}>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:541:19
+  30:     0x55a988b85fd5 - std[487760b4f280168c]::panic::catch_unwind::<core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<test[b4d16315c834bd4f]::run_test_in_process::{closure#0}>, core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panic.rs:359:14
+  31:     0x55a988b85fd5 - test[b4d16315c834bd4f]::run_test_in_process
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:724:27
+  32:     0x55a988b85fd5 - test[b4d16315c834bd4f]::run_test::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:645:43
+  33:     0x55a988b7f8c4 - test[b4d16315c834bd4f]::run_test::{closure#1}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:675:41
+  34:     0x55a988b7f8c4 - std[487760b4f280168c]::sys::backtrace::__rust_begin_short_backtrace::<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:166:18
+  35:     0x55a988b89062 - std[487760b4f280168c]::thread::lifecycle::spawn_unchecked::<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/thread/lifecycle.rs:70:13
+  36:     0x55a988b89062 - <core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}> as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panic/unwind_safe.rs:275:9
+  37:     0x55a988b89062 - std[487760b4f280168c]::panicking::catch_unwind::do_call::<core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}>, ()>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:573:43
+  38:     0x55a988b89062 - std[487760b4f280168c]::panicking::catch_unwind::<(), core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:541:19
+  39:     0x55a988b89062 - std[487760b4f280168c]::panic::catch_unwind::<core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}>, ()>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panic.rs:359:14
+  40:     0x55a988b89062 - std[487760b4f280168c]::thread::lifecycle::spawn_unchecked::<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/thread/lifecycle.rs:68:26
+  41:     0x55a988b89062 - <std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1} as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/function.rs:250:5
+  42:     0x55a988dd20ef - <alloc[446d15fa658b091b]::boxed::Box<dyn core[dae7ea8d17805511]::ops::function::FnOnce<(), Output = ()> + core[dae7ea8d17805511]::marker::Send> as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/boxed.rs:2395:9
+  43:     0x55a988dd20ef - <std[487760b4f280168c]::sys::thread::unix::Thread>::new::thread_start
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/thread/unix.rs:127:17
+  44:     0x7fcc03c70b7b - <unknown>
+  45:     0x7fcc03cee7f8 - <unknown>
+  46:                0x0 - <unknown>
+
+---- repair_protects_aborted_history_and_parity stdout ----
+
+thread 'repair_protects_aborted_history_and_parity' (20221) panicked at tests/fix_bf.rs:30:466:
+called `Result::unwrap()` on an `Err` value: Custom { kind: InvalidData, error: "unsafe or unsupported blob repair" }
+stack backtrace:
+   0:     0x55a988dd31a1 - std[487760b4f280168c]::backtrace_rs::backtrace::libunwind::trace
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/../../backtrace/src/backtrace/libunwind.rs:117:9
+   1:     0x55a988dd31a1 - std[487760b4f280168c]::backtrace_rs::backtrace::trace_unsynchronized::<std[487760b4f280168c]::sys::backtrace::_print_fmt::{closure#1}>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/../../backtrace/src/backtrace/mod.rs:66:14
+   2:     0x55a988dd31a1 - std[487760b4f280168c]::sys::backtrace::_print_fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:74:9
+   3:     0x55a988dd31a1 - <<std[487760b4f280168c]::sys::backtrace::BacktraceLock>::print::DisplayBacktrace as core[dae7ea8d17805511]::fmt::Display>::fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:44:26
+   4:     0x55a988de827a - <core[dae7ea8d17805511]::fmt::rt::Argument>::fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/fmt/rt.rs:152:76
+   5:     0x55a988de827a - core[dae7ea8d17805511]::fmt::write
+   6:     0x55a988dd77dc - core[dae7ea8d17805511]::io::write::default_write_fmt::<alloc[446d15fa658b091b]::vec::Vec<u8>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/io/write.rs:402:11
+   7:     0x55a988dd77dc - <alloc[446d15fa658b091b]::vec::Vec<u8> as core[dae7ea8d17805511]::io::write::Write>::write_fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/io/write.rs:335:13
+   8:     0x55a988dac586 - <std[487760b4f280168c]::sys::backtrace::BacktraceLock>::print
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:47:9
+   9:     0x55a988dac586 - std[487760b4f280168c]::panicking::default_hook::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:289:27
+  10:     0x55a988dc9d59 - std[487760b4f280168c]::panicking::default_hook
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:313:9
+  11:     0x55a988b859b0 - <alloc[446d15fa658b091b]::boxed::Box<dyn for<'a, 'b> core[dae7ea8d17805511]::ops::function::Fn<(&'a std[487760b4f280168c]::panic::PanicHookInfo<'b>,), Output = ()> + core[dae7ea8d17805511]::marker::Send + core[dae7ea8d17805511]::marker::Sync> as core[dae7ea8d17805511]::ops::function::Fn<(&std[487760b4f280168c]::panic::PanicHookInfo,)>>::call
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/boxed.rs:2409:9
+  12:     0x55a988b859b0 - test[b4d16315c834bd4f]::test_main_inner::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:137:21
+  13:     0x55a988dc9f12 - <alloc[446d15fa658b091b]::boxed::Box<dyn for<'a, 'b> core[dae7ea8d17805511]::ops::function::Fn<(&'a std[487760b4f280168c]::panic::PanicHookInfo<'b>,), Output = ()> + core[dae7ea8d17805511]::marker::Send + core[dae7ea8d17805511]::marker::Sync> as core[dae7ea8d17805511]::ops::function::Fn<(&std[487760b4f280168c]::panic::PanicHookInfo,)>>::call
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/boxed.rs:2409:9
+  14:     0x55a988dc9f12 - std[487760b4f280168c]::panicking::panic_with_hook
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:819:13
+  15:     0x55a988dac632 - std[487760b4f280168c]::panicking::panic_handler::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:685:13
+  16:     0x55a988da4e29 - std[487760b4f280168c]::sys::backtrace::__rust_end_short_backtrace::<std[487760b4f280168c]::panicking::panic_handler::{closure#0}, !>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:182:18
+  17:     0x55a988dad32d - __rustc[488137f9e312a25f]::rust_begin_unwind
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:676:5
+  18:     0x55a988de8a4c - core[dae7ea8d17805511]::panicking::panic_fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panicking.rs:80:14
+  19:     0x55a988de87c2 - core[dae7ea8d17805511]::result::unwrap_failed
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/result.rs:1870:5
+  20:     0x55a988b762cd - <core[dae7ea8d17805511]::result::Result<u64, core[dae7ea8d17805511]::io::error::Error>>::unwrap
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/result.rs:1232:23
+  21:     0x55a988b762cd - fix_bf[5dc994792880d973]::repair_protects_aborted_history_and_parity
+                               at /tmp/stashwork/stash-rs/tests/fix_bf.rs:30:466
+  22:     0x55a988b6de97 - fix_bf[5dc994792880d973]::repair_protects_aborted_history_and_parity::{closure#0}
+                               at /tmp/stashwork/stash-rs/tests/fix_bf.rs:29:55
+  23:     0x55a988b5cd86 - <fix_bf[5dc994792880d973]::repair_protects_aborted_history_and_parity::{closure#0} as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/function.rs:250:5
+  24:     0x55a988b78dfb - <fn() -> core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String> as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/function.rs:250:5
+  25:     0x55a988b78dfb - test[b4d16315c834bd4f]::__rust_begin_short_backtrace::<core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>, fn() -> core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:701:18
+  26:     0x55a988b85fd5 - test[b4d16315c834bd4f]::run_test_in_process::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:724:74
+  27:     0x55a988b85fd5 - <core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<test[b4d16315c834bd4f]::run_test_in_process::{closure#0}> as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panic/unwind_safe.rs:275:9
+  28:     0x55a988b85fd5 - std[487760b4f280168c]::panicking::catch_unwind::do_call::<core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<test[b4d16315c834bd4f]::run_test_in_process::{closure#0}>, core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:573:43
+  29:     0x55a988b85fd5 - std[487760b4f280168c]::panicking::catch_unwind::<core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>, core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<test[b4d16315c834bd4f]::run_test_in_process::{closure#0}>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:541:19
+  30:     0x55a988b85fd5 - std[487760b4f280168c]::panic::catch_unwind::<core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<test[b4d16315c834bd4f]::run_test_in_process::{closure#0}>, core[dae7ea8d17805511]::result::Result<(), alloc[446d15fa658b091b]::string::String>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panic.rs:359:14
+  31:     0x55a988b85fd5 - test[b4d16315c834bd4f]::run_test_in_process
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:724:27
+  32:     0x55a988b85fd5 - test[b4d16315c834bd4f]::run_test::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:645:43
+  33:     0x55a988b7f8c4 - test[b4d16315c834bd4f]::run_test::{closure#1}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/test/src/lib.rs:675:41
+  34:     0x55a988b7f8c4 - std[487760b4f280168c]::sys::backtrace::__rust_begin_short_backtrace::<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:166:18
+  35:     0x55a988b89062 - std[487760b4f280168c]::thread::lifecycle::spawn_unchecked::<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/thread/lifecycle.rs:70:13
+  36:     0x55a988b89062 - <core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}> as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panic/unwind_safe.rs:275:9
+  37:     0x55a988b89062 - std[487760b4f280168c]::panicking::catch_unwind::do_call::<core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}>, ()>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:573:43
+  38:     0x55a988b89062 - std[487760b4f280168c]::panicking::catch_unwind::<(), core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}>>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:541:19
+  39:     0x55a988b89062 - std[487760b4f280168c]::panic::catch_unwind::<core[dae7ea8d17805511]::panic::unwind_safe::AssertUnwindSafe<std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}>, ()>
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panic.rs:359:14
+  40:     0x55a988b89062 - std[487760b4f280168c]::thread::lifecycle::spawn_unchecked::<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/thread/lifecycle.rs:68:26
+  41:     0x55a988b89062 - <std[487760b4f280168c]::thread::lifecycle::spawn_unchecked<test[b4d16315c834bd4f]::run_test::{closure#1}, ()>::{closure#1} as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/function.rs:250:5
+  42:     0x55a988dd20ef - <alloc[446d15fa658b091b]::boxed::Box<dyn core[dae7ea8d17805511]::ops::function::FnOnce<(), Output = ()> + core[dae7ea8d17805511]::marker::Send> as core[dae7ea8d17805511]::ops::function::FnOnce<()>>::call_once
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/boxed.rs:2395:9
+  43:     0x55a988dd20ef - <std[487760b4f280168c]::sys::thread::unix::Thread>::new::thread_start
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/thread/unix.rs:127:17
+  44:     0x7fcc03c70b7b - <unknown>
+  45:     0x7fcc03cee7f8 - <unknown>
+  46:                0x0 - <unknown>
+
+
+failures:
+    multiple_packed_batches_and_automatic_fresh_transaction
+    repair_protects_aborted_history_and_parity
+
+test result: FAILED. 9 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+error: test failed, to rerun pass `--test fix_bf`

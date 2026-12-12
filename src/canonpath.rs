@@ -110,3 +110,19 @@ pub fn validate_path(bytes: &[u8]) -> Result<&str> {
     }
     Ok(path)
 }
+
+/// Opt-in interoperability policy for the observed Go x/text v0.32.0 NFC
+/// checker. The normative strict-NFC media validator remains unchanged.
+/// Never inserts CGJ, normalizes, or rewrites stored paths.
+pub fn validate_go_compatible_path(bytes:&[u8])->Result<&str>{
+    let path=validate_path(bytes)?;
+    let mut count=0u32;
+    for c in path.chars(){
+        let cp=c as u32;
+        let (lead,trail)=crate::go_stream_safe_tables::GO_NONSTARTERS.binary_search_by_key(&cp,|x|x.0).ok().map_or((0,0),|i|{let x=crate::go_stream_safe_tables::GO_NONSTARTERS[i];(x.1,x.2)});
+        count=count.checked_add(u32::from(lead)).ok_or(Error::Overflow)?;
+        if count>30{return Err(Error::Invalid);}
+        if lead==0{count=u32::from(trail);}
+    }
+    Ok(path)
+}

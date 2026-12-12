@@ -1,0 +1,83 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+warning: field `open_linked` is never read
+   --> src/baseline.rs:239:168
+    |
+239 | ...ct Replay { live:BTreeMap<String,Version>, last_seq:u64, max_ver:Option<u64>, committed_bytes:u64, manifest_records:usize, extent_records:usize, open:Vec<String>, open_linked:bo...
+    |       ------ field in this struct                                                                                                                                     ^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `stash-rs` (lib) generated 1 warning
+error[E0433]: cannot find `leases` in `stash_rs`
+ --> tests/fix_bf.rs:6:180
+  |
+6 | ...(&t.0,8192,100).unwrap();assert!(stash_rs::leases::GenerationLease::try_exclusive(&t.gen()).is_err());append_snapshot(&t.0,"a",3,&...
+  |                                               ^^^^^^ could not find `leases` in `stash_rs`
+
+error[E0433]: cannot find `leases` in `stash_rs`
+ --> tests/fix_bf.rs:6:329
+  |
+6 | ...84,100).unwrap();drop(s);assert!(stash_rs::leases::GenerationLease::try_exclusive(&t.gen()).is_ok());let f=fs::OpenOptions::new()....
+  |                                               ^^^^^^ could not find `leases` in `stash_rs`
+
+error[E0425]: cannot find function `create_snapshot_stream_linked` in this scope
+   --> tests/fix_bf.rs:7:113
+    |
+  7 | ...&b"old"[..];let mut b=&b"second"[..];create_snapshot_stream_linked(&t.0,2,2,&mut [("a",3,&mut a),("b",6,&mut b)],16384,100).unwr...
+    |                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `create_snapshot_stream_multi` defined here
+   --> src/core.rs:544:1
+    |
+544 | pub fn create_snapshot_stream_multi(dir:&Path,max_quanta:u32,blob_count:u8,objects:&mut [(&str,u64,&mut dyn Read)],buffer_budget:u64,max_records:usize)->io::Result<()> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+  7 - #[test]fn linked_writer_and_mutation(){let t=Temp::new("linked");let mut a=&b"old"[..];let mut b=&b"second"[..];create_snapshot_stream_linked(&t.0,2,2,&mut [("a",3,&mut a),("b",6,&mut b)],16384,100).unwrap();let sub=t.gen().join("submanifests/initial.jsonl");let before=fs::read(&sub).unwrap();assert!(fs::read_to_string(t.gen().join("manifest.jsonl")).unwrap().contains("LINK_MANIFEST"));append_snapshot(&t.0,"a",3,&mut &b"new"[..],16384,100).unwrap();delete_object(&t.0,"b",8192,100).unwrap();assert_eq!(fs::read(sub).unwrap(),before);let mut s=VfsSnapshot::open(&t.0,8192,100).unwrap();let mut out=vec![];s.read_range("a",0,3,&mut out).unwrap();assert_eq!(out,b"new");assert!(s.stat("b").is_none());}
+  7 + #[test]fn linked_writer_and_mutation(){let t=Temp::new("linked");let mut a=&b"old"[..];let mut b=&b"second"[..];create_snapshot_stream_multi(&t.0,2,2,&mut [("a",3,&mut a),("b",6,&mut b)],16384,100).unwrap();let sub=t.gen().join("submanifests/initial.jsonl");let before=fs::read(&sub).unwrap();assert!(fs::read_to_string(t.gen().join("manifest.jsonl")).unwrap().contains("LINK_MANIFEST"));append_snapshot(&t.0,"a",3,&mut &b"new"[..],16384,100).unwrap();delete_object(&t.0,"b",8192,100).unwrap();assert_eq!(fs::read(sub).unwrap(),before);let mut s=VfsSnapshot::open(&t.0,8192,100).unwrap();let mut out=vec![];s.read_range("a",0,3,&mut out).unwrap();assert_eq!(out,b"new");assert!(s.stat("b").is_none());}
+    |
+
+error[E0308]: mismatched types
+ --> tests/fix_bf.rs:8:104
+  |
+8 | ...hot(&t.0,2,&[("z",b"last"),("a",b""),("b",b"first")],16384,100).unwrap();let b=fs::read(t.gen().join("frames/blob-00.stash")).unwr...
+  |                                    ^^^ expected an array with a size of 4, found one with a size of 0
+
+error[E0308]: mismatched types
+ --> tests/fix_bf.rs:8:114
+  |
+8 | ...("z",b"last"),("a",b""),("b",b"first")],16384,100).unwrap();let b=fs::read(t.gen().join("frames/blob-00.stash")).unwrap();assert_e...
+  |                                 ^^^^^^^^ expected an array with a size of 4, found one with a size of 5
+
+error[E0425]: cannot find function `create_packed_snapshot` in this scope
+   --> tests/fix_bf.rs:8:53
+    |
+  8 | #[test]fn packed_writer(){let t=Temp::new("packed");create_packed_snapshot(&t.0,2,&[("z",b"last"),("a",b""),("b",b"first")],16384,1...
+    |                                                     ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `create_parity_snapshot` defined here
+   --> src/core.rs:780:1
+    |
+780 | pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],budget:usize)->io::Result<()> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+  8 - #[test]fn packed_writer(){let t=Temp::new("packed");create_packed_snapshot(&t.0,2,&[("z",b"last"),("a",b""),("b",b"first")],16384,100).unwrap();let b=fs::read(t.gen().join("frames/blob-00.stash")).unwrap();assert_eq!(decode_frame_tail(&b[64..]).unwrap().trailer.block_type,2);let mut s=VfsSnapshot::open(&t.0,8192,100).unwrap();let mut out=vec![];s.read_range("b",0,5,&mut out).unwrap();assert_eq!(out,b"first");}
+  8 + #[test]fn packed_writer(){let t=Temp::new("packed");create_parity_snapshot(&t.0,2,&[("z",b"last"),("a",b""),("b",b"first")],16384,100).unwrap();let b=fs::read(t.gen().join("frames/blob-00.stash")).unwrap();assert_eq!(decode_frame_tail(&b[64..]).unwrap().trailer.block_type,2);let mut s=VfsSnapshot::open(&t.0,8192,100).unwrap();let mut out=vec![];s.read_range("b",0,5,&mut out).unwrap();assert_eq!(out,b"first");}
+    |
+
+error[E0425]: cannot find function `repair_blob_tail` in this scope
+ --> tests/fix_bf.rs:9:290
+  |
+9 | ...e_all(b"partial prefix").unwrap();assert_eq!(repair_blob_tail(&t.0,0,8192,100,100).unwrap(),14);assert_eq!(fs::read(&p).unwrap(),o...
+  |                                                 ^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `repair_blob_tail` in this scope
+ --> tests/fix_bf.rs:9:472
+  |
+9 | ...]^=1;fs::write(&p,&corrupt).unwrap();assert!(repair_blob_tail(&t.0,0,8192,100,100).is_err());assert_eq!(fs::read(&p).unwrap(),corr...
+  |                                                 ^^^^^^^^^^^^^^^^ not found in this scope
+
+Some errors have detailed explanations: E0308, E0425, E0433.
+For more information about an error, try `rustc --explain E0308`.
+error: could not compile `stash-rs` (test "fix_bf") due to 8 previous errors

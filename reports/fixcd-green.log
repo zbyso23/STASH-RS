@@ -1,0 +1,19 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.85s
+     Running tests/fix_bf.rs (target/debug/build/stash-rs/fce585b4334414bf/out/fix_bf-fce585b4334414bf)
+
+running 11 tests
+test conservative_torn_blob ... ok
+test lease_blocks_gc_not_append ... ok
+test baseline_packed_parity_reconstruct ... ok
+test linked_writer_and_mutation ... ok
+test packed_writer ... ok
+test profile_leases_preserve_old_snapshots ... ok
+test repair_protects_aborted_history_and_parity ... ok
+test repair_refuses_resync_and_active_reader ... ok
+test baseline_parity_stream_transaction ... ok
+test explicit_go_path_policy_matches_oracle ... ok
+test multiple_packed_batches_and_automatic_fresh_transaction ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.46s
+
