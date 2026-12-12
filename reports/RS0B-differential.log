@@ -1,0 +1,9 @@
+   Compiling stash-rs v0.1.0 (/mnt/data/rust-lab/project/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.50s
+     Running tests/differential.rs (target/debug/build/stash-rs/1b8a26be9b89a49a/out/differential-1b8a26be9b89a49a)
+
+running 1 test
+test go_wire_corpus ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+

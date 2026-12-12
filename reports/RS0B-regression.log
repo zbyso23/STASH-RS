@@ -1,0 +1,79 @@
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running unittests src/lib.rs (target/debug/build/stash-rs/f61ec0a9ff7f17ed/out/stash_rs-f61ec0a9ff7f17ed)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/differential.rs (target/debug/build/stash-rs/1b8a26be9b89a49a/out/differential-1b8a26be9b89a49a)
+
+running 1 test
+test go_wire_corpus ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests/foundation.rs (target/debug/build/stash-rs/21017fd0035170fd/out/foundation-21017fd0035170fd)
+
+running 6 tests
+test every_truncation_rejected ... ok
+test every_prefix_single_bit_corruption_rejected ... ok
+test all_path_lengths_round_trip ... ok
+test geometry_boundaries ... ok
+test exhaustive_two_byte_leb128 ... ok
+test deterministic_parser_smoke ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/golden.rs (target/debug/build/stash-rs/7e9b93ef14e910c5/out/golden-7e9b93ef14e910c5)
+
+running 2 tests
+test invalid ... ok
+test golden ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling stash-rs v0.1.0 (/mnt/data/rust-lab/project/stash-rs)
+    Finished `release` profile [optimized] target(s) in 0.66s
+     Running unittests src/lib.rs (target/release/build/stash-rs/984bc0e3d04865e9/out/stash_rs-984bc0e3d04865e9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/differential.rs (target/release/build/stash-rs/2330a013791438ff/out/differential-2330a013791438ff)
+
+running 1 test
+test go_wire_corpus ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/foundation.rs (target/release/build/stash-rs/075b3aeff339bd62/out/foundation-075b3aeff339bd62)
+
+running 6 tests
+test every_truncation_rejected ... ok
+test every_prefix_single_bit_corruption_rejected ... ok
+test all_path_lengths_round_trip ... ok
+test exhaustive_two_byte_leb128 ... ok
+test geometry_boundaries ... ok
+test deterministic_parser_smoke ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/golden.rs (target/release/build/stash-rs/3a38bfceeca70f19/out/golden-3a38bfceeca70f19)
+
+running 2 tests
+test golden ... ok
+test invalid ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+   Doc-tests stash_rs
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+PASS: debug, release and doctests completed.
