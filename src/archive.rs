@@ -340,7 +340,7 @@ impl Archive {
     /// Remove every older generation that GC may collect; returns removed ids.
     pub fn gc(&self) -> io::Result<Vec<u64>> {
         let cur = info(&self.dir)?.generation;
-        let mut removed = vec![];
+        let mut removed = crate::sweep::collect_retired(&self.dir)?;
         for g in generations(&self.dir)? {
             let out = if g < cur {
                 profiles::collect_profile_generation(&self.dir, self.profile, &self.key, g, self.limits.budget, self.limits.max_records)?
@@ -364,9 +364,11 @@ impl Archive {
     /// Read every live object and raw-scan every blob of the current generation.
     pub fn verify(&self) -> io::Result<VerifyReport> {
         let mut rep = VerifyReport::default();
+        let mut live = None;
         match self.snapshot() {
             Err(e) => rep.open_error = Some(e.to_string()),
             Ok(mut s) => {
+                live = s.live_locations(self.limits.budget)?;
                 for o in s.list() {
                     let mut sink = Counter(0);
                     match s.read_range(&o.path, 0, o.length, &mut sink) {
@@ -395,13 +397,30 @@ impl Archive {
             let budget = self.limits.budget.max(i.header.max_frame_size() as usize * 4);
             match crate::profile_recovery::discover_profile(&mut readers, keys.as_ref(), self.limits.max_records, u64::MAX / 4, budget) {
                 Ok(d) => {
+                    let mut hash_at = std::collections::HashMap::new();
+                    for (b, scan) in &d.scans {
+                        for f in &scan.frames {
+                            hash_at.insert((*b, f.record.physical_offset), f.record.frame_hash);
+                        }
+                    }
                     for (b, scan) in d.scans {
                         rep.blobs.push(BlobReport { ordinal: b, frames: scan.frames.len(), damaged: scan.damaged, unscanned_from: scan.unscanned_from, error: None });
                     }
                     for grp in d.groups.values() {
                         rep.groups.total += 1;
                         let missing = grp.members.iter().filter(|m| m.is_none()).count();
-                        if grp.conflict {
+                        // SPEC_ADDON A7: an incomplete group no live extent refers to (never
+                        // committed, e.g. a crash between DATA and PARITY frames, SPEC §17.6, or
+                        // dead) protects nothing; it is counted, not reported as damage
+                        let held_live = match &live {
+                            None => true,
+                            Some(t) => grp.members.iter().flatten().try_fold(false, |acc, m| -> io::Result<bool> {
+                                Ok(acc || hash_at.get(&(m.blob, m.offset)).map_or(Ok(false), |h| { let mut k = vec![m.blob]; k.extend_from_slice(h); t.contains(&k) })?)
+                            })?,
+                        };
+                        if missing > 0 && !grp.conflict && !held_live {
+                            rep.groups.unreferenced += 1;
+                        } else if grp.conflict {
                             rep.groups.conflicting += 1;
                         } else if missing == 0 {
                             rep.groups.healthy += 1;
@@ -473,6 +492,8 @@ pub struct GroupCounts {
     pub degraded: usize,
     pub unrecoverable: usize,
     pub conflicting: usize,
+    /// incomplete groups without a live extent (SPEC_ADDON A7): not damage
+    pub unreferenced: usize,
 }
 #[derive(Debug, Default)]
 pub struct VerifyReport {
@@ -490,6 +511,6 @@ impl VerifyReport {
             && self.open_error.is_none()
             && self.scan_error.is_none()
             && self.blobs.iter().all(|b| b.error.is_none() && b.damaged.is_empty() && b.unscanned_from.is_none())
-            && self.groups.total == self.groups.healthy
+            && self.groups.total == self.groups.healthy + self.groups.unreferenced
     }
 }

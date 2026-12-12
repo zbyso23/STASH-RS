@@ -702,7 +702,11 @@ fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
     }
     let g = &rep.groups;
     if g.total > 0 {
-        writeln!(w, "groups    {}: {} healthy, {} degraded, {} unrecoverable, {} conflicting", g.total, g.healthy, g.degraded, g.unrecoverable, g.conflicting)?;
+        write!(w, "groups    {}: {} healthy, {} degraded, {} unrecoverable, {} conflicting", g.total, g.healthy, g.degraded, g.unrecoverable, g.conflicting)?;
+        if g.unreferenced > 0 {
+            write!(w, "; {} incomplete but not referenced (never committed or dead; compaction drops them)", g.unreferenced)?;
+        }
+        writeln!(w)?;
     }
     for (p, e) in &rep.failed {
         writeln!(w, "FAILED    {p}: {e}")?;

@@ -34,6 +34,7 @@ pub fn seal(
     plain: &[u8],
     budget: usize,
 ) -> Result<Vec<u8>> {
+    crate::failpoint::nonce(key, nonce);
     let len = plain.len().checked_add(28).ok_or(Error::Overflow)?;
     if len > budget {
         return Err(Error::Overflow);

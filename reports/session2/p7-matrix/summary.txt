@@ -1,0 +1,9 @@
+full-debug exit=0
+  passed=210 failed=0 ignored=1
+scalar-debug exit=0
+  passed=135 failed=0 ignored=0
+full-release exit=0
+  passed=210 failed=0 ignored=1
+scalar-release exit=0
+  passed=135 failed=0 ignored=0
+DONE

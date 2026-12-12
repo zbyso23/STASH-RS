@@ -12,7 +12,7 @@ pub(crate) fn gate(dir:&Path)->io::Result<File>{let f=OpenOptions::new().create(
 pub(crate) fn durable(p:&Path,b:&[u8])->io::Result<()>{let mut f=OpenOptions::new().create_new(true).write(true).open(p)?;f.write_all(b)?;f.sync_all()}
 pub(crate) fn sync(p:&Path)->io::Result<()>{File::open(p)?.sync_all()}
 pub(crate) fn alloc(p:&Path,h:&Header,kind:u8,blob:u8)->io::Result<AllocState>{let a=AllocState::decode(&fs::read(p)?).map_err(err)?;if a.kind!=kind||a.blob_ordinal!=blob||a.archive_id!=h.archive_id||a.generation_id!=if kind<2{0}else{h.generation_id}{return Err(bad())}Ok(a)}
-pub(crate) fn reserve(dir:&Path,h:&Header)->io::Result<(Header,PathBuf)>{let p=dir.join("alloc/generation.alloc");let mut a=alloc(&p,h,0,0)?;let id=a.reserved_through;if id<=h.generation_id||h.encrypted()&&id>u32::MAX as u64{return Err(bad())}for e in fs::read_dir(dir)?{let e=e?;if let Some(s)=e.file_name().to_str().and_then(|n|n.strip_prefix("generation-")){if s.len()!=16||u64::from_str_radix(s,16).map_err(|_|bad())?>=id{return Err(bad())}}}a.reserved_through=id.checked_add(1).ok_or_else(bad)?;let tmp=p.with_extension("sweep.tmp");durable(&tmp,&a.encode().map_err(err)?)?;fs::rename(tmp,&p)?;sync(&dir.join("alloc"))?;let g=dir.join(format!("generation-{id:016X}"));fs::create_dir(&g)?;for d in ["alloc","frames","index","submanifests"]{fs::create_dir(g.join(d))?;}sync(dir)?;let mut dest=h.clone();dest.generation_id=id;Ok((dest,g))}
+pub(crate) fn reserve(dir:&Path,h:&Header)->io::Result<(Header,PathBuf)>{let p=dir.join("alloc/generation.alloc");let mut a=alloc(&p,h,0,0)?;let id=a.reserved_through;if id<=h.generation_id||h.encrypted()&&id>u32::MAX as u64{return Err(bad())}for e in fs::read_dir(dir)?{let e=e?;if let Some(s)=e.file_name().to_str().and_then(|n|n.strip_prefix("generation-")){if s.len()!=16||u64::from_str_radix(s,16).map_err(|_|bad())?>=id{return Err(bad())}}}a.reserved_through=id.checked_add(1).ok_or_else(bad)?;let tmp=p.with_extension("sweep.tmp");durable(&tmp,&a.encode().map_err(err)?)?;crate::failpoint::hit("alloc.replace");fs::rename(tmp,&p)?;sync(&dir.join("alloc"))?;let g=dir.join(format!("generation-{id:016X}"));fs::create_dir(&g)?;for d in ["alloc","frames","index","submanifests"]{fs::create_dir(g.join(d))?;}sync(dir)?;let mut dest=h.clone();dest.generation_id=id;Ok((dest,g))}
 /// Write a destination Allocator State: created, or atomically replaced
 /// (§2.1.3, the root.current protocol); `reserved_through` never decreases.
 pub(crate) fn write_alloc(g:&Path,h:&Header,kind:u8,blob:u8,limit:u64)->io::Result<()>{
@@ -26,7 +26,7 @@ pub(crate) fn write_alloc(g:&Path,h:&Header,kind:u8,blob:u8,limit:u64)->io::Resu
             let a=AllocState::decode(&old).map_err(err)?;if a.kind!=kind||a.blob_ordinal!=blob||a.archive_id!=h.archive_id||a.generation_id!=h.generation_id{return Err(bad())}
             if limit<a.reserved_through{return Err(io::Error::new(io::ErrorKind::InvalidData,"allocator reservation would decrease (§2.1.3.2)"))}
             if limit==a.reserved_through{return Ok(())}
-            let tmp=p.with_extension("alloc.tmp");let _=fs::remove_file(&tmp);durable(&tmp,&b)?;fs::rename(&tmp,&p)?;sync(&g.join("alloc"))
+            let tmp=p.with_extension("alloc.tmp");let _=fs::remove_file(&tmp);durable(&tmp,&b)?;crate::failpoint::hit("alloc.replace");fs::rename(&tmp,&p)?;sync(&g.join("alloc"))
         }
     }
 }
@@ -57,7 +57,7 @@ pub(crate) fn publish(dir:&Path,s:&StagedGeneration,mut observe:impl FnMut(Switc
     let tmp=dir.join(format!("root.switch-{:016X}.tmp",s.generation_id));
     durable(&tmp,&Root{generation_id:s.generation_id,archive_id:root.archive_id}.encode())?;
     observe(SwitchStage::RootPrepared)?;
-    fs::rename(&tmp,dir.join("root.current"))?;
+    crate::failpoint::hit("root.switch");fs::rename(&tmp,dir.join("root.current"))?;
     observe(SwitchStage::RootReplaced)?;
     sync(dir)?;observe(SwitchStage::RootDurable)?;Ok(())
 }
@@ -130,13 +130,25 @@ pub fn pinned_generations(dir:&Path)->io::Result<std::collections::BTreeSet<u64>
 }
 /// Remove a generation above `root.current`: an aborted compaction attempt
 /// (the writer gate is held, so no compaction is staging it).
+/// Leftovers of an interrupted GC deletion (`retired-<16 hex>`, SPEC_ADDON
+/// A7): already unlinked from the archive's state; removed under the gate.
+pub(crate) fn collect_retired(dir:&Path)->io::Result<Vec<u64>>{
+    standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;let mut out=Vec::new();
+    for e in fs::read_dir(dir)?{
+        let e=e?;let n=e.file_name();let Some(id)=n.to_str().and_then(|n|n.strip_prefix("retired-")).filter(|x|x.len()==16).and_then(|x|u64::from_str_radix(x,16).ok()) else{continue};
+        if id==root.generation_id||!e.file_type()?.is_dir(){continue;}
+        crate::failpoint::hit("gc.delete");fs::remove_dir_all(e.path())?;out.push(id);
+    }
+    if !out.is_empty(){sync(dir)?;}
+    Ok(out)
+}
 pub(crate) fn collect_aborted(dir:&Path,id:u64)->io::Result<GcOutcome>{
     standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;if id<=root.generation_id{return Err(bad())}
     if pinned_generations(dir)?.contains(&id){return Ok(GcOutcome::Pinned)}
     let g=dir.join(format!("generation-{id:016X}"));if !fs::symlink_metadata(&g)?.file_type().is_dir(){return Err(bad())}
     let lease=match crate::leases::GenerationLease::try_exclusive(&g){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(GcOutcome::Pinned),Err(e)=>return Err(e)};
     let retired=dir.join(format!("retired-{id:016X}"));match fs::symlink_metadata(&retired){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
-    fs::rename(&g,&retired)?;sync(dir)?;fs::remove_dir_all(&retired)?;sync(dir)?;let _=fs::remove_file(crate::leases::lock_path(&g)?);drop(lease);Ok(GcOutcome::Collected)
+    crate::failpoint::hit("gc.retire");fs::rename(&g,&retired)?;sync(dir)?;crate::failpoint::hit("gc.delete");fs::remove_dir_all(&retired)?;sync(dir)?;let _=fs::remove_file(crate::leases::lock_path(&g)?);drop(lease);Ok(GcOutcome::Collected)
 }
 pub(crate) fn collect(dir:&Path,id:u64,verify:impl FnOnce(&Path,&Header)->io::Result<()>)->io::Result<GcOutcome>{
     standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;if id>=root.generation_id{return Err(bad())}
@@ -148,7 +160,7 @@ pub(crate) fn collect(dir:&Path,id:u64,verify:impl FnOnce(&Path,&Header)->io::Re
     // A previous Switch may have returned after rename but before fsync.
     sync(&dir.join("root.current"))?;sync(dir)?;
     let retired=dir.join(format!("retired-{id:016X}"));match fs::symlink_metadata(&retired){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
-    fs::rename(&g,&retired)?;sync(dir)?;fs::remove_dir_all(&retired)?;sync(dir)?;let _=fs::remove_file(crate::leases::lock_path(&g)?);drop(lease);Ok(GcOutcome::Collected)
+    crate::failpoint::hit("gc.retire");fs::rename(&g,&retired)?;sync(dir)?;crate::failpoint::hit("gc.delete");fs::remove_dir_all(&retired)?;sync(dir)?;let _=fs::remove_file(crate::leases::lock_path(&g)?);drop(lease);Ok(GcOutcome::Collected)
 }
 
 /// Source of one destination frame of a repairing compaction (P2): a verified
@@ -172,7 +184,7 @@ pub(crate) fn copy_frames_planned(h:&Header,g:&Path,source:&mut [(u8,BlobReader<
             let t=verify(h,&raw).map_err(err)?;
             let m=&p.record;
             if (t.hash_payload,t.frame_ordinal,t.frame_quanta,t.block_type)!=(m.frame_hash,m.frame_ordinal,m.frame_quanta,m.block_type){return Err(bad())}
-            f.write_all(&raw)?;
+            crate::failpoint::write("sweep.copy",&mut f,&raw)?;
             let mut r=m.clone();r.physical_offset=offset;records.push(r);
             offset=offset.checked_add(raw.len() as u64).ok_or_else(bad)?;bytes=bytes.checked_add(raw.len() as u64).ok_or_else(bad)?;
         }

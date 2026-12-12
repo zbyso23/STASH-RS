@@ -1,0 +1,15 @@
+go-default	PASS
+go-baseline-b1	PASS
+go-fast-64k	PASS
+go-secure-xor	PASS
+go-fast-rs-fixed	PASS
+go-blake3-dense	PASS
+go-key-zstd-rsnt	PASS
+rs-default	PASS
+rs-baseline-b1	PASS
+rs-fast-64k	PASS
+rs-secure-xor	PASS
+rs-fast-rs-fixed	PASS
+rs-blake3-dense	PASS
+rs-key-zstd-rsnt	PASS
+DONE

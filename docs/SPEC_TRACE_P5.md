@@ -51,3 +51,12 @@ against the same clause (conforms / finding / not checked).
 | §18.2 | never modify blobs, manifests, indexes, generations, root | lease lock moved from the generation directory to `pins/` | conforms (fixed 2026-12-05; archive checksums equal before/after a mount, tested) | conforms |
 | §13.9 (R11-1) | an UNRECOVERABLE path fails distinct from not found | listed; `EIO` on lookup/read | conforms | **finding:** `ENOENT` (path absent from the tree) |
 | §7 | reads verified, repair from parity | library `read_range`; `EIO` on failure | conforms | conforms |
+
+## P7 — crash durability (SPEC §10.4.2, §17.6, SPEC_ADDON A7)
+
+| SPEC clause | Requirement | Rust (where) | Rust | Go |
+|---|---|---|---|---|
+| §10.4.2 | torn blob tail truncated to E; valid unreferenced frames MAY be truncated; referenced frame / group member beyond E → SEALED | `profiles::settle_blob_tails` (writer open) | conforms except: SEALED stops the writer instead of continuing on other blobs (SPEC_ADDON A7.3) | not checked |
+| §17.6 | crash injection at every listed boundary; no nonce/seq reuse | `failpoint.rs`, tests/p7_crash.rs, crash matrix | conforms (370/370) | n/a |
+| SPEC_ADDON A7.1 | never-committed incomplete group is not damage | `Archive::verify` | conforms | **finding**: reported as damage |
+| SPEC_ADDON A7.2 | GC removes interrupted deletions | `sweep::collect_retired` | conforms | removes `generation-*` only |

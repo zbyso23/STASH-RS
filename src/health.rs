@@ -118,6 +118,7 @@ fn replace_stream(dir: &Path, name: &str, fill: impl FnOnce(&mut dyn Write) -> i
         w.flush()?;
         drop(w);
         f.sync_all()?;
+        crate::failpoint::hit("health.write");
         fs::rename(&tmp, &path)?;
         sync_dir(&parent)
     })();

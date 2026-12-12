@@ -1,0 +1,579 @@
+   Compiling stash-rs v0.1.0 (/home/claude/rs/stash-rs)
+warning: function `collect_retired` is never used
+   --> src/sweep.rs:135:15
+    |
+135 | pub(crate) fn collect_retired(dir:&Path)->io::Result<Vec<u64>>{
+    |               ^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `collect_aborted` is never used
+   --> src/sweep.rs:145:15
+    |
+145 | pub(crate) fn collect_aborted(dir:&Path,id:u64)->io::Result<GcOutcome>{
+    |               ^^^^^^^^^^^^^^^
+
+warning: enum `FrameSrc` is never used
+   --> src/sweep.rs:169:17
+    |
+169 | pub(crate) enum FrameSrc { Source{blob:u8,offset:u64}, Bytes(Vec<u8>) }
+    |                 ^^^^^^^^
+
+warning: struct `PlannedFrame` is never constructed
+   --> src/sweep.rs:170:19
+    |
+170 | pub(crate) struct PlannedFrame { pub dest_blob:u8, pub src:FrameSrc, pub record:IndexRecord }
+    |                   ^^^^^^^^^^^^
+
+warning: function `copy_frames_planned` is never used
+   --> src/sweep.rs:173:15
+    |
+173 | pub(crate) fn copy_frames_planned(h:&Header,g:&Path,source:&mut [(u8,BlobReader<File>)],plan:&[PlannedFrame],budget:u64,mut verify:...
+    |               ^^^^^^^^^^^^^^^^^^^
+
+warning: function `write` is never used
+  --> src/failpoint.rs:63:15
+   |
+63 | pub(crate) fn write(name: &str, w: &mut impl Write, b: &[u8]) -> io::Result<()> {
+   |               ^^^^^
+
+warning: function `nonce` is never used
+  --> src/failpoint.rs:76:15
+   |
+76 | pub(crate) fn nonce(key: &[u8], nonce: &[u8]) {
+   |               ^^^^^
+
+warning: function `hex` is never used
+  --> src/failpoint.rs:87:4
+   |
+87 | fn hex(b: &[u8]) -> String {
+   |    ^^^
+
+warning: `stash-rs` (lib test) generated 8 warnings
+warning: `stash-rs` (lib) generated 8 warnings (8 duplicates)
+    Finished `release` profile [optimized] target(s) in 32.90s
+     Running unittests src/lib.rs (target/release/deps/stash_rs-a7b692acb3522c0d)
+
+running 1 test
+test crypto::tests::explicit_wipe_and_ownership_transfer ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/archive_core.rs (target/release/deps/archive_core-4bfdd48d6753a39e)
+
+running 9 tests
+test blob_bounds ... ok
+test go_sha_differential ... ok
+test golden ... ok
+test baseline_snapshot ... ok
+test invalid_object_identity_and_torn_blob ... ok
+test manifest_and_reconstruction ... ok
+test incremental_hash ... ok
+test sha_vectors ... ok
+test manifest_negative_and_policy ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/archive_hardening.rs (target/release/deps/archive_hardening-9e86a42ba5ddd120)
+
+running 11 tests
+test append_damaged_tail_never_truncates ... ok
+test append_fault_after_durable_frames_skips_version ... ok
+test clean_append_and_allocator_rollback ... ok
+test committed_manifest_torn_tail_and_packed ... ok
+test fixed_frame_metadata_must_fit ... ok
+test crc32c_table_against_bitwise_reference ... ok
+test packed_golden_writer ... ok
+test recovery_grid_budget_and_provenance ... ok
+test streaming_failure_unpublished ... ok
+test multiblob_snapshot_append_and_header_consistency ... ok
+test streaming_snapshot ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/archive_tail_repair.rs (target/release/deps/archive_tail_repair-67c5cb510b893cd1)
+
+running 2 tests
+test corruption_or_writer_lock_never_changes_manifest ... ok
+test repair_only_proven_manifest_tail_then_append ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/context_differential.rs (target/release/deps/context_differential-a93ab3756e882066)
+
+running 3 tests
+test go_and_independent_unicode_path_entries ... ok
+test go_geometry_trailer_tail_context ... ok
+test unicode_every_scalar_go_and_spec ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/differential.rs (target/release/deps/differential-050a8ccc603be5ab)
+
+running 1 test
+test go_wire_corpus ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/fix_bf.rs (target/release/deps/fix_bf-ef4020ddc1b200a8)
+
+running 11 tests
+test baseline_packed_parity_reconstruct ... ok
+test conservative_torn_blob ... ok
+test baseline_parity_stream_transaction ... ok
+test explicit_go_path_policy_matches_oracle ... ok
+test lease_blocks_gc_not_append ... ok
+test linked_writer_and_mutation ... ok
+test lease_released_when_reader_process_dies ... ok
+test packed_writer ... ok
+test repair_protects_aborted_history_and_parity ... ok
+test repair_refuses_resync_and_active_reader ... ok
+test multiple_packed_batches_and_automatic_fresh_transaction ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+
+     Running tests/fix_ghi.rs (target/release/deps/fix_ghi-f30c5d620cb08afe)
+
+running 3 tests
+test export_observed_not_committed ... ok
+test export_rejects_gaps_and_existing_symlink ... ok
+test baseline_shared_admission ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/foundation.rs (target/release/deps/foundation-4b19ecb74fae489f)
+
+running 6 tests
+test all_path_lengths_round_trip ... ok
+test deterministic_parser_smoke ... ok
+test every_prefix_single_bit_corruption_rejected ... ok
+test every_truncation_rejected ... ok
+test geometry_boundaries ... ok
+test exhaustive_two_byte_leb128 ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/golden.rs (target/release/deps/golden-0d7b74f84867d2ee)
+
+running 2 tests
+test invalid ... ok
+test golden ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p0_torn_tail_diag.rs (target/release/deps/p0_torn_tail_diag-826df6598cba2b72)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p0_torn_tail_structural.rs (target/release/deps/p0_torn_tail_structural-baba84f4b1d69e1f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p3_kvtab.rs (target/release/deps/p3_kvtab-07c61c8f06de7562)
+
+running 3 tests
+test model_random_operations_with_flushes_and_merges ... ok
+test tampered_scratch_is_an_error_never_state ... ok
+test prefix_scan_large_values_and_memory_only_mode ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+
+     Running tests/p3_scale.rs (target/release/deps/p3_scale-d2aa58eac6b03fae)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p3_writer_session.rs (target/release/deps/p3_writer_session-10916757d373810a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p5_prune_go.rs (target/release/deps/p5_prune_go-aefea72d0562e808)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p5_prune_rs.rs (target/release/deps/p5_prune_rs-d48a00926aefc04b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p5b_delta.rs (target/release/deps/p5b_delta-f71e98005ab30b2c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p6_mount.rs (target/release/deps/p6_mount-5ea38c8d71375eaa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p7_crash.rs (target/release/deps/p7_crash-bb20f98622251f8f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/primitives.rs (target/release/deps/primitives-b21d639861ae350c)
+
+running 4 tests
+test checked_boundaries ... ok
+test all_encoder_inputs ... ok
+test go_primitive_corpus ... ok
+test incremental_crc ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/record_differential.rs (target/release/deps/record_differential-142072db6c33799d)
+
+running 1 test
+test go_record_corpus ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/rs4_transactions.rs (target/release/deps/rs4_transactions-bac945b034db2c45)
+
+running 6 tests
+test commit_visibility ... ok
+test cold_start_aborts_before_append ... ok
+test delete_is_logical ... ok
+test duplicate_extent_sequence_ignored ... ok
+test unknown_or_reused_transaction_rejected ... ok
+test ignored_transactions ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/rs4b_writer_vfs.rs (target/release/deps/rs4b_writer_vfs-78bb7d336befaac9)
+
+running 8 tests
+test delete_record_budget_fails_before_mutation ... ok
+test incomplete_input_does_not_publish_transaction ... ok
+test transaction_abort_before_commit ... ok
+test transaction_record_budget_fails_before_mutation ... ok
+test transaction_batches_and_extract ... ok
+test vfs_children_and_range ... ok
+test vfs_range_crosses_extents ... ok
+test vfs_snapshot_is_stable_across_append_delete ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/rs4c_graph.rs (target/release/deps/rs4c_graph-07e7dc4837e1a675)
+
+running 4 tests
+test graph_interleaved_and_no_cross_file_transaction ... ok
+test graph_integrity_and_seq ... ok
+test graph_read_and_write_refusal ... ok
+test linked_symlink_is_rejected ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/rs5_disaster.rs (target/release/deps/rs5_disaster-bf09c5d1d823cd7f)
+
+running 7 tests
+test conflicting_members_rejected ... ok
+test damaged_member_and_budget ... ok
+test group_writer_and_blob_loss ... ok
+test salvage_observed_bytes ... ok
+test stripe_reconstruction ... ok
+test versions_not_live_state ... ok
+test durable_parity_snapshot ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/rs5_final.rs (target/release/deps/rs5_final-e2bdc9b745ddc3d6)
+
+running 3 tests
+test disk_staging_recovers_with_one_frame_at_a_time ... ok
+test stripe_rejects_late_conflict_before_output ... ok
+test parity_append_reserves_groups_before_frames ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/rs5_hardening.rs (target/release/deps/rs5_hardening-48d6f2a7bae1cf17)
+
+running 2 tests
+test reject_inconsistent_surviving_shards ... ok
+test parity_snapshot_multiframe ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/rs5_parity.rs (target/release/deps/rs5_parity-d2885fb8a18dcf04)
+
+running 4 tests
+test golden_groups ... ok
+test golden_matrix ... ok
+test limits ... ok
+test golden_codes ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+
+     Running tests/rs6_fast.rs (target/release/deps/rs6_fast-19de710218add6c3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6_finalize.rs (target/release/deps/rs6_finalize-a231614e8650c6ea)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6_gap_packed_parity.rs (target/release/deps/rs6_gap_packed_parity-46a4d0469d743d24)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6_gap_records.rs (target/release/deps/rs6_gap_records-9ddf73545635c2a6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6_primitives.rs (target/release/deps/rs6_primitives-66f8bbfc79c8658c)
+
+running 4 tests
+test hash_vectors ... ok
+test key_domains ... ok
+test rfc_vectors ... ok
+test independent_corpus ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/rs6_restore.rs (target/release/deps/rs6_restore-321caf8b6ae301e4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6_secure.rs (target/release/deps/rs6_secure-279961f51bec2b3b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6mn.rs (target/release/deps/rs6mn-798cc5a60e548117)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6o_nonce.rs (target/release/deps/rs6o_nonce-62cbedb7b5e12226)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6q_blake3_stream.rs (target/release/deps/rs6q_blake3_stream-3971a5ffbe2ac240)
+
+running 1 test
+test streaming_independent_corpus ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests/rs6q_graph.rs (target/release/deps/rs6q_graph-0fe5b3a516b474ed)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6r_multiblob.rs (target/release/deps/rs6r_multiblob-916a1f515a1da021)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6s_parity_writer.rs (target/release/deps/rs6s_parity_writer-f59f23c9e415292d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6t_resources.rs (target/release/deps/rs6t_resources-4e0fecd87af6d1a3)
+
+running 1 test
+test shared_pool_reservations_release_and_split ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6u_crash.rs (target/release/deps/rs6u_crash-98d21e6c9f1441cf)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs7_anchor.rs (target/release/deps/rs7_anchor-ef1bf65c6c1e6114)
+
+running 6 tests
+test anchor_cas_and_rollback ... ok
+test baseline_anchored_snapshot_refuses_tail ... ok
+test concurrent_cas ... ok
+test generation_mismatch_and_outage ... ok
+test prefix_tamper_and_unanchored_tail ... ok
+test real_commit_prefix_rollback ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/rs7_gc.rs (target/release/deps/rs7_gc-412de5897539bd0a)
+
+running 5 tests
+test baseline_online_preserves_delta ... ok
+test gc_missing_live_parity_blocks ... ok
+test gc_pin_corruption_and_active ... ok
+test gc_requires_evidence_for_disappeared_source_object ... ok
+test online_no_delta_and_competing_switch ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/rs7_mark.rs (target/release/deps/rs7_mark-be432260569c4883)
+
+running 4 tests
+test mark_dead_group_members_and_refuse_missing_parity ... ok
+test mark_keeps_parity_siblings ... ok
+test mark_packed_frame_once ... ok
+test mark_linked_live_versions_only ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/rs7_sweep.rs (target/release/deps/rs7_sweep-f46c762910260632)
+
+running 1 test
+test baseline_sweep_preserves_live_and_root ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/rs7_switch.rs (target/release/deps/rs7_switch-68464d3d2d286b37)
+
+running 3 tests
+test baseline_switch_crash_and_pin ... ok
+test baseline_parity_switch_append ... ok
+test switch_boundaries_and_stale_stage ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/s2_cli.rs (target/release/deps/s2_cli-e2a85d17ae65b74b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s2_codecs.rs (target/release/deps/s2_codecs-cb59e224c34e80c1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s2_go_parity_mutation.rs (target/release/deps/s2_go_parity_mutation-d1b239a916533f7e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s2_index_rebuild.rs (target/release/deps/s2_index_rebuild-2246161e47d4924d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s2_recover.rs (target/release/deps/s2_recover-1fe0ce82e292bd68)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s2_stream_put.rs (target/release/deps/s2_stream_put-769c2944fed4c757)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/sha_backend.rs (target/release/deps/sha_backend-c35b80ca60df0f83)
+
+running 2 tests
+test backend_selection ... ok
+test backend_equivalence ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/structured_golden.rs (target/release/deps/structured_golden-620b3cf01cf943d8)
+
+running 2 tests
+test structured_fixed_vectors ... ok
+test structured_frame_tail_vectors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_context_bounds.rs (target/release/deps/wire_context_bounds-7b05aa75d74a39b9)
+
+running 2 tests
+test index_count_and_identity ... ok
+test placement_and_allocator_context ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_entries.rs (target/release/deps/wire_entries-1bbf2b7f286c3f13)
+
+running 2 tests
+test entry_codec_exact_and_bounded ... ok
+test canonical_paths_independent_vectors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_frame_gate.rs (target/release/deps/wire_frame_gate-3e1104cbff0a52d2)
+
+running 4 tests
+test encryption_is_not_plaintext ... ok
+test parity_padding_boundary ... ok
+test plaintext_golden_gate ... ok
+test structural_gate_rejects_bad_inputs ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_fuzz.rs (target/release/deps/wire_fuzz-849b90b3e2800ea8)
+
+running 3 tests
+test every_crc_bound_root_and_allocator_bit ... ok
+test max_entry_count_and_path_boundaries ... ok
+test arbitrary_and_seeded_decoder_fuzz ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/wire_geometry.rs (target/release/deps/wire_geometry-1fef488f1ad4fa4c)
+
+running 1 test
+test header_identity_and_bounds ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_records.rs (target/release/deps/wire_records-290eced7bb7c8d3c)
+
+running 2 tests
+test records_golden ... ok
+test crc_bound_records ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire_tail.rs (target/release/deps/wire_tail-df74b5f4a4e214dc)
+
+running 1 test
+test trailer_golden_and_validation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests stash_rs
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

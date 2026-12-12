@@ -108,6 +108,14 @@ impl UnifiedSnapshot {
         let objects = self.list();
         baseline::children_from(objects.iter().map(|o| o.path.as_str()), prefix).map_err(invalid)
     }
+    /// Every manifest location (blob, frame hash) of the live state; `None`
+    /// when the snapshot cannot tell (legacy BASELINE).
+    pub(crate) fn live_locations(&self, budget: usize) -> io::Result<Option<crate::kvtab::Table>> {
+        match self {
+            Self::Baseline(_) => Ok(None),
+            Self::Advanced(s) => s.live_locations(budget).map(Some),
+        }
+    }
     pub fn read_range(
         &mut self,
         path: &str,

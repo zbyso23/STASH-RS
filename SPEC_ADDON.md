@@ -333,3 +333,28 @@ part fixes the view, so that two implementations show the same tree.
 **Status:** proposed 2026-12-05 with the P6 implementation (points 1, 2, 4–6
 match the Go reference; point 3 differs from it: Go answers `ENOENT` for an
 UNRECOVERABLE path, contrary to SPEC §13.9).
+
+
+---
+
+## A7. Crash leftovers (SPEC §10.4.2, §13, §17.6)
+
+1. **Verify and never-committed groups.** A parity group with a missing
+   member that no live extent refers to (a crash between the DATA and PARITY
+   frames of a group, SPEC §17.6, or a dead group) protects nothing and is
+   not damage: `verify` counts it separately ("incomplete but not
+   referenced") and does not fail because of it; compaction drops it
+   (SPEC_ADDON A5).
+2. **GC deletion.** An implementation MAY delete a generation directory by
+   first renaming it to `retired-<16 uppercase hex generation_id>` and then
+   removing it. Every GC MUST remove leftover `retired-*` directories (an
+   interrupted deletion) and leftover `generation-*` directories other than
+   `root.current` that are not pinned (SPEC §13.1.1).
+3. **Blob tails at writer open** follow SPEC §10.4.2. A SEALED blob is
+   recorded and reported; an implementation that cannot yet continue writing
+   on the other blobs MUST refuse to write rather than append to or truncate
+   the SEALED blob, and MUST name compaction as the remedy.
+
+**Status:** proposed 2026-12-05 with P7. The Go reference reports point 1 as
+damage ("PROBLEMS FOUND") and does not know point 2's `retired-*` names
+(it removes `generation-*` directly); patches after the Rust step.
