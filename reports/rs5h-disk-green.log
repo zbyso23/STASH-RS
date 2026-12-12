@@ -1,0 +1,10 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.49s
+     Running tests/rs5_final.rs (target/debug/build/stash-rs/2fe5d2cb280b626a/out/rs5_final-2fe5d2cb280b626a)
+
+running 2 tests
+test stripe_rejects_late_conflict_before_output ... ok
+test disk_staging_recovers_with_one_frame_at_a_time ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

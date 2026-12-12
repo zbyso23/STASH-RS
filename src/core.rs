@@ -322,6 +322,9 @@ impl<R: Read + Seek> BlobReader<R> {
         })
     }
     pub fn read_at(&mut self, offset: u64) -> Result<Vec<u8>> {
+        self.read_at_bounded(offset, self.budget)
+    }
+    pub(crate) fn read_at_bounded(&mut self, offset: u64, budget: u64) -> Result<Vec<u8>> {
         if !on_frame_grid(offset) {
             return Err(Error::Invalid);
         }
@@ -334,7 +337,7 @@ impl<R: Read + Seek> BlobReader<R> {
             .map_err(|_| Error::Truncated)?;
         let q = decode_prefix(&prefix, &self.header)?;
         let n = u64::from(q) * QUANTUM;
-        if n > self.budget {
+        if n > self.budget.min(budget) {
             return Err(Error::Overflow);
         }
         frame_end(offset, q, self.size)?;
@@ -761,9 +764,9 @@ pub fn delete_object(dir:&Path,path:&str,budget:u64,max_records:usize)->io::Resu
  writeln!(f,"{{\"seq\":\"{seq}\",\"op\":\"DEL\",\"path\":{},\"file_ver\":\"{ver}\"}}",json_string(path))?;f.sync_all()?;Ok(())
 }
 
-/// Fresh parity-protected snapshot, one DATA frame per object. Whole-object
+/// Fresh parity-protected snapshot with multi-extent objects. Whole-object
 /// inputs are borrowed; group buffers are bounded, metadata separately limited.
-/// No append support. Reject configurations unable to tolerate one blob loss.
+/// Reject configurations unable to tolerate one blob loss.
 pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],budget:usize)->io::Result<()> {
     use crate::recovery::{build_data_group,DataMember};
     h.generation_id=0;File::open("/dev/urandom")?.read_exact(&mut h.archive_id)?;
@@ -821,4 +824,65 @@ pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],bud
     for d in ["alloc","frames","index","submanifests"]{sync_dir(&g.join(d))?;}sync_dir(&g)?;sync_dir(dir)?;
     durable_new(&dir.join("root.tmp"),&Root{generation_id:0,archive_id:h.archive_id}.encode())?;fs::rename(dir.join("root.tmp"),dir.join("root.current"))?;sync_dir(dir)?;
     if let Some(parent)=dir.parent(){sync_dir(if parent.as_os_str().is_empty(){Path::new(".")}else{parent})?;}Ok(())
+}
+
+/// Clean, single-generation, unencrypted parity append. The caller owns input
+/// bytes. Indexes may lag; readers scan the immutable physical frames.
+pub fn append_parity_snapshot(dir:&Path,path:&str,data:&[u8],budget:usize,max_records:usize)->io::Result<u64>{
+    append_parity_snapshot_observed(dir,path,data,budget,max_records,|_|Ok(()))
+}
+pub fn append_parity_snapshot_observed(dir:&Path,path:&str,data:&[u8],budget:usize,max_records:usize,mut observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+    use crate::recovery::{build_data_group,DataMember};
+    validate_path(path.as_bytes()).map_err(invalid)?;
+    if !(1..=1_000_000).contains(&max_records){return Err(invalid(Error::Overflow));}
+    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
+    lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
+    let mut inspected=crate::baseline::inspect_append_mode(dir,(budget/2) as u64,max_records,true).map_err(invalid)?;
+    let h=inspected.header.clone();
+    let g=inspected.generation.clone();
+    let k=h.parity_k as usize;let m=h.parity_m as usize;
+    if (k+m).div_ceil(h.blob_count as usize)>m || h.max_frame_size()>64*1024*1024{return Err(invalid(Error::Unsupported));}
+    for e in fs::read_dir(dir)?{let e=e?;let n=e.file_name();let n=n.to_string_lossy();if e.file_type()?.is_dir()&&n.starts_with("generation-")&&n!="generation-0000000000000000"{return Err(invalid(Error::Unsupported));}}
+    for e in fs::read_dir(g.join("alloc"))?{let n=e?.file_name();if n!="groups.alloc" && n!="groups.alloc.tmp"{return Err(invalid(Error::Unsupported));}}
+    let read_alloc=|p:&Path,kind:u8|->io::Result<AllocState>{
+        let mut f=File::open(p)?;let mut b=[0;64];f.read_exact(&mut b)?;if f.read(&mut[0;1])?!=0{return Err(invalid(Error::Invalid));}
+        let a=AllocState::decode(&b).map_err(invalid)?;if a.kind!=kind||a.archive_id!=h.archive_id||a.generation_id!=0{return Err(invalid(Error::Invalid));}Ok(a)
+    };
+    let ap=dir.join("alloc");let vp=ap.join("filever.alloc");let gp=g.join("alloc/groups.alloc");
+    let ga=read_alloc(&ap.join("generation.alloc"),0)?;
+    let mut va=read_alloc(&vp,1)?;let mut gr=read_alloc(&gp,4)?;
+    if ga.reserved_through==0 || va.reserved_through==0 || gr.reserved_through==0 || inspected.max_ver.is_some_and(|v|v>=va.reserved_through) || u64::from(inspected.max_group)>=gr.reserved_through{return Err(invalid(Error::Invalid));}
+    let ver=va.reserved_through;let first=gr.reserved_through;
+    let q=h.max_frame_quanta;let size=usize::try_from(h.max_frame_size()).map_err(|_|invalid(Error::Overflow))?;
+    let slen=usize::try_from(parity_shard_len(q).map_err(invalid)?).map_err(|_|invalid(Error::Overflow))?;
+    if size.checked_add(slen).and_then(|v|v.checked_mul(k+m)).ok_or_else(||invalid(Error::Overflow))?>budget{return Err(invalid(Error::Overflow));}
+    let body=encode_entries(&[Entry{path,offset:0,length:0,file_ver:ver}]).map_err(invalid)?;
+    let cap=size.checked_sub(body.len()+232).ok_or_else(||invalid(Error::Overflow))?;let chunk=cap/4096*4096;
+    if data.len()>cap && chunk==0{return Err(invalid(Error::Overflow));}
+    let mut parts=Vec::new();let mut off=0;
+    loop {if parts.len()>=4096{return Err(invalid(Error::Overflow));}let n=if data.len()-off<=cap{data.len()-off}else{chunk};parts.push(DataMember{path,file_ver:ver,offset:off as u64,ordinal:0,payload:&data[off..off+n]});off+=n;if off==data.len(){break;}}
+    let groups=parts.len().div_ceil(k);let end=first.checked_add(groups as u64).ok_or_else(||invalid(Error::Overflow))?;
+    if end>u64::from(u32::MAX)+1{return Err(invalid(Error::Overflow));}
+    let physical=parts.len().checked_add(groups*m).ok_or_else(||invalid(Error::Overflow))?;
+    let required=inspected.open.len()+1;
+    if physical>max_records.saturating_sub(inspected.records)||parts.len()>max_records.saturating_sub(inspected.extent_records)||required>max_records.saturating_sub(inspected.manifest_records){return Err(invalid(Error::Overflow));}
+    let seq=inspected.last_seq.checked_add(required as u64).ok_or_else(||invalid(Error::Overflow))?;
+    let mut loc=Vec::new();for group in parts.chunks(k){for (i,d) in group.iter().enumerate(){loc.push(format!("[{},\"{}\",\"{}\",\"{}\"]",i%h.blob_count as usize,hex(&sha256(d.payload)),d.offset,d.payload.len()));}}
+    let line=format!("{{\"seq\":\"{seq}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{ver}\",\"loc\":[{}]}}\n",json_string(path),loc.join(","));
+    if line.len()>1048576{return Err(invalid(Error::Overflow));}
+    drop(loc);
+    let mut ord=inspected.next_ordinals.iter().copied().max().unwrap_or(0);
+    ord.checked_add(physical as u64).ok_or_else(||invalid(Error::Overflow))?;
+    let replace=|p:&Path,a:&AllocState|->io::Result<()>{let tmp=p.with_extension("alloc.tmp");match fs::remove_file(&tmp){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)};durable_new(&tmp,&a.encode().map_err(invalid)?)?;fs::rename(tmp,p)?;sync_dir(p.parent().ok_or_else(||invalid(Error::Invalid))?)};
+    close_open_transactions(&mut inspected)?;
+    va.reserved_through=ver.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;replace(&vp,&va)?;
+    while gr.reserved_through<end {gr.reserved_through=end.min(gr.reserved_through+256);replace(&gp,&gr)?;}
+    observe(AppendStage::VersionReserved)?;
+    let mut blobs=Vec::new();for i in 0..h.blob_count{blobs.push(OpenOptions::new().append(true).open(g.join(format!("frames/blob-{i:02X}.stash")))?);}
+    for (gi,part) in parts.chunks_mut(k).enumerate(){for d in part.iter_mut(){d.ordinal=ord;ord+=1;}let po:Vec<_>=(ord..ord+m as u64).collect();ord+=m as u64;
+        let group=build_data_group(&h,(first+gi as u64) as u32,q,part,&po,budget).map_err(invalid)?;
+        for (f,&b) in group.frames.iter().zip(&group.blobs){blobs[b as usize].write_all(f)?;}
+    }
+    for f in &blobs{f.sync_all()?;}observe(AppendStage::FramesDurable)?;
+    let mut manifest=OpenOptions::new().append(true).open(g.join("manifest.jsonl"))?;manifest.write_all(line.as_bytes())?;observe(AppendStage::ManifestAppended)?;manifest.sync_all()?;observe(AppendStage::ManifestDurable)?;Ok(ver)
 }

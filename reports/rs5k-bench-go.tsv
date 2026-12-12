@@ -1,0 +1,5 @@
+op	bytes_per_shard	median_ns	checksum
+encode	4096	124900	4864
+recover	4096	35889	256
+encode	65536	1625401	448
+recover	65536	466636	4160

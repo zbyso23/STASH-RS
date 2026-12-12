@@ -380,6 +380,28 @@ impl Code {
             .collect();
         let mut buf = vec![vec![0; stripe]; self.k];
         let mut out = vec![0; stripe];
+        // First pass checks all redundant survivors before emitting any bytes.
+        // Inputs must remain stable for both passes.
+        let redundant: Vec<_> = inputs[self.k..].iter()
+            .map(|(i, _)| product(&self.matrix[*i], &inv)).collect();
+        if !redundant.is_empty() {
+            let mut off = 0;
+            while off < len {
+                let take = (len - off).min(stripe as u64) as usize;
+                for ((_, r), b) in inputs.iter_mut().zip(&mut buf) {
+                    r.read_exact(&mut b[..take]).map_err(|_| Error::Truncated)?;
+                }
+                for ((_, r), row) in inputs[self.k..].iter_mut().zip(&redundant) {
+                    r.read_exact(&mut out[..take]).map_err(|_| Error::Truncated)?;
+                    for j in 0..take {
+                        let expected = row.iter().zip(&buf).fold(0, |v, (&c,b)| v ^ mul(c,b[j]));
+                        if out[j] != expected { return Err(Error::Invalid); }
+                    }
+                }
+                off += take as u64;
+            }
+            for (_, r) in inputs.iter_mut() { r.seek(SeekFrom::Start(0)).map_err(|_| Error::Truncated)?; }
+        }
         let mut off = 0;
         while off < len {
             let take = (len - off).min(stripe as u64) as usize;

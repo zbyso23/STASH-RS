@@ -1,0 +1,54 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+error[E0425]: cannot find function `append_parity_snapshot_observed` in module `core`
+   --> tests/rs5_final.rs:42:19
+    |
+ 42 |     assert!(core::append_parity_snapshot_observed(&dir,"a",&data,100000,100,|s| if s==core::AppendStage::FramesDurable{Err(std::io:...
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in `core`
+    |
+note: similarly named function `append_snapshot_observed` defined here
+   --> src/core.rs:647:1
+    |
+647 | pub fn append_snapshot_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+ 42 -     assert!(core::append_parity_snapshot_observed(&dir,"a",&data,100000,100,|s| if s==core::AppendStage::FramesDurable{Err(std::io::Error::other("injected"))}else{Ok(())}).is_err());
+ 42 +     assert!(core::append_snapshot_observed(&dir,"a",&data,100000,100,|s| if s==core::AppendStage::FramesDurable{Err(std::io::Error::other("injected"))}else{Ok(())}).is_err());
+    |
+
+error[E0425]: cannot find function `append_parity_snapshot` in module `core`
+   --> tests/rs5_final.rs:46:22
+    |
+ 46 |     assert_eq!(core::append_parity_snapshot(&dir,"a",&data,100000,100).unwrap(),3);
+    |                      ^^^^^^^^^^^^^^^^^^^^^^ not found in `core`
+    |
+note: similarly named function `create_parity_snapshot` defined here
+   --> src/core.rs:770:1
+    |
+770 | pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],budget:usize)->io::Result<()> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+ 46 -     assert_eq!(core::append_parity_snapshot(&dir,"a",&data,100000,100).unwrap(),3);
+ 46 +     assert_eq!(core::create_parity_snapshot(&dir,"a",&data,100000,100).unwrap(),3);
+    |
+
+error[E0425]: cannot find function `append_parity_snapshot` in module `core`
+   --> tests/rs5_final.rs:49:19
+    |
+ 49 |     assert!(core::append_parity_snapshot(&dir,"a",b"bad",100000,100).is_err());
+    |                   ^^^^^^^^^^^^^^^^^^^^^^ not found in `core`
+    |
+note: similarly named function `create_parity_snapshot` defined here
+   --> src/core.rs:770:1
+    |
+770 | pub fn create_parity_snapshot(dir:&Path,mut h:Header,objects:&[(&str,&[u8])],budget:usize)->io::Result<()> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+ 49 -     assert!(core::append_parity_snapshot(&dir,"a",b"bad",100000,100).is_err());
+ 49 +     assert!(core::create_parity_snapshot(&dir,"a",b"bad",100000,100).is_err());
+    |
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs5_final") due to 3 previous errors

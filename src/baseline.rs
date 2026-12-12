@@ -408,19 +408,23 @@ fn extract_impl(dir:&Path,path:&str,budget:u64,max_records:usize,mut out:impl Wr
 }
 /// Strict validation for the clean append writer. All historical ADDs must
 /// resolve; no unsupported transactions or torn tails are silently accepted.
-pub(crate) struct AppendInspection {pub header:Header,pub generation:std::path::PathBuf,pub last_seq:u64,pub max_ver:Option<u64>,pub next_ordinals:Vec<u64>,pub records:usize,pub manifest_records:usize,pub extent_records:usize,pub open:Vec<String>,pub live:BTreeMap<String,u64>}
+pub(crate) struct AppendInspection {pub max_group:u32,pub header:Header,pub generation:std::path::PathBuf,pub last_seq:u64,pub max_ver:Option<u64>,pub next_ordinals:Vec<u64>,pub records:usize,pub manifest_records:usize,pub extent_records:usize,pub open:Vec<String>,pub live:BTreeMap<String,u64>}
 pub(crate) fn inspect_append(dir:&Path,budget:u64,max_records:usize)->Result<AppendInspection>{
+    inspect_append_mode(dir,budget,max_records,false)
+}
+pub(crate) fn inspect_append_mode(dir:&Path,budget:u64,max_records:usize,parity:bool)->Result<AppendInspection>{
     let (root,g,mut blobs)=open_blobs(dir,budget)?;
-    if root.generation_id!=0 || blobs[0].header.parity_scheme!=0 || blobs[0].header.mode!=0{return Err(Error::Unsupported);}
+    if root.generation_id!=0 || (blobs[0].header.parity_scheme!=0)!=parity || (!parity && blobs[0].header.mode!=0){return Err(Error::Unsupported);}
     let indices=scan_blobs(&mut blobs,max_records)?;
     let state=replay(BufReader::new(File::open(g.join("manifest.jsonl")).map_err(|_|Error::Truncated)?),max_records,false,|path,v|{for l in &v.loc{let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())})?;
-    let mut max_ver=state.max_ver;let mut next_ordinals=Vec::new();let mut records=0;
+    let mut max_group=0;let mut max_ver=state.max_ver;let mut next_ordinals=Vec::new();let mut records=0;
     for (blob,index) in blobs.iter_mut().zip(&indices){let mut next=0;records+=index.len();for r in index{
         next=next.max(r.frame_ordinal.checked_add(1).ok_or(Error::Overflow)?);
         let b=blob.read_at(r.physical_offset)?;let p=parse_plain_frame(&b,&blob.header)?;
+        max_group=max_group.max(p.trailer.group_id);
         for e in p.entries{max_ver=Some(max_ver.map_or(e.file_ver,|v|v.max(e.file_ver)));}
     }next_ordinals.push(next);}
-    Ok(AppendInspection{header:blobs[0].header.clone(),generation:g,last_seq:state.last_seq,max_ver,next_ordinals,records,manifest_records:state.manifest_records,extent_records:state.extent_records,open:state.open,live:state.live.into_iter().map(|(p,v)|(p,v.ver)).collect()})
+    Ok(AppendInspection{max_group,header:blobs[0].header.clone(),generation:g,last_seq:state.last_seq,max_ver,next_ordinals,records,manifest_records:state.manifest_records,extent_records:state.extent_records,open:state.open,live:state.live.into_iter().map(|(p,v)|(p,v.ver)).collect()})
 }
 
 /// Verify every committed ADD against intact blobs before returning the safe manifest boundary.

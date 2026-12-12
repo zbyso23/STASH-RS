@@ -1,0 +1,47 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs5/stash-rs)
+error[E0425]: cannot find function `recover_discovered_staged` in this scope
+   --> tests/rs5_final.rs:25:20
+    |
+ 25 |     let mut result=recover_discovered_staged(&h,&d.groups[&1],&mut readers,&std::env::temp_dir(),128,16384).unwrap();
+    |                    ^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `recover_discovered` defined here
+   --> src/recovery.rs:232:1
+    |
+232 | / pub fn recover_discovered<R: Read + Seek>(
+233 | |     h: &Header,
+234 | |     g: &DiscoveredGroup,
+235 | |     readers: &mut [(u8, BlobReader<R>)],
+236 | |     budget: usize,
+237 | | ) -> Result<Vec<Option<Vec<u8>>>> {
+    | |_________________________________^
+help: a function with a similar name exists
+    |
+ 25 -     let mut result=recover_discovered_staged(&h,&d.groups[&1],&mut readers,&std::env::temp_dir(),128,16384).unwrap();
+ 25 +     let mut result=recover_discovered(&h,&d.groups[&1],&mut readers,&std::env::temp_dir(),128,16384).unwrap();
+    |
+
+error[E0425]: cannot find function `recover_discovered_staged` in this scope
+   --> tests/rs5_final.rs:30:13
+    |
+ 30 |     assert!(recover_discovered_staged(&h,&d.groups[&1],&mut readers,&std::env::temp_dir(),128,16000).is_err());
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `recover_discovered` defined here
+   --> src/recovery.rs:232:1
+    |
+232 | / pub fn recover_discovered<R: Read + Seek>(
+233 | |     h: &Header,
+234 | |     g: &DiscoveredGroup,
+235 | |     readers: &mut [(u8, BlobReader<R>)],
+236 | |     budget: usize,
+237 | | ) -> Result<Vec<Option<Vec<u8>>>> {
+    | |_________________________________^
+help: a function with a similar name exists
+    |
+ 30 -     assert!(recover_discovered_staged(&h,&d.groups[&1],&mut readers,&std::env::temp_dir(),128,16000).is_err());
+ 30 +     assert!(recover_discovered(&h,&d.groups[&1],&mut readers,&std::env::temp_dir(),128,16000).is_err());
+    |
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs5_final") due to 2 previous errors

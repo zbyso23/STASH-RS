@@ -387,3 +387,77 @@ pub fn salvage_version<'a>(
         unverified_provenance: unverified,
     })
 }
+
+/// Private staging handle. No claim of commit status or provenance is made.
+pub struct StagedFrame {
+    pub index: usize,
+    pub frame: std::fs::File,
+    pub unverified_provenance: bool,
+}
+
+/// Linux/Unix scratch storage: create exclusively, mode 0600, unlink immediately.
+#[cfg(unix)]
+fn scratch(dir: &std::path::Path) -> Result<std::fs::File> {
+    use std::{fs::{File, OpenOptions}, os::unix::fs::OpenOptionsExt};
+    let mut random = [0u8; 16];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).map_err(|_| Error::Invalid)?;
+    let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(format!(".stash-recovery-{name}"));
+    let f = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path).map_err(|_| Error::Invalid)?;
+    std::fs::remove_file(path).map_err(|_| Error::Invalid)?;
+    Ok(f)
+}
+
+/// Stage canonical inputs and reconstructed frames in unlinked scratch files.
+/// At most one frame and one canonical shard are held at once. The budget
+/// bounds payload buffers, not OS cache, matrix, parser metadata, or input readers.
+/// All staged outputs are discarded on error. Source blobs remain unchanged.
+/// Scratch directory must be trusted, private to cooperating processes.
+#[cfg(unix)]
+pub fn recover_discovered_staged<R: Read + Seek>(
+    h: &Header, g: &DiscoveredGroup, readers: &mut [(u8, BlobReader<R>)],
+    scratch_dir: &std::path::Path, stripe: usize, budget: usize,
+) -> Result<Vec<StagedFrame>> {
+    use std::io::{SeekFrom, Write};
+    h.validate()?;
+    h.check_quanta(g.quanta)?;
+    let code = Code::new(h.parity_scheme, g.k, g.m)?;
+    if g.conflict || g.id == 0 || g.k > h.parity_k as usize || g.m != h.parity_m as usize || g.members.len() != g.k + g.m {return Err(Error::Invalid);}
+    let size = usize::try_from(u64::from(g.quanta)*QUANTUM).map_err(|_| Error::Overflow)?;
+    let len = usize::try_from(parity_shard_len(g.quanta)?).map_err(|_| Error::Overflow)?;
+    if size.checked_add(len).ok_or(Error::Overflow)? > budget || stripe == 0 || stripe.checked_mul(g.k+1).ok_or(Error::Overflow)? > budget {return Err(Error::Overflow);}
+    let mut inputs = Vec::new();
+    let mut missing = BTreeMap::new();
+    for (i,loc) in g.members.iter().enumerate() {
+        if let Some(loc) = loc {
+            let r = readers.iter_mut().find(|(b,_)| *b == loc.blob).ok_or(Error::Invalid)?;
+            if &r.1.header != h {return Err(Error::Invalid);}
+            // Avoid reading an unexpectedly large frame under this group's budget.
+            let f = r.1.read_at_bounded(loc.offset, size as u64)?;
+            let p = core::verify_store(&f,h)?;
+            let t = p.trailer;
+            if t.group_id != g.id || t.frame_quanta != g.quanta || t.group_index as usize != i || t.group_k as usize != g.k || t.group_m as usize != g.m {return Err(Error::Invalid);}
+            let mut s = scratch(scratch_dir)?;
+            if i < g.k {s.write_all(&parity::canonical_shard(&f,h,len)?).map_err(|_| Error::Invalid)?;}
+            else {s.write_all(p.payload).map_err(|_| Error::Invalid)?;}
+            inputs.push((i,s));
+        } else if i < g.k {missing.insert(i,scratch(scratch_dir)?);}
+    }
+    code.reconstruct_stripes(&mut inputs,len as u64,stripe,budget,|i,off,b| {
+        if let Some(f) = missing.get_mut(&i) {f.seek(SeekFrom::Start(off)).and_then(|_|f.write_all(b)).map_err(|_| Error::Invalid)?;}
+        Ok(())
+    })?;
+    drop(inputs);
+    let mut result = Vec::new();
+    for (i,mut s) in missing {
+        s.seek(SeekFrom::Start(0)).map_err(|_|Error::Invalid)?;
+        let mut shard = vec![0;len];s.read_exact(&mut shard).map_err(|_|Error::Truncated)?;
+        let frame = parity::restore_frame(&shard,h,g.quanta,size)?;
+        let t = core::verify_store(&frame,h)?.trailer;
+        if t.group_id != g.id || t.group_index as usize != i || t.group_k as usize != g.k || t.group_m as usize != g.m {return Err(Error::Invalid);}
+        let mut f = scratch(scratch_dir)?;
+        f.write_all(&frame).and_then(|_|f.seek(SeekFrom::Start(0))).map_err(|_|Error::Invalid)?;
+        result.push(StagedFrame{index:i,frame:f,unverified_provenance:true});
+    }
+    Ok(result)
+}
