@@ -166,3 +166,6 @@ Implemented continuous writer gate through Mark/Sweep/verified atomic root publi
 
 ### RS.7D.3 / RS.7E checkpoint — concurrent opaque Sweep + explicit conservative GC
 See RS7DE_ONLINE_GC.md. Online copy releases writer gate after Mark/reservations, revalidates source at Freeze and rebuilds under lock if changed. Incremental bounded delta merge remains open. Explicit older-generation collection protects active roots and reader/compactor leases, validates live extents and parity, and requires cross-generation version-history proof. Retirement rename is durable, interrupted-retirement cleanup remains open. Targeted RS7 matrix 20/20 full-feature debug/release and 13/13 scalar debug/release; whole-project regression not rerun. No HARDENED or emergency prune. No new dependencies/unsafe. RS7D.3/E implemented subsets, not fully conformant.
+
+### RS.7F/G partial — external freshness primitives and anchored read-only snapshots
+See RS7FG_ANCHOR.md. Reference trusted file anchor with monotonic CAS, prefix/root/allocator freshness checks, explicit anchored read-only snapshot APIs and eight rollback laboratory tests. Targeted RS7 debug/release 28 full-feature and 19 scalar in each mode. HARDENED write/creation/anchor-before-use/automatic root recovery/GC remain OPEN; RS.7G full fault laboratory and full regression OPEN. Do not claim production conformance.

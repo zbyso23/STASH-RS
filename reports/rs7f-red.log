@@ -1,0 +1,22 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0432]: unresolved import `stash_rs::hardened`
+ --> tests/rs7_anchor.rs:1:16
+  |
+1 | use stash_rs::{hardened::*,baseline::create_snapshot,wire::Root};
+  |                ^^^^^^^^ could not find `hardened` in `stash_rs`
+
+error[E0603]: function `create_snapshot` is private
+ --> tests/rs7_anchor.rs:1:38
+  |
+1 | use stash_rs::{hardened::*,baseline::create_snapshot,wire::Root};
+  |                                      ^^^^^^^^^^^^^^^ private function
+  |
+note: the function `create_snapshot` is defined here
+ --> src/baseline.rs:2:13
+  |
+2 | use crate::{core::*, wire::*};
+  |             ^^^^
+
+Some errors have detailed explanations: E0432, E0603.
+For more information about an error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs7_anchor") due to 2 previous errors

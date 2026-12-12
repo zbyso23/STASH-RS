@@ -1,0 +1,60 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `release` profile [optimized] target(s) in 0.92s
+     Running tests/rs7_anchor.rs (target/release/build/stash-rs/6dbe0a97a747cf04/out/rs7_anchor-6dbe0a97a747cf04)
+
+running 8 tests
+test baseline_anchored_snapshot_refuses_tail ... ok
+test anchor_cas_and_rollback ... ok
+test concurrent_cas ... ok
+test generation_mismatch_and_outage ... ok
+test prefix_tamper_and_unanchored_tail ... ok
+test real_commit_prefix_rollback ... ok
+test secure_reservation_rollback ... ok
+test profiles_anchored_snapshot ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/rs7_gc.rs (target/release/build/stash-rs/459e67e312660f55/out/rs7_gc-459e67e312660f55)
+
+running 8 tests
+test gc_requires_evidence_for_disappeared_source_object ... ok
+test gc_pin_corruption_and_active ... ok
+test gc_missing_live_parity_blocks ... ok
+test baseline_online_preserves_delta ... ok
+test secure_gc_requires_evidence_for_disappeared_source_object ... ok
+test online_no_delta_and_competing_switch ... ok
+test profile_gc_missing_parity_and_bad_key ... ok
+test profiles_online_gc ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/rs7_mark.rs (target/release/build/stash-rs/bf6940857e0d4138/out/rs7_mark-bf6940857e0d4138)
+
+running 4 tests
+test mark_packed_frame_once ... ok
+test mark_keeps_parity_siblings ... ok
+test mark_dead_group_members_and_refuse_missing_parity ... ok
+test mark_linked_live_versions_only ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/rs7_sweep.rs (target/release/build/stash-rs/827f1298819f679a/out/rs7_sweep-827f1298819f679a)
+
+running 3 tests
+test baseline_sweep_preserves_live_and_root ... ok
+test profile_opaque_sweep ... ok
+test profile_sweep_parity_and_failed_key ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/rs7_switch.rs (target/release/build/stash-rs/5ea27553c051bfa4/out/rs7_switch-5ea27553c051bfa4)
+
+running 5 tests
+test baseline_switch_crash_and_pin ... ok
+test baseline_parity_switch_append ... ok
+test switch_boundaries_and_stale_stage ... ok
+test profiles_switch_append_twice ... ok
+test profile_parity_repeated_switch ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+

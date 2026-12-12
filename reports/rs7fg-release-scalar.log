@@ -1,0 +1,51 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `release` profile [optimized] target(s) in 0.73s
+     Running tests/rs7_anchor.rs (target/release/build/stash-rs/23ebfa134e98f8bd/out/rs7_anchor-23ebfa134e98f8bd)
+
+running 6 tests
+test baseline_anchored_snapshot_refuses_tail ... ok
+test anchor_cas_and_rollback ... ok
+test concurrent_cas ... ok
+test generation_mismatch_and_outage ... ok
+test prefix_tamper_and_unanchored_tail ... ok
+test real_commit_prefix_rollback ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/rs7_gc.rs (target/release/build/stash-rs/a4b65a774f637b22/out/rs7_gc-a4b65a774f637b22)
+
+running 5 tests
+test gc_pin_corruption_and_active ... ok
+test gc_requires_evidence_for_disappeared_source_object ... ok
+test baseline_online_preserves_delta ... ok
+test gc_missing_live_parity_blocks ... ok
+test online_no_delta_and_competing_switch ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/rs7_mark.rs (target/release/build/stash-rs/14588d144bffe5f8/out/rs7_mark-14588d144bffe5f8)
+
+running 4 tests
+test mark_packed_frame_once ... ok
+test mark_dead_group_members_and_refuse_missing_parity ... ok
+test mark_keeps_parity_siblings ... ok
+test mark_linked_live_versions_only ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/rs7_sweep.rs (target/release/build/stash-rs/0f04302d32e48627/out/rs7_sweep-0f04302d32e48627)
+
+running 1 test
+test baseline_sweep_preserves_live_and_root ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/rs7_switch.rs (target/release/build/stash-rs/76c27daa2146de3b/out/rs7_switch-76c27daa2146de3b)
+
+running 3 tests
+test baseline_switch_crash_and_pin ... ok
+test switch_boundaries_and_stale_stage ... ok
+test baseline_parity_switch_append ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+

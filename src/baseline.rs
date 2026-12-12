@@ -358,6 +358,9 @@ fn open_blobs(dir:&Path,budget:u64)->Result<(Root,std::path::PathBuf,Vec<BlobRea
     let mut rb=[0;64]; root_file.read_exact(&mut rb).map_err(|_|Error::Truncated)?;
     if root_file.read(&mut [0;1]).map_err(|_|Error::Truncated)?!=0{return Err(Error::Invalid);}
     let root=Root::decode(&rb)?;
+    open_blobs_generation(dir,root,budget)
+}
+fn open_blobs_generation(dir:&Path,root:Root,budget:u64)->Result<(Root,std::path::PathBuf,Vec<BlobReader<File>>)> {
     let g=dir.join(format!("generation-{:016X}",root.generation_id));
     let blob=BlobReader::open(File::open(g.join("frames/blob-00.stash")).map_err(|_|Error::Truncated)?,budget)?;
     let h=&blob.header;
@@ -596,7 +599,18 @@ pub struct VfsSnapshot {
 impl VfsSnapshot {
     pub fn open(dir:&Path,budget:u64,max_records:usize)->Result<Self>{
         let _gate=crate::leases::snapshot_gate(dir).map_err(|_|Error::Invalid)?;
-        let (root,g,mut blobs)=open_blobs(dir,budget)?;
+        let (root,g,blobs)=open_blobs(dir,budget)?;
+        Self::from_blobs(root,g,blobs,max_records)
+    }
+    /// Anchored read-only snapshot. Unanchored tails are rejected, not exposed.
+    pub fn open_anchored(dir:&Path,provider:&dyn crate::hardened::GenerationAnchor,id:&[u8;32],budget:u64,max_records:usize)->std::io::Result<Self>{
+        let _gate=crate::leases::snapshot_gate(dir)?;
+        if crate::hardened::verify_under_gate(dir,provider,id)?!=crate::hardened::LocalState::Exact{return Err(crate::sweep::bad())}
+        let root=Root::decode(&std::fs::read(dir.join("root.current"))?).map_err(crate::sweep::err)?;
+        let (root,g,blobs)=open_blobs_generation(dir,root,budget).map_err(crate::sweep::err)?;
+        Self::from_blobs(root,g,blobs,max_records).map_err(crate::sweep::err)
+    }
+    fn from_blobs(root:Root,g:std::path::PathBuf,mut blobs:Vec<BlobReader<File>>,max_records:usize)->Result<Self>{
         let lease=crate::leases::GenerationLease::try_shared(&g).map_err(|_|Error::Invalid)?;
         let indices=scan_blobs(&mut blobs,max_records)?;
         let state=replay_graph(&g,max_records,true,|path,v|{

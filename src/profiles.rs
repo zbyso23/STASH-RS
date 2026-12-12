@@ -555,6 +555,15 @@ impl ProfileSnapshot {
         let _gate=crate::leases::snapshot_gate(dir)?;
         Self::open_under_writer_gate(dir,profile,dek,budget,max_records)
     }
+    /// Anchored read-only snapshot. Refuses unanchored tails until recovery is implemented.
+    pub fn open_anchored(dir:&Path,provider:&dyn crate::hardened::GenerationAnchor,id:&[u8;32],profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
+        let _gate=crate::leases::snapshot_gate(dir)?;
+        if max_records==0||max_records>1000000||crate::hardened::verify_under_gate(dir,provider,id)?!=crate::hardened::LocalState::Exact{return Err(bad())}
+        let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err)?;
+        let mut snap=Self::open_generation(dir,root,profile,dek,budget,max_records)?;
+        for o in snap.list(){snap.read_range(&o.path,0,o.length,io::sink())?;}
+        Ok(snap)
+    }
     // Caller holds the shared open gate or the exclusive mutation lock.
     fn open_under_writer_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
         if max_records == 0
