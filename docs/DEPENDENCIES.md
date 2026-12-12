@@ -9,5 +9,7 @@ Crates are vendored in `vendor/` (`.cargo/config.toml`) so `cargo --offline` bui
 |---|---|---|---|
 | `blake3` | 1.x (see Cargo.lock) | crates.io | P3: keyed BLAKE3 MACs authenticating kvtab scratch blocks (Go uses zeebo/blake3 keyed the same way); SIMD speed for archive-scale scratch I/O |
 | (transitive) `arrayvec`, `constant_time_eq`, `cfg-if`, `cpufeatures`, `cc`, `shlex`, `find-msvc-tools`, `libc`, `rustversion` | Cargo.lock | crates.io | dependencies of `blake3` (`cc` builds its assembly) |
+| `serde_json` | 1.x (see Cargo.lock) | crates.io | P5: health records (`health/prune-*.jsonl`) are Go `encoding/json` lines; parsing them (and Go's record fields with unknown extras) without a hand-written JSON parser |
+| (transitive) `serde`, `serde_core`, `serde_derive`, `syn`, `quote`, `proc-macro2`, `unicode-ident`, `itoa`, `memchr`, `zmij` | Cargo.lock | crates.io | dependencies of `serde_json` |
 | libcrypto (OpenSSL 3) | system | native, feature `crypto-system` | AES-256-GCM, HMAC/HKDF (existing) |
 | libzstd | system | native, feature `zstd-system` | Zstandard (existing) |

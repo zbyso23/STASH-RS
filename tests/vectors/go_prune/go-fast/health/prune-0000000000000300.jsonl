@@ -1,0 +1,11 @@
+{"stash_health":1,"event":"EMERGENCY_PRUNE","from_generation":0,"to_generation":768,"encrypted":false,"lost_extents":4,"lost_versions":4,"unrecoverable_groups":0,"rebuilt_groups":0,"regrouped_members":0}
+{"kind":"event","operator":"alice","reason":"disk died","time":"2026-12-05T07:36:38.631631101Z"}
+{"kind":"extent","path":"src/a.txt","file_ver":1,"blob":1,"hash":"006e566e894021c4a5c418364caae113b3e69469a500fcc8f7989ec4fba77910"}
+{"kind":"extent","path":"src/d/f2.bin","file_ver":3,"blob":1,"hash":"34ebbbcaacdc737e8332390c39c08d5a93945f59c18b92fbae6f0009ea145afc"}
+{"kind":"extent","path":"src/d/f6.bin","file_ver":7,"blob":1,"hash":"4128025e383660a3feeb2db36062affe69a6c78d0a1cd6eadf24908c0b733449"}
+{"kind":"extent","path":"src/d/f4.bin","file_ver":5,"blob":1,"hash":"c67d983b69c9c7f73a9a266f464bd83ef734897a95c75d24cd49a7a2723371c7"}
+{"kind":"object","path":"src/a.txt","file_ver":1,"status":"UNRECOVERABLE"}
+{"kind":"object","path":"src/d/f2.bin","file_ver":3,"status":"UNRECOVERABLE"}
+{"kind":"object","path":"src/d/f4.bin","file_ver":5,"status":"UNRECOVERABLE"}
+{"kind":"object","path":"src/d/f6.bin","file_ver":7,"status":"UNRECOVERABLE"}
+{"end":{"lines":10,"sha256":"cddbb2ac161e80141d48e5d66ba64c07d3109f6cc85f4652a05a41a052b7ef00"}}

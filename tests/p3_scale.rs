@@ -43,6 +43,7 @@ fn many_objects_under_a_small_budget() {
     assert_eq!(v, b"new");
     assert!(s.stat("p/00/000000").is_none());
     assert!(a.verify().unwrap().ok());
+    drop(s); // an open snapshot keeps its generation from GC (lease + reader pin)
     // compaction (fast path), raw recovery and salvage under the same small budget
     let (staged, removed) = a.compact(false).unwrap();
     let live = n - 1; // one deleted above; p/00/000037 was replaced

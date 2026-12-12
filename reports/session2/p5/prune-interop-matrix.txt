@@ -1,0 +1,38 @@
+ok:   NOKEY=1 BLOBS=2 | half :: lost: go=1 rs=1
+ok:   BLOBS=2 | half :: lost: go=1 rs=1
+ok:   NOKEY=1 BLOBS=2 | half -mode fixed -frame-size 16K :: lost: go=1 rs=1
+ok:   BLOBS=2 | half -compression zstd -hash blake3 :: lost: go=1 rs=1
+ok:   NOKEY=1 BLOBS=2 | half -profile fast :: lost: go=1 rs=1
+ok:   BLOBS=2 | half -profile secure :: lost: go=1 rs=1
+ok:   NOKEY=1 BLOBS=3 DB='01 02' | zero -parity xor -k 2 :: lost: go=7 rs=7
+ok:   NOKEY=1 BLOBS=3 DB='01 02' | zero -parity xor -k 2 -frame-size 16K :: lost: go=71 rs=71
+ok:   BLOBS=3 DB='01 02' | zero -parity xor -k 2 -frame-size 16K :: lost: go=71 rs=71
+ok:   BLOBS=3 DB='01 02' | zero -profile secure -parity xor -k 2 -frame-size 16K :: lost: go=71 rs=71
+ok:   NOKEY=1 BLOBS=3 DB='01 02' | zero -profile fast -parity xor -k 2 -frame-size 16K :: lost: go=62 rs=62
+ok:   NOKEY=1 BLOBS=4 DB='01 02 03' | zero -parity rs -k 2 -m 2 -frame-size 16K :: lost: go=76 rs=76
+ok:   BLOBS=4 DB='01 02 03' | zero -compression zstd -parity rs -k 2 -m 2 -frame-size 16K :: lost: go=67 rs=67
+ok:   NOKEY=1 BLOBS=4 DB='01 02 03' | zero -mode fixed -parity rs -k 2 -m 2 -frame-size 16K :: lost: go=79 rs=79
+ok:   BLOBS=4 DB='01 02 03' | zero -mode fixed -parity rs -k 3 -m 1 -frame-size 16K :: lost: go=86 rs=86
+FAIL: NOKEY=1 BLOBS=5 DB='01 03' | half -parity rs -k 3 -m 1 -frame-size 16K
+lost: go= rs=
+frames copied 173, rebuilt 0, regrouped 0; parity recomputed 0; small objects repacked 0
+removed generations [256]
+usage: stash-rs rm [flags] <archive> <path>...
+  delete objects
+-q	v65537	9
+usage: stash get [flags] <archive> <path>
+  write one object to stdout or -o
+  -acknowledge-allocator-rollback
+    	continue after a reviewed ErrAllocatorRollback (operator decision)
+  -adopt-unanchored
+    	keep manifest records written after the last anchor advance (operator decision)
+  -anchor string
+    	directory of the file Generation Anchor (HARDENED)
+  -key-file string
+    	archive key file (or $STASH_KEY, 64 hex digits)
+  -memory-mib int
+    	memory limit for archive-scale working state in MiB (default 1024, at least 128); what does not fit spills to disk
+  -o string
+    	output file (default stdout)
+ok:   BLOBS=3 DB='00 01' | zero -profile secure -parity xor -k 2 -frame-size 64K :: lost: go=16 rs=16
+PASS 16 FAIL 1

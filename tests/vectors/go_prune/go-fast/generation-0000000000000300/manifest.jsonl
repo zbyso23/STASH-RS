@@ -1,0 +1,3 @@
+{"seq":"1","op":"ADD","path":"src/d/f1.bin","file_ver":"2","loc":[[0,"d75473400f8e05f73c8ea471b495d9cd6460c7bd76161c8261d5ac193e640b9d","0","3000"]]}
+{"seq":"2","op":"ADD","path":"src/d/f3.bin","file_ver":"4","loc":[[0,"052134bfa7f9159c0e60bb8df238b413c2c90d97b7e857b8585c4415b021ec8b","0","9000"]]}
+{"seq":"3","op":"ADD","path":"src/d/f5.bin","file_ver":"6","loc":[[0,"2bb8516338076304f55be59b1d74991bc7eac6c641ac0f8f5e644233ae622d69","0","15000"]]}

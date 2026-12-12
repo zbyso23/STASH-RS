@@ -74,12 +74,17 @@ pub struct ProfileLayout { pub blob_count:u8, pub linked_manifest:bool }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct ProfileParity { pub scheme:u8, pub k:u8, pub m:u8 }
 impl Default for ProfileLayout { fn default()->Self { Self{blob_count:1,linked_manifest:false} } }
-fn err(_: Error) -> io::Error {
+#[track_caller]
+fn err(_e: Error) -> io::Error {
+    if std::env::var_os("STASH_RS_TRACE").is_some() {
+        eprintln!("stash-rs trace: {_e:?} at {}", std::panic::Location::caller());
+    }
     io::Error::new(
         io::ErrorKind::InvalidData,
         "invalid or unsupported STASH profile data",
     )
 }
+#[track_caller]
 fn bad() -> io::Error {
     err(Error::Invalid)
 }
@@ -1075,9 +1080,26 @@ impl Mutation {
         let mut f=File::open(g.join(format!("frames/blob-{b:02X}.stash")))?;let end=f.metadata()?.len();
         // bounded memory (P3): ordinals and offsets go through scratch tables
         let mut ords=crate::kvtab::Table::new(scratch_cfg(budget))?;let mut by_off=crate::kvtab::Table::new(scratch_cfg(budget))?;
+        // §2.1.3/§15.7: ordinals of THIS generation's namespace must be unique and
+        // below the reservation; byte-copied (and regrouped-then-copied) frames
+        // carry other namespaces, told apart by the nonce origin of encrypted frames
+        let mut nf=File::open(g.join(format!("frames/blob-{b:02X}.stash")))?;
+        // the nonce namespace (origin generation, origin blob) of a sealed frame: a
+        // rebuilt member may sit in another blob than the one its nonce names
+        let mut origin=|off:u64|->io::Result<u64>{let mut n=[0u8;5];nf.seek(SeekFrom::Start(off+16))?;nf.read_exact(&mut n)?;Ok(u64::from(u32::from_le_bytes(n[..4].try_into().unwrap()))<<8|u64::from(n[4]))};
+        let enc=h.encrypted();let gen=h.generation_id<<8|u64::from(b);
         index.for_each_sorted(|r|{
-            if r.frame_ordinal>=ba.reserved_through||ords.contains(&r.frame_ordinal.to_be_bytes())?{return Err(bad())}
-            ords.put(&r.frame_ordinal.to_be_bytes(),&[])?;by_off.put(&r.physical_offset.to_be_bytes(),&r.encode().map_err(err)?)
+            let key=r.frame_ordinal.to_be_bytes();
+            // PARITY frames carry no nonce (their shards are over sealed members):
+            // a copied one cannot be told from a native one, and reuse is harmless
+            if enc&&r.block_type==1{return by_off.put(&r.physical_offset.to_be_bytes(),&r.encode().map_err(err)?);}
+            let native=|o:&mut dyn FnMut(u64)->io::Result<u64>,off:u64|->io::Result<bool>{Ok(!enc||o(off)?==gen)};
+            if r.frame_ordinal>=ba.reserved_through&&native(&mut origin,r.physical_offset)?{return Err(bad())}
+            if let Some(prev)=ords.get(&key)?{
+                // a duplicate: fatal only within one nonce namespace
+                if enc{let p=u64::from_be_bytes(prev[..8].try_into().map_err(|_|bad())?);if origin(p)?==origin(r.physical_offset)?{return Err(bad())}}
+            }else{ords.put(&key,&r.physical_offset.to_be_bytes())?;}
+            by_off.put(&r.physical_offset.to_be_bytes(),&r.encode().map_err(err)?)
         })?;
         drop(ords);
         // the indexed frames must tile the blob exactly: a torn or damaged tail
@@ -1626,7 +1648,13 @@ fn repair_source(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records
     let replay=profile_json::replay_profile_graph(&g,&h,&mut chain,&keys,budget,max_records).map_err(err)?;
     Ok(RepairSource{_lease:lease,h,objects:replay.objects})
 }
-struct RepairPlan{snap:RepairSource,readers:Vec<(u8,crate::core::BlobReader<File>)>,frames:Vec<crate::sweep::PlannedFrame>,groups:BTreeSet<u32>,rebuilt:usize,recomputed:usize,new_ordinals:BTreeMap<u8,u64>}
+struct RepairPlan{snap:RepairSource,readers:Vec<(u8,crate::core::BlobReader<File>)>,frames:Vec<crate::sweep::PlannedFrame>,groups:BTreeSet<u32>,rebuilt:usize,recomputed:usize,new_ordinals:BTreeMap<u8,u64>,
+    /// P5 Emergency Pruning: committed extents nothing could provide, the
+    /// versions holding them, parity impact, and surviving live members of
+    /// UNRECOVERABLE groups to regroup (after the destination is reserved)
+    lost:Vec<LostLoc>,lost_versions:BTreeSet<(String,u64)>,impacts:Vec<GroupImpact>,regroup:Vec<(u32,u8,u64)>}
+#[derive(Debug,Clone)]pub(crate) struct LostLoc{pub path:String,pub ver:u64,pub off:u64,pub blob:u8,pub hash:[u8;32]}
+#[derive(Debug,Clone)]pub(crate) struct GroupImpact{pub id:u32,pub k:usize,pub m:usize,pub present:usize,pub unrecoverable:bool,pub regrouped:usize,pub held_live:bool}
 /// Mark for a compaction that repairs damage (§7.3, §7.3.1, §13.7): frames are
 /// found by a raw scan (resynchronizing past damage) instead of trusting the
 /// index; a committed extent whose frame is lost or damaged is rebuilt from its
@@ -1634,7 +1662,7 @@ struct RepairPlan{snap:RepairSource,readers:Vec<(u8,crate::core::BlobReader<File
 /// group is copied whole, lost PARITY members are recomputed with fresh
 /// ordinals. An extent that can be neither found nor rebuilt fails the
 /// compaction (the generation is GC-blocked, §13.8); nothing is changed.
-fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<RepairPlan>{
+fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,prune:bool)->io::Result<RepairPlan>{
     use crate::{core::BlobReader,sweep::{FrameSrc,PlannedFrame}};
     let snap=repair_source(dir,profile,dek,budget,max_records)?;
     let h=snap.h.clone();let keys=derive_keys(dek,&h.archive_id);
@@ -1669,6 +1697,7 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
         };
         match pick{Some(o)=>{chosen.insert((*b,o));}None=>{lost.insert((*b,*hash));}}
     }}
+    let had_lost=!lost.is_empty();
     let mut live_groups:BTreeSet<u32>=chosen.iter().filter_map(|k|member_of.get(k).map(|v|v.0)).collect();
     // rebuild lost DATA/PACKED members of usable groups
     let scratch=std::env::temp_dir();
@@ -1693,6 +1722,7 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
     }
     // live groups, whole
     let blob_count=h.blob_count;
+    let mut unrecoverable_groups=BTreeSet::<u32>::new();let mut regroup=Vec::new();let mut impacts=Vec::new();
     for id in &live_groups{
         let g=disc.groups.get(id).ok_or_else(bad)?;let (k,m,q)=(g.k,g.m,g.quanta);
         let rebuilt_here=rebuilt_by_group.remove(id).unwrap_or_default();
@@ -1713,9 +1743,21 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
                 data_bytes[i]=Some(bytes.clone());rebuilt+=1;
                 frames.push(PlannedFrame{dest_blob:dest,src:FrameSrc::Bytes(bytes.clone()),record:IndexRecord{frame_hash:t.hash_payload,physical_offset:0,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal}});
             }else{
-                return Err(io::Error::new(io::ErrorKind::InvalidData,format!("parity group {id} lost a DATA member that cannot be rebuilt; the generation is GC-blocked (SPEC §13.8)")));
+                // UNRECOVERABLE group (§13.9): its lost data extents stay in `lost`;
+                // surviving live members are regrouped after the reservation
+                unrecoverable_groups.insert(*id);break;
             }
         }
+        if unrecoverable_groups.contains(id){
+            frames.retain(|p|!matches!(p.src,crate::sweep::FrameSrc::Source{..})||!g.members.iter().flatten().any(|m|matches!(p.src,crate::sweep::FrameSrc::Source{blob,offset} if blob==m.blob&&offset==m.offset)));
+            let mut regrouped=0;
+            for (i,mem) in g.members.iter().enumerate().take(k){if let Some(loc)=mem{if chosen.contains(&(loc.blob,loc.offset)){regroup.push((*id,loc.blob,loc.offset));regrouped+=1;}let _=i;}}
+            impacts.push(GroupImpact{id:*id,k,m,present:g.members.iter().flatten().count(),unrecoverable:true,regrouped,held_live:true});
+            continue;
+        }
+        // DEGRADED (Go noteGroup): data rebuilt or parity missing; `present` counts
+        // the members after the rebuild (lost parity is recomputed, not rebuilt)
+        if g.members.iter().any(|x|x.is_none()){impacts.push(GroupImpact{id:*id,k,m,present:k+g.members[k..].iter().flatten().count(),unrecoverable:false,regrouped:0,held_live:true});}
         let missing_parity:Vec<usize>=(k..k+m).filter(|i|g.members[*i].is_none()).collect();
         for i in k..k+m{if let Some(loc)=&g.members[i]{let rec=disc.scans.iter().find(|(x,_)|*x==loc.blob).and_then(|(_,s)|s.frames.iter().find(|f|f.record.physical_offset==loc.offset)).ok_or_else(bad)?.record.clone();frames.push(PlannedFrame{dest_blob:loc.blob,src:FrameSrc::Source{blob:loc.blob,offset:loc.offset},record:rec});}}
         if !missing_parity.is_empty(){
@@ -1733,46 +1775,187 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
                 frames.push(PlannedFrame{dest_blob:dests[j],src:FrameSrc::Bytes(f),record:IndexRecord{frame_hash:t.hash_payload,physical_offset:0,frame_quanta:t.frame_quanta,block_type:1,frame_ordinal:t.frame_ordinal}});}
         }
     }
+    // with wanted extents missing, Go visits every incomplete group (held live
+    // or not) and notes its impact
+    if prune&&had_lost{
+        for g in disc.groups.values(){
+            if g.conflict||live_groups.contains(&g.id)||g.members.iter().all(|x|x.is_some()){continue;}
+            let rb=rebuilt_by_group.get(&g.id);
+            let data_lost=(0..g.k).any(|i|g.members[i].is_none()&&!rb.is_some_and(|r|r.iter().any(|(x,_,_)|*x==i)));
+            let present=if data_lost{g.members.iter().flatten().count()}else{g.k+g.members[g.k..].iter().flatten().count()};
+            impacts.push(GroupImpact{id:g.id,k:g.k,m:g.m,present,unrecoverable:data_lost,regrouped:0,held_live:false});
+        }
+    }
+    // every committed extent nothing could provide (counted per manifest location, like Go)
+    let mut lost_locs=Vec::new();let mut lost_versions=BTreeSet::new();
     if !lost.is_empty(){
-        return Err(io::Error::new(io::ErrorKind::InvalidData,format!("{} committed extents cannot be found or rebuilt; the generation is GC-blocked (SPEC §13.8)",lost.len())));
+        for o in snap.objects.iter()?{let (path,ver,locs)=o?;for (b,hash,off,_) in &locs{if lost.contains(&(*b,*hash)){lost_locs.push(LostLoc{path:path.clone(),ver,off:*off,blob:*b,hash:*hash});lost_versions.insert((path.clone(),ver));}}}
+    }
+    if !lost_locs.is_empty()&&!prune{
+        let e=&lost_locs[0];
+        return Err(io::Error::new(io::ErrorKind::InvalidData,format!("committed data missing or damaged: {} committed extents cannot be found or rebuilt, e.g. {} v{} at {} (blob {:02X}); the generation is GC-blocked (§13.8)",lost_locs.len(),e.path,e.ver,e.off,e.blob)));
     }
     // destination order: per blob, source frames by offset, then reconstructed ones
     frames.sort_by_key(|p|(p.dest_blob,match &p.src{crate::sweep::FrameSrc::Source{offset,..}=>(0u8,*offset),crate::sweep::FrameSrc::Bytes(_)=>(1,p.record.frame_ordinal)}));
     let groups=disc.groups.keys().copied().collect();
-    Ok(RepairPlan{snap,readers,frames,groups,rebuilt,recomputed,new_ordinals:next_ord})
+    Ok(RepairPlan{snap,readers,frames,groups,rebuilt,recomputed,new_ordinals:next_ord,lost:lost_locs,lost_versions,impacts,regroup})
 }
-fn stage_profile_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{stage_profile_release(dir,profile,dek,budget,max_records,&mut |_|Ok(()))}
-fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,release:&mut dyn FnMut(&Path)->io::Result<()>)->io::Result<crate::sweep::StagedGeneration>{
+fn stage_profile_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{stage_profile_release(dir,profile,dek,budget,max_records,&mut |_|Ok(()),None,&mut None)}
+/// Operator authorization of an Emergency Pruning (§13.9; Go `EmergencyPrune`):
+/// `expect` must equal the number of extents the GC-blocked compaction
+/// reported, so a different outcome (a resource that came back, or more
+/// damage) refuses the prune.
+#[derive(Debug,Clone)]
+pub struct PruneAuth{pub operator:String,pub reason:String,pub expect:u64,pub time:Option<String>}
+fn prune_refused(m:String)->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,format!("emergency prune refused: {m}"))}
+/// Compaction that may give up what cannot be found or rebuilt (Emergency
+/// Pruning). Returns the staged-and-switched generation and the prune report.
+pub fn compact_profile_prune(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,prune:Option<&PruneAuth>)->io::Result<(crate::sweep::StagedGeneration,Option<crate::health::PruneReport>)>{
+    if let Some(p)=prune{
+        if p.operator.trim().is_empty()||p.reason.trim().is_empty(){return Err(prune_refused("an operator and a reason are required (§13.9)".into()))}
+        if p.operator.len()>crate::health::MAX_PRUNE_TEXT||p.reason.len()>crate::health::MAX_PRUNE_TEXT{return Err(prune_refused(format!("operator and reason are limited to {} bytes",crate::health::MAX_PRUNE_TEXT)))}
+        if p.expect==0{return Err(prune_refused("the number of lost extents to give up must be confirmed".into()))}
+    }
+    let _gate=crate::sweep::gate(dir)?;
+    let mut report=None;
+    let staged=stage_profile_release(dir,profile,dek,budget,max_records,&mut |_|Ok(()),prune,&mut report)?;
+    crate::sweep::publish(dir,&staged,|_|Ok(()))?;
+    // the switch happened: the prepared record becomes committed
+    crate::health::settle(dir,staged.generation_id)?;
+    Ok((staged,report))
+}
+#[allow(clippy::too_many_arguments)]
+fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,release:&mut dyn FnMut(&Path)->io::Result<()>,prune:Option<&PruneAuth>,report_out:&mut Option<crate::health::PruneReport>)->io::Result<crate::sweep::StagedGeneration>{
     use crate::sweep as s;
     // P3d: the fast path for a healthy generation, the repairing Mark otherwise
     let fast=profile_mark_fast(dir,profile,dek,budget,max_records)?;
-    let repair=if fast.is_none(){Some(profile_mark_repairing(dir,profile,dek,budget,max_records)?)}else{None};
+    let mut repair=if fast.is_none(){Some(profile_mark_repairing(dir,profile,dek,budget,max_records,prune.is_some())?)}else{None};
+    let lost_n=repair.as_ref().map_or(0,|r|r.lost.len() as u64);
+    if let Some(p)=prune{if p.expect!=lost_n{return Err(prune_refused(format!("{lost_n} committed extents are lost now, the operator confirmed {}: the losses differ (a resource came back, or more damage); nothing was changed",p.expect)))}}
     let (h,objects)=match(&fast,&repair){(Some(f),_)=>(f.snap.h.clone(),&f.snap.objects),(None,Some(r))=>(r.snap.h.clone(),&r.snap.objects),_=>return Err(bad())};
     let source=dir.join(format!("generation-{:016X}",h.generation_id));let keys=derive_keys(dek,&h.archive_id);
     let mut lines=0usize;for o in objects.iter()?{let (_,_,ls)=o?;lines=lines.checked_add(s::lines(ls.len())).ok_or_else(bad)?;}if lines>max_records{return Err(bad())}
     let (dest,g)=s::reserve(dir,&h)?;s::write_alloc(&g,&dest,2,0,lines as u64+1)?;
+    // P5: surviving live members of UNRECOVERABLE groups get new frames, ordinals,
+    // groups and (encrypted) fresh destination nonces (§13.7.1)
+    let mut rewrites=BTreeMap::<(String,u64,u64),(u8,[u8;32])>::new();let mut next_gid=None;
+    if let Some(r)=repair.as_mut(){
+        if !r.regroup.is_empty(){
+            let mut next_ord=r.new_ordinals.clone();
+            let gid0=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?.reserved_through;
+            let (frames,rw,gid)=regroup_members(&h,&dest,&keys,&mut r.readers,&r.regroup,&mut next_ord,&source,gid0,budget)?;
+            r.frames.extend(frames);rewrites=rw;r.new_ordinals=next_ord;next_gid=Some(gid);
+        }
+    }
     for b in 0..h.blob_count{
         let a=s::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),&h,3,b)?;
         let limit=match(&fast,&repair){(Some(f),_)=>{if f.ord_max.get(&b).copied().unwrap_or(0)>a.reserved_through{return Err(bad())}a.reserved_through}(None,Some(r))=>{let limit=a.reserved_through.max(r.new_ordinals.get(&b).copied().unwrap_or(0));if r.frames.iter().any(|f|f.dest_blob==b&&f.record.frame_ordinal>=limit){return Err(bad())}limit}_=>unreachable!()};
         s::write_alloc(&g,&dest,3,b,limit)?;
     }
-    if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;let gmax=match(&fast,&repair){(Some(f),_)=>f.groups_max,(None,Some(r))=>r.groups.iter().map(|g|u64::from(*g)).max().unwrap_or(0),_=>0};if gmax>=a.reserved_through{return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through)?;}
+    if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;let gmax=match(&fast,&repair){(Some(f),_)=>f.groups_max,(None,Some(r))=>r.groups.iter().map(|g|u64::from(*g)).max().unwrap_or(0),_=>0};if gmax>=a.reserved_through{return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through.max(next_gid.unwrap_or(0)))?;}
     s::sync(&g.join("alloc"))?;s::sync(&g)?;
     release(&g)?;
     let (bytes,copied,rebuilt,recomputed)=match repair{
         None=>{let f=fast.as_ref().unwrap();(copy_fast(&dest,&g,&source,&f.plan,budget)?,f.frames,0,0)}
         Some(r)=>{let RepairPlan{readers:mut blobs,frames,rebuilt,recomputed,..}=r;let n=frames.len();(s::copy_frames_planned(&dest,&g,&mut blobs,&frames,budget as u64,|h,b|crate::profile_recovery::verify_member(h,Some(&keys),b,budget))?,n-rebuilt-recomputed,rebuilt,recomputed)}
     };
-    let objects=match &fast{Some(f)=>&f.snap.objects,None=>return stage_finish_repair(dir,profile,dek,budget,max_records,&h,&dest,&g,&keys,bytes,copied,rebuilt,recomputed)};
-    write_manifest_and_check(dir,profile,dek,budget,max_records,&h,&dest,&g,&keys,objects)?;
-    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:copied,copied_bytes:bytes,rebuilt_frames:rebuilt,recomputed_parity:recomputed})
+    let hk=if h.encrypted(){Some(crate::health::HealthKeys::derive(dek,&h.archive_id)?)}else{None};
+    let staged=s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:copied,copied_bytes:bytes,rebuilt_frames:rebuilt,recomputed_parity:recomputed};
+    let Some(f)=&fast else{
+        let mut out=None;
+        let st=stage_finish_repair(dir,profile,dek,budget,max_records,&h,&dest,&g,&keys,staged,prune,&rewrites,hk.as_ref(),&mut out)?;
+        *report_out=out;return Ok(st);
+    };
+    write_manifest_and_check(dir,profile,dek,budget,max_records,&h,&dest,&g,&keys,&f.snap.objects)?;
+    fold_markers(dir,h.generation_id,dest.generation_id,hk.as_ref(),&BTreeSet::new(),budget)?;
+    Ok(staged)
 }
 #[allow(clippy::too_many_arguments)]
-fn stage_finish_repair(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,h:&Header,dest:&Header,g:&Path,keys:&crate::crypto::Keys,bytes:u64,copied:usize,rebuilt:usize,recomputed:usize)->io::Result<crate::sweep::StagedGeneration>{
-    // the repairing Mark's manifest source (opened again: the plan was consumed)
-    let src=repair_source(dir,profile,dek,budget,max_records)?;
-    write_manifest_and_check(dir,profile,dek,budget,max_records,h,dest,g,keys,&src.objects)?;
-    Ok(crate::sweep::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:copied,copied_bytes:bytes,rebuilt_frames:rebuilt,recomputed_parity:recomputed})
+fn stage_finish_repair(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,h:&Header,dest:&Header,g:&Path,keys:&crate::crypto::Keys,staged:crate::sweep::StagedGeneration,prune:Option<&PruneAuth>,rewrites:&BTreeMap<(String,u64,u64),(u8,[u8;32])>,hk:Option<&crate::health::HealthKeys>,report_out:&mut Option<crate::health::PruneReport>)->io::Result<crate::sweep::StagedGeneration>{
+    // the repairing Mark again (read-only) for its losses and parity impact
+    let plan=profile_mark_repairing(dir,profile,dek,budget,max_records,prune.is_some())?;
+    let src=&plan.snap.objects;
+    if plan.lost_versions.is_empty()&&rewrites.is_empty(){
+        write_manifest_and_check(dir,profile,dek,budget,max_records,h,dest,g,keys,src)?;
+    }else{
+        // destination live state: lost versions left out, regrouped extents relocated
+        let mut d=profile_json::ObjectMap::new(budget)?;
+        for o in src.iter()?{let (p,v,mut ls)=o?;if plan.lost_versions.contains(&(p.clone(),v)){continue;}for l in ls.iter_mut(){if let Some((b,hh))=rewrites.get(&(p.clone(),v,l.2)){l.0=*b;l.1=*hh;}}d.insert(&p,v,&ls)?;}
+        write_manifest_and_check(dir,profile,dek,budget,max_records,h,dest,g,keys,&d)?;
+    }
+    if let Some(p)=prune{
+        let unavailable:Vec<u8>=(0..h.blob_count).filter(|b|!plan.readers.iter().any(|(x,_)|x==b)).collect();
+        let r=crate::health::PruneReport{record:crate::health::prune_name(dest.generation_id,false),lost_extents:plan.lost.len() as u64,lost_versions:plan.lost_versions.len() as u64,superseded_versions:0,
+            unrecoverable_groups:plan.impacts.iter().filter(|i|i.unrecoverable).count() as u64,rebuilt_groups:plan.impacts.iter().filter(|i|!i.unrecoverable).count() as u64,regrouped_members:plan.impacts.iter().map(|i|i.regrouped as u64).sum(),unavailable_blobs:unavailable};
+        let mut lost=plan.lost.clone();lost.sort_by(|a,b|(a.blob,a.hash,a.path.as_bytes(),a.ver,a.off).cmp(&(b.blob,b.hash,b.path.as_bytes(),b.ver,b.off)));
+        let mut impacts=plan.impacts.clone();impacts.sort_by_key(|i|i.id);
+        let mut details=lost.iter().map(|l|Ok(crate::health::PruneDetail{kind:"extent".into(),path:l.path.clone(),file_ver:l.ver,offset:l.off,blob:l.blob,hash:hex(&l.hash),..Default::default()}))
+            .chain(plan.lost_versions.iter().map(|(p,v)|Ok(crate::health::PruneDetail{kind:"object".into(),path:p.clone(),file_ver:*v,status:"UNRECOVERABLE".into(),..Default::default()})))
+            .chain(impacts.iter().map(|i|Ok(if i.unrecoverable{crate::health::PruneDetail{kind:"group".into(),group_id:i.id,k:i.k as u64,m:i.m as u64,present:i.present as u64,held_live:i.held_live,status:"UNRECOVERABLE".into(),regrouped:i.regrouped as u64,dest:"REGROUPED".into(),..Default::default()}}else{crate::health::PruneDetail{kind:"group".into(),group_id:i.id,k:i.k as u64,m:i.m as u64,present:i.present as u64,held_live:i.held_live,status:"DEGRADED".into(),dest:"REBUILT".into(),..Default::default()}})));
+        let time=p.time.clone().unwrap_or_else(crate::health::now_rfc3339);
+        crate::health::write_prepared(dir,&h.archive_id,hk,h.generation_id,dest.generation_id,&r,&p.operator,&p.reason,&time,&mut details)?;
+        *report_out=Some(r);
+    }
+    fold_markers(dir,h.generation_id,dest.generation_id,hk,&plan.lost_versions,budget)?;
+    Ok(staged)
+}
+/// The destination's UNRECOVERABLE marker index (Go `foldLost`): the source's
+/// standing markers (acknowledged ones dropped) and the versions this prune gave
+/// up. Once a source has an index, the destination has one too.
+fn fold_markers(dir:&Path,from:u64,to:u64,hk:Option<&crate::health::HealthKeys>,lost:&BTreeSet<(String,u64)>,budget:usize)->io::Result<()>{
+    let src=crate::health::Markers::open(dir,from,false)?;
+    if !src.has_index()&&lost.is_empty(){return Ok(());}
+    let mut t=crate::kvtab::Table::new(scratch_cfg(budget))?;
+    src.each(|d,ver,g|{let mut v=ver.to_le_bytes().to_vec();v.extend_from_slice(&g.to_le_bytes());t.put(&d,&v)})?;
+    for (p,v) in lost{let mut val=v.to_le_bytes().to_vec();val.extend_from_slice(&to.to_le_bytes());t.put(&crate::health::path_digest(hk,p),&val)?;}
+    let n=t.count()?;
+    let mut it=t.iter(&[])?.map(|r|r.map(|(k,v)|(<[u8;32]>::try_from(&k[..]).unwrap(),u64::from_le_bytes(v[..8].try_into().unwrap()),u64::from_le_bytes(v[8..16].try_into().unwrap()))));
+    crate::health::write_index(dir,to,n,&mut it)
+}
+/// Regroup surviving live members (§13.7.1, Go `addRegroup`): batches of
+/// parity_k members of equal frame size form new groups with fresh ordinals
+/// (and, encrypted, fresh nonces); the compressed bytes are kept.
+#[allow(clippy::too_many_arguments)]
+fn regroup_members(h:&Header,dest:&Header,keys:&crate::crypto::Keys,readers:&mut [(u8,crate::core::BlobReader<File>)],members:&[(u32,u8,u64)],next_ord:&mut BTreeMap<u8,u64>,source:&Path,gid0:u64,budget:usize)->io::Result<(Vec<crate::sweep::PlannedFrame>,BTreeMap<(String,u64,u64),(u8,[u8;32])>,u64)>{
+    use crate::profile_recovery::RegroupMember;
+    let frame_budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
+    // by frame_quanta (ascending, like Go's final flush): members and their entries
+    let mut by_q=BTreeMap::<u32,Vec<(RegroupMember,Vec<(String,u64,u64)>)>>::new();
+    for (_,b,off) in members{
+        let raw=readers.iter_mut().find(|(x,_)|x==b).ok_or_else(bad)?.1.read_raw_at_bounded(*off,h.max_frame_size()).map_err(err)?;
+        let (t,plain,body,entries)=if h.encrypted(){
+            let o=open_frame(h,keys,&raw,frame_budget).map_err(err)?;let body=crate::crypto::SecretBytes::new(o.metadata);
+            let e:Vec<_>=decode_entries(&body).map_err(err)?.iter().map(|e|(e.path.to_string(),e.file_ver,e.offset)).collect();
+            (o.trailer,crate::crypto::SecretBytes::new(o.payload),body,e)
+        }else{
+            let tail=decode_frame_tail(&raw).map_err(err)?;let pf=parse_plain_frame(&raw,h).map_err(err)?;
+            let e:Vec<_>=pf.entries.iter().map(|e|(e.path.to_string(),e.file_ver,e.offset)).collect();
+            (pf.trailer,crate::crypto::SecretBytes::new(pf.payload.to_vec()),crate::crypto::SecretBytes::new(tail.body[..tail.body.len()-4].to_vec()),e)
+        };
+        let q=t.frame_quanta;
+        by_q.entry(q).or_default().push((RegroupMember{trailer:t,plain,body,ordinal:0},entries));
+    }
+    let (k,m)=(h.parity_k as usize,h.parity_m as usize);let blobs=h.blob_count as usize;
+    let mut out=Vec::new();let mut rw=BTreeMap::new();let mut gid=gid0;
+    for (q,items) in by_q{
+        let mut items=items;
+        while !items.is_empty(){
+            let rest=items.split_off(items.len().min(k));
+            let mut chunk=std::mem::replace(&mut items,rest);
+            let mut ord=Vec::new();
+            for j in 0..chunk.len()+m{let b=(j%blobs) as u8;let start=match next_ord.get(&b){Some(v)=>*v,None=>crate::sweep::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),h,3,b)?.reserved_through};ord.push(start);next_ord.insert(b,start+1);}
+            for (i,c) in chunk.iter_mut().enumerate(){c.0.ordinal=ord[i];}
+            let data:Vec<RegroupMember>=chunk.iter().map(|c|RegroupMember{trailer:c.0.trailer.clone(),plain:crate::crypto::SecretBytes::new(c.0.plain.to_vec()),body:crate::crypto::SecretBytes::new(c.0.body.to_vec()),ordinal:c.0.ordinal}).collect();
+            let built=crate::profile_recovery::build_regroup(dest,Some(keys),u32::try_from(gid).map_err(|_|bad())?,q,&data,&ord[chunk.len()..],frame_budget).map_err(err)?;
+            for (j,(f,&b)) in built.frames.iter().zip(&built.blobs).enumerate(){
+                let t=decode_frame_tail(f).map_err(err)?.trailer;
+                if let Some(c)=chunk.get(j){for e in &c.1{let off=if t.block_type==2{0}else{e.2};rw.insert((e.0.clone(),e.1,off),(b,t.hash_payload));}}
+                out.push(crate::sweep::PlannedFrame{dest_blob:b,src:crate::sweep::FrameSrc::Bytes(f.clone()),record:IndexRecord{frame_hash:t.hash_payload,physical_offset:0,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal}});
+            }
+            gid+=1;
+        }
+    }
+    Ok((out,rw,gid))
 }
 /// Destination manifest (same live state, compacted records), then an
 /// independent open of the destination: manifest graph, index structure and the
@@ -1798,7 +1981,7 @@ pub fn compact_profile_observed(dir:&Path,profile:Profile,dek:&[u8;32],budget:us
 }
 
 /// Optimistic concurrent copy with exclusive rebuild fallback.
-pub fn compact_profile_online(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,during:impl FnMut()->io::Result<()>)->io::Result<crate::sweep::OnlineCompaction>{crate::sweep::online(dir,budget,max_records,during,|release|stage_profile_release(dir,profile,dek,budget,max_records,release))}
+pub fn compact_profile_online(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,during:impl FnMut()->io::Result<()>)->io::Result<crate::sweep::OnlineCompaction>{crate::sweep::online(dir,budget,max_records,during,|release|stage_profile_release(dir,profile,dek,budget,max_records,release,None,&mut None))}
 /// Explicit GC, requiring successful profile-specific active Mark validation.
 pub fn collect_profile_generation(dir:&Path,profile:Profile,dek:&[u8;32],id:u64,budget:usize,max_records:usize)->io::Result<crate::sweep::GcOutcome>{crate::sweep::collect(dir,id,|old,old_h|{
     let (snap,_,_,_)=profile_mark_under_gate(dir,profile,dek,budget,max_records)?;
@@ -1808,5 +1991,15 @@ pub fn collect_profile_generation(dir:&Path,profile:Profile,dek:&[u8;32],id:u64,
     let current=profile_json::replay_profile_graph(&g,h,&mut chain,&keys,budget,max_records).map_err(err)?;
     let mut chain=ManifestChain::new(&h.archive_id,old_h.generation_id,"manifest.jsonl").map_err(err)?;
     let prior=profile_json::replay_profile_graph(old,old_h,&mut chain,&keys,budget,max_records).map_err(err)?;
-    for o in prior.objects.iter()?{let (path,ver,locs)=o?;if current.applied_max.get(&path)?.is_none_or(|n|n<ver){return Err(bad())}if let Some(now)=current.objects.get(&path)?{if now.0==ver&&now.1!=locs{return Err(bad())}}}Ok(())
+    // versions a committed Emergency Pruning after this generation gave up
+    // (§13.9) are retired by its record, not by the current manifest
+    let mut given_up=crate::kvtab::Table::new(scratch_cfg(budget))?;
+    let hk=if h.encrypted(){Some(crate::health::HealthKeys::derive(dek,&h.archive_id)?)}else{None};
+    let (recs,_)=crate::health::records(dir,&h.archive_id,hk.as_ref(),h.encrypted())?;
+    for r in recs.iter().filter(|r|r.committed&&r.from>=old_h.generation_id&&r.to<=h.generation_id){
+        crate::health::details(dir,r,&h.archive_id,hk.as_ref(),|d|{if d.kind=="object"{let mut k=d.path.into_bytes();k.push(0);k.extend_from_slice(&d.file_ver.to_be_bytes());given_up.put(&k,&[])?;}Ok(())})?;
+    }
+    for o in prior.objects.iter()?{let (path,ver,locs)=o?;
+        if current.applied_max.get(&path)?.is_none_or(|n|n<ver){let mut k=path.as_bytes().to_vec();k.push(0);k.extend_from_slice(&ver.to_be_bytes());if given_up.contains(&k)?{continue;}return Err(bad())}
+        if let Some(now)=current.objects.get(&path)?{if now.0==ver&&now.1!=locs{return Err(bad())}}}Ok(())
 })}

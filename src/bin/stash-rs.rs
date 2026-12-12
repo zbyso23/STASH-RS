@@ -5,7 +5,7 @@
 use stash_rs::{
     archive::{self, Archive, CreateOptions, Limits},
     rescue::{self, RecoverOptions},
-    profiles::{Codecs, Profile, ProfileParity},
+    profiles::{Codecs, Profile, ProfileParity, PruneAuth},
 };
 use std::{
     collections::BTreeMap,
@@ -64,11 +64,17 @@ fn commands() -> Vec<Cmd> {
         ], run: cmd_put },
         Cmd { name: "get", args: "<archive> <path>", help: "write one object to stdout or -o", min: 2, max: Some(2), flags: &[("o", false, "output file (default stdout)")], run: cmd_get },
         Cmd { name: "export", args: "<archive> <dir>", help: "write every live object (under -prefix) into a directory", min: 2, max: Some(2), flags: &[("prefix", false, "export only paths with this prefix")], run: cmd_export },
-        Cmd { name: "ls", args: "<archive> [prefix]", help: "list live objects", min: 1, max: Some(2), flags: &[("l", true, "show size and version")], run: cmd_ls },
+        Cmd { name: "ls", args: "<archive> [prefix]", help: "list live objects", min: 1, max: Some(2), flags: &[("l", true, "show size and version"), ("pruned", true, "list the UNRECOVERABLE paths an emergency prune gave up instead")], run: cmd_ls },
         Cmd { name: "stat", args: "<archive> <path>...", help: "show object versions", min: 2, max: None, flags: &[], run: cmd_stat },
         Cmd { name: "rm", args: "<archive> <path>...", help: "delete objects", min: 2, max: None, flags: &[], run: cmd_rm },
         Cmd { name: "verify", args: "<archive>", help: "read and check everything (exit 3 on damage)", min: 1, max: Some(1), flags: &[], run: cmd_verify },
-        Cmd { name: "compact", args: "<archive>", help: "copy live data into a new generation", min: 1, max: Some(1), flags: &[("keep-old", true, "keep the previous generation (stash-rs gc removes it)")], run: cmd_compact },
+        Cmd { name: "compact", args: "<archive>", help: "copy live data into a new generation", min: 1, max: Some(1), flags: &[
+            ("keep-old", true, "keep the previous generation (stash-rs gc removes it)"),
+            ("emergency-prune", false, "give up the N extents a GC-blocked compaction reported (data loss; needs -operator and -reason)"),
+            ("operator", false, "operator name recorded with an emergency prune"),
+            ("reason", false, "why the lost data is gone for good (recorded)"),
+        ], run: cmd_compact },
+        Cmd { name: "health", args: "<archive>", help: "show emergency prunes and UNRECOVERABLE data", min: 1, max: Some(1), flags: &[("v", true, "list the lost extents, versions and parity groups")], run: cmd_health },
         Cmd { name: "gc", args: "<archive>", help: "remove unused old generations", min: 1, max: Some(1), flags: &[], run: cmd_gc },
         Cmd { name: "recover", args: "<archive>", help: "raw recovery scan from the blob files (read-only; exit 3 on damage)", min: 1, max: Some(1), flags: RECOVER_FLAGS, run: cmd_recover },
         Cmd { name: "salvage", args: "<archive> <new-archive>", help: "recover the current versions into a new archive", min: 2, max: Some(2), flags: RECOVER_FLAGS, run: cmd_salvage },
@@ -127,42 +133,63 @@ fn parse(c: &Cmd, args: &[String]) -> Result<(Flags, Vec<String>), Failure> {
         known.extend(COMMON.iter().map(|f| (f.0, f.1)));
     }
     let mut flags = Flags::default();
+    // Go flag.Parse over `args`: flags until "--" (consumed), "-" or a positional;
+    // returns the index of the first unparsed argument
+    let mut parse_flags = |args: &[String], mut i: usize| -> Result<usize, Failure> {
+        while i < args.len() {
+            let a = &args[i];
+            if a == "--" {
+                return Ok(i + 1);
+            }
+            if !a.starts_with('-') || a == "-" {
+                break;
+            }
+            let body = a.strip_prefix("--").unwrap_or(&a[1..]);
+            if body == "h" || body == "help" {
+                return Err(Failure::Usage(String::new()));
+            }
+            let (name, inline) = match body.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (body, None),
+            };
+            let Some(&is_bool) = known.get(name) else {
+                return Err(Failure::Usage(format!("flag provided but not defined: -{name}")));
+            };
+            let v = if is_bool {
+                inline.unwrap_or_else(|| "true".into())
+            } else if let Some(v) = inline {
+                v
+            } else {
+                i += 1;
+                args.get(i).cloned().ok_or_else(|| Failure::Usage(format!("flag needs an argument: -{name}")))?
+            };
+            if is_bool && v != "true" && v != "false" {
+                return Err(Failure::Usage(format!("invalid boolean value {v:?} for -{name}")));
+            }
+            flags.0.insert(name.to_string(), v);
+            i += 1;
+        }
+        Ok(i)
+    };
+    // Go parseInterspersed: flags may follow positional arguments
+    let mut rest = Vec::new();
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--" {
-            i += 1;
+    loop {
+        i = parse_flags(args, i)?;
+        if i >= args.len() {
             break;
         }
-        if !a.starts_with('-') || a == "-" {
+        if args[i] == "--" {
+            rest.extend_from_slice(&args[i + 1..]);
             break;
         }
-        let body = a.trim_start_matches('-');
-        if body == "h" || body == "help" {
-            return Err(Failure::Usage(String::new()));
-        }
-        let (name, inline) = match body.split_once('=') {
-            Some((n, v)) => (n, Some(v.to_string())),
-            None => (body, None),
-        };
-        let Some(&is_bool) = known.get(name) else {
-            return Err(Failure::Usage(format!("flag provided but not defined: -{name}")));
-        };
-        let v = if is_bool {
-            inline.unwrap_or_else(|| "true".into())
-        } else if let Some(v) = inline {
-            v
-        } else {
-            i += 1;
-            args.get(i).cloned().ok_or_else(|| Failure::Usage(format!("flag needs an argument: -{name}")))?
-        };
-        if is_bool && v != "true" && v != "false" {
-            return Err(Failure::Usage(format!("invalid boolean value {v:?} for -{name}")));
-        }
-        flags.0.insert(name.to_string(), v);
+        rest.push(args[i].clone());
         i += 1;
+        if i < args.len() && args[i] == "--" {
+            rest.extend_from_slice(&args[i + 1..]);
+            break;
+        }
     }
-    let rest = args[i..].to_vec();
     if rest.len() < c.min || c.max.is_some_and(|m| rest.len() > m) {
         return Err(Failure::Usage(String::new()));
     }
@@ -207,6 +234,7 @@ fn main() -> ExitCode {
         }
         Err(Failure::Problems) => ExitCode::from(EXIT_PROBLEMS),
         Err(Failure::Error(m)) => {
+            let m = explain(m);
             let _ = writeln!(err, "stash-rs {}: {m}", c.name);
             ExitCode::from(EXIT_ERROR)
         }
@@ -214,6 +242,17 @@ fn main() -> ExitCode {
 }
 
 // ---- helpers
+
+/// Hints an operator can act on (Go `explain`).
+fn explain(m: String) -> String {
+    const BLOCKED: &str = "; the generation is GC-blocked (§13.8)";
+    if m.ends_with(BLOCKED) {
+        if let Some(n) = m.split(": ").nth(1).and_then(|t| t.split(' ').next()).and_then(|n| n.parse::<u64>().ok()) {
+            return format!("{m} (salvage what you can first; if the loss is permanent, never for a resource that is only unreachable: stash-rs compact -emergency-prune {n} -operator NAME -reason TEXT)");
+        }
+    }
+    m
+}
 
 fn read_key(f: &Flags) -> Result<Option<[u8; 32]>, Failure> {
     let s = if let Some(p) = f.get("key-file") {
@@ -485,10 +524,23 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
+/// A path without a live version: UNRECOVERABLE when a committed prune gave
+/// its version up (Go `UnrecoverableError`), else not found.
+fn not_found(ar: &Archive, p: &str) -> Failure {
+    match ar.lookup_unrecoverable(p) {
+        Ok(Some(u)) => Failure::Error(u.to_string()),
+        Ok(None) => Failure::Error(format!("{p}: not found")),
+        Err(e) => Failure::Error(e.to_string()),
+    }
+}
+
 fn cmd_get(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let ar = open(f, &a[0])?;
     let mut s = ar.snapshot()?;
-    let info = s.stat(&a[1]).ok_or_else(|| Failure::Error(format!("{}: not found", a[1])))?;
+    let info = match s.stat(&a[1]) {
+        Some(i) => i,
+        None => return Err(not_found(&ar, &a[1])),
+    };
     match f.get("o") {
         None | Some("-") => {
             let mut out = io::stdout().lock();
@@ -559,9 +611,25 @@ fn cmd_export(f: &Flags, a: &[String]) -> Result<(), Failure> {
 }
 
 fn cmd_ls(f: &Flags, a: &[String]) -> Result<(), Failure> {
-    let s = open(f, &a[0])?.snapshot()?;
+    let ar = open(f, &a[0])?;
     let prefix = a.get(1).map(String::as_str).unwrap_or("");
     let mut out = io::BufWriter::new(io::stdout().lock());
+    if f.bool("pruned") {
+        let mut err = Ok(());
+        ar.unrecoverable(|u| {
+            if u.path.starts_with(prefix) {
+                if let Err(e) = writeln!(out, "UNRECOVERABLE  v{}  pruned into generation {}  {}", u.file_ver, u.pruned_into, u.path) {
+                    err = Err(e);
+                    return false;
+                }
+            }
+            true
+        })?;
+        err?;
+        out.flush()?;
+        return Ok(());
+    }
+    let s = ar.snapshot()?;
     if f.bool("l") {
         // Go text/tabwriter(minwidth 2, padding 2, AlignRight) over "size\tvN\t\tpath";
         // its columns span the whole listing, so widths come from a first pass
@@ -586,9 +654,13 @@ fn cmd_ls(f: &Flags, a: &[String]) -> Result<(), Failure> {
 }
 
 fn cmd_stat(f: &Flags, a: &[String]) -> Result<(), Failure> {
-    let s = open(f, &a[0])?.snapshot()?;
+    let ar = open(f, &a[0])?;
+    let s = ar.snapshot()?;
     for p in &a[1..] {
-        let o = s.stat(p).ok_or_else(|| Failure::Error(format!("{p}: not found")))?;
+        let o = match s.stat(p) {
+            Some(o) => o,
+            None => return Err(not_found(&ar, p)),
+        };
         println!("path      {}\nversion   {}\nsize      {} ({})\nextents   {}", o.path, o.file_ver, o.length, size(o.length), s.extents(p).unwrap_or(0));
     }
     Ok(())
@@ -604,7 +676,8 @@ fn cmd_rm(f: &Flags, a: &[String]) -> Result<(), Failure> {
 }
 
 fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
-    let rep = open(f, &a[0])?.verify()?;
+    let ar = open(f, &a[0])?;
+    let rep = ar.verify()?;
     let mut w = io::stdout().lock();
     if let Some(e) = &rep.open_error {
         writeln!(w, "manifest  UNREADABLE: {e}")?;
@@ -630,6 +703,15 @@ fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
     for (p, e) in &rep.failed {
         writeln!(w, "FAILED    {p}: {e}")?;
     }
+    if let Ok((recs, foreign)) = ar.prune_records() {
+        let n = recs.iter().filter(|r| r.committed).count();
+        if n > 0 {
+            writeln!(w, "pruned    {n} emergency prunes gave data up (stash health -v); {} paths still UNRECOVERABLE (stash ls -pruned)", ar.unrecoverable_count().unwrap_or(0))?;
+        }
+        for name in foreign {
+            writeln!(w, "unknown   health/{name}: another implementation's health metadata (parity state checked above)")?;
+        }
+    }
     if !rep.ok() {
         writeln!(w, "result    PROBLEMS FOUND")?;
         return Err(Failure::Problems);
@@ -639,12 +721,79 @@ fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
 }
 
 fn cmd_compact(f: &Flags, a: &[String]) -> Result<(), Failure> {
-    let (staged, removed) = open(f, &a[0])?.compact(f.bool("keep-old"))?;
+    let expect = match f.get("emergency-prune") {
+        None => 0,
+        Some(n) => n.parse::<u64>().map_err(|_| Failure::Usage(format!("invalid value {n:?} for flag -emergency-prune")))?,
+    };
+    let (operator, reason) = (f.get("operator").unwrap_or(""), f.get("reason").unwrap_or(""));
+    let auth = (expect != 0 || !reason.is_empty()).then(|| PruneAuth { operator: operator.into(), reason: reason.into(), expect, time: None });
+    let (staged, report, removed) = open(f, &a[0])?.compact_with(f.bool("keep-old"), auth.as_ref())?;
     println!("generation {} -> {}: {}", staged.source_generation, staged.generation_id, size(staged.copied_bytes));
     println!("frames copied {}, rebuilt {}; parity recomputed {}", staged.copied_frames, staged.rebuilt_frames, staged.recomputed_parity);
+    if let Some(p) = report {
+        println!(
+            "EMERGENCY PRUNE: {} extents lost, {} versions UNRECOVERABLE (removed from the live state); parity groups: {} unrecoverable ({} surviving members regrouped), {} rebuilt; record {}",
+            p.lost_extents, p.lost_versions, p.unrecoverable_groups, p.regrouped_members, p.rebuilt_groups, p.record
+        );
+    }
     if !removed.is_empty() {
         println!("removed generations {removed:?}");
     }
+    Ok(())
+}
+
+/// Go `time.RFC3339` of a recorded RFC 3339 time: whole seconds.
+fn rfc3339_seconds(t: &str) -> String {
+    match t.find('.') {
+        Some(i) => {
+            let end = t[i..].find(|c: char| c == 'Z' || c == '+' || c == '-').map_or(t.len(), |j| i + j);
+            format!("{}{}", &t[..i], &t[end..])
+        }
+        None => t.to_string(),
+    }
+}
+
+fn cmd_health(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let key = read_key(f)?;
+    let ar = if key.is_none() && stash_rs::archive::info(Path::new(&a[0]))?.header.encrypted() {
+        Archive::open_keyless_for_health(Path::new(&a[0]))?
+    } else {
+        Archive::open(Path::new(&a[0]), key, limits(f)?)?
+    };
+    let (recs, foreign) = ar.prune_records()?;
+    let mut w = io::BufWriter::new(io::stdout().lock());
+    for n in &foreign {
+        writeln!(w, "UNKNOWN   health/{n}: health metadata of another implementation; parity protection is unknown until stash verify")?;
+    }
+    let recs: Vec<_> = recs.into_iter().filter(|r| r.committed).collect();
+    if recs.is_empty() {
+        writeln!(w, "no emergency prunes")?;
+    }
+    for rc in &recs {
+        let who = if rc.sealed { "(sealed: pass the key)".to_string() } else { format!("{} by {}: {}", rfc3339_seconds(&rc.time), rc.operator, rc.reason) };
+        writeln!(w, "PRUNE     generation {} -> {}, {who}", rc.from, rc.to)?;
+        let p = &rc.report;
+        write!(w, "          {} extents lost, {} versions UNRECOVERABLE; groups {} unrecoverable ({} members regrouped), {} rebuilt", p.lost_extents, p.lost_versions, p.unrecoverable_groups, p.regrouped_members, p.rebuilt_groups)?;
+        if p.superseded_versions > 0 {
+            write!(w, "; {} versions SUPERSEDED (deleted or rewritten during the prune)", p.superseded_versions)?;
+        }
+        if !p.unavailable_blobs.is_empty() {
+            write!(w, "; blobs unavailable [{}]", p.unavailable_blobs.iter().map(u8::to_string).collect::<Vec<_>>().join(" "))?;
+        }
+        writeln!(w)?;
+        if !f.bool("v") {
+            continue;
+        }
+        ar.prune_details(rc, |d| {
+            match d.kind.as_str() {
+                "object" => writeln!(w, "  object  {} v{} {}", d.path, d.file_ver, d.status),
+                "extent" => writeln!(w, "  extent  {} v{} at {} (blob {:02X}, {})", d.path, d.file_ver, d.offset, d.blob, d.hash),
+                "group" => writeln!(w, "  group   {} (k={} m={}, {} present) {} -> {}", d.group_id, d.k, d.m, d.present, d.status, d.dest),
+                _ => Ok(()),
+            }
+        })?;
+    }
+    w.flush()?;
     Ok(())
 }
 

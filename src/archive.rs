@@ -131,7 +131,25 @@ pub struct Archive {
     profile: Profile,
     key: [u8; 32],
     limits: Limits,
+    /// opened without the key of an encrypted archive: health records only
+    keyless: bool,
 }
+
+/// A path whose version an Emergency Pruning gave up (§13.9, R11-1): a lookup
+/// fails with this instead of "not found" until the path gets a new version
+/// or is deleted (which acknowledges the loss).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unrecoverable {
+    pub path: String,
+    pub file_ver: u64,
+    pub pruned_into: u64,
+}
+impl std::fmt::Display for Unrecoverable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: version {} is UNRECOVERABLE: an emergency prune into generation {} gave it up (record {}; restore it from another copy, or delete the path to acknowledge)", self.path, self.file_ver, self.pruned_into, crate::health::prune_name(self.pruned_into, false))
+    }
+}
+impl std::error::Error for Unrecoverable {}
 
 impl Archive {
     /// Create an empty archive. Returns the archive and whether blob-loss-tolerant
@@ -148,7 +166,7 @@ impl Archive {
         let profile = Profile::of_codecs(o.codecs);
         let key = key.unwrap_or([0; 32]);
         profiles::create_profile_empty(dir, profile, &key, EmptyArchive { max_frame_quanta: quanta, fixed: o.fixed, blob_count: o.blobs, parity: o.parity }, limits.budget)?;
-        Ok((Self { dir: dir.to_path_buf(), profile, key, limits }, tolerant))
+        Ok((Self { dir: dir.to_path_buf(), profile, key, limits, keyless: false }, tolerant))
     }
 
     /// Open an existing archive. The key is required exactly when the header
@@ -161,7 +179,88 @@ impl Archive {
         if i.header.encrypted() && key.is_none() {
             return Err(invalid("the archive is encrypted: a key is needed (-key-file or STASH_KEY)"));
         }
-        Ok(Self { dir: dir.to_path_buf(), profile: i.profile(), key: key.unwrap_or([0; 32]), limits })
+        Ok(Self { dir: dir.to_path_buf(), profile: i.profile(), key: key.unwrap_or([0; 32]), limits, keyless: false })
+    }
+
+    /// Open an encrypted archive without its key, for its health records only
+    /// (sealed lines then read as "sealed"; Go `stash health` without a key).
+    pub fn open_keyless_for_health(dir: &Path) -> io::Result<Self> {
+        let i = info(dir)?;
+        Ok(Self { dir: dir.to_path_buf(), profile: i.profile(), key: [0; 32], limits: Limits::default(), keyless: i.header.encrypted() })
+    }
+
+    fn health_keys(&self, h: &Header) -> io::Result<Option<crate::health::HealthKeys>> {
+        if h.encrypted() && !self.keyless { Ok(Some(crate::health::HealthKeys::derive(&self.key, &h.archive_id)?)) } else { Ok(None) }
+    }
+
+    /// EMERGENCY_PRUNE records (sorted by target generation) and the names of
+    /// health metadata this implementation does not know (§13.9: their parity
+    /// protection is unknown).
+    pub fn prune_records(&self) -> io::Result<(Vec<crate::health::PruneRecord>, Vec<String>)> {
+        let i = info(&self.dir)?;
+        let k = self.health_keys(&i.header)?;
+        crate::health::records(&self.dir, &i.archive_id, k.as_ref(), i.header.encrypted())
+    }
+
+    /// The detail lines of a record (needs the key when encrypted).
+    pub fn prune_details(&self, rec: &crate::health::PruneRecord, f: impl FnMut(crate::health::PruneDetail) -> io::Result<()>) -> io::Result<()> {
+        let i = info(&self.dir)?;
+        let k = self.health_keys(&i.header)?;
+        if i.header.encrypted() && k.is_none() {
+            return Ok(());
+        }
+        crate::health::details(&self.dir, rec, &i.archive_id, k.as_ref(), f)
+    }
+
+    /// The UNRECOVERABLE marker standing for `path` while it has no live version.
+    pub fn lookup_unrecoverable(&self, path: &str) -> io::Result<Option<Unrecoverable>> {
+        let i = info(&self.dir)?;
+        let k = self.health_keys(&i.header)?;
+        let m = crate::health::Markers::open(&self.dir, i.generation, false)?;
+        if !m.has_index() {
+            return Ok(None);
+        }
+        if self.snapshot()?.stat(path).is_some() {
+            return Ok(None);
+        }
+        Ok(m.lookup(k.as_ref(), path)?.map(|(file_ver, pruned_into)| Unrecoverable { path: path.to_string(), file_ver, pruned_into }))
+    }
+
+    /// Number of standing UNRECOVERABLE markers (shadowed ones included).
+    pub fn unrecoverable_count(&self) -> io::Result<u64> {
+        let i = info(&self.dir)?;
+        Ok(crate::health::Markers::open(&self.dir, i.generation, false)?.count())
+    }
+
+    /// Paths whose version a committed prune gave up and that were neither
+    /// written nor deleted since (Go `Unrecoverable`).
+    pub fn unrecoverable(&self, mut f: impl FnMut(Unrecoverable) -> bool) -> io::Result<()> {
+        let i = info(&self.dir)?;
+        let k = self.health_keys(&i.header)?;
+        let m = crate::health::Markers::open(&self.dir, i.generation, false)?;
+        if m.count() == 0 {
+            return Ok(());
+        }
+        let snap = self.snapshot()?;
+        let (recs, _) = self.prune_records()?;
+        let mut go = true;
+        for rec in recs.iter().filter(|r| r.committed) {
+            if !go {
+                break;
+            }
+            crate::health::details(&self.dir, rec, &i.archive_id, k.as_ref(), |d| {
+                if !go || d.kind != "object" {
+                    return Ok(());
+                }
+                if let Some((ver, into)) = m.lookup(k.as_ref(), &d.path)? {
+                    if ver == d.file_ver && into == rec.to && snap.stat(&d.path).is_none() {
+                        go = f(Unrecoverable { path: d.path, file_ver: ver, pruned_into: into });
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -188,8 +287,17 @@ impl Archive {
     }
 
     /// A writer session for many operations with one cold start (Go `OpenWriter`).
+    /// The open settles prepared health records by the root.
     pub fn writer(&self) -> io::Result<ArchiveWriter> {
-        Ok(ArchiveWriter { w: profiles::ProfileWriter::open(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, self.limits.batch)? })
+        if self.keyless {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
+        }
+        let w = profiles::ProfileWriter::open(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, self.limits.batch)?;
+        let i = info(&self.dir)?;
+        crate::health::settle(&self.dir, i.generation)?;
+        let markers = crate::health::Markers::open(&self.dir, i.generation, true)?;
+        let hk = self.health_keys(&i.header)?;
+        Ok(ArchiveWriter { w, markers, hk })
     }
 
     pub fn delete(&self, path: &str) -> io::Result<()> {
@@ -199,9 +307,20 @@ impl Archive {
     /// Copy live data into a new generation and switch to it. Unless `keep_old`,
     /// the previous generation is then collected (Go `stash compact` default).
     pub fn compact(&self, keep_old: bool) -> io::Result<(crate::sweep::StagedGeneration, Vec<u64>)> {
-        let staged = profiles::compact_profile(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records)?;
-        let removed = if keep_old { vec![] } else { self.gc()? };
+        let (staged, _, removed) = self.compact_with(keep_old, None)?;
         Ok((staged, removed))
+    }
+
+    /// Compaction, optionally an Emergency Pruning (§13.9) that gives up the
+    /// committed data that can be neither found nor rebuilt.
+    pub fn compact_with(&self, keep_old: bool, prune: Option<&profiles::PruneAuth>) -> io::Result<(crate::sweep::StagedGeneration, Option<crate::health::PruneReport>, Vec<u64>)> {
+        if self.keyless {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
+        }
+        crate::health::settle(&self.dir, info(&self.dir)?.generation)?;
+        let (staged, report) = profiles::compact_profile_prune(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, prune)?;
+        let removed = if keep_old { vec![] } else { self.gc()? };
+        Ok((staged, report, removed))
     }
 
     /// Remove every older generation that GC may collect; returns removed ids.
@@ -209,10 +328,21 @@ impl Archive {
         let cur = info(&self.dir)?.generation;
         let mut removed = vec![];
         for g in generations(&self.dir)? {
-            if g < cur {
-                profiles::collect_profile_generation(&self.dir, self.profile, &self.key, g, self.limits.budget, self.limits.max_records)?;
+            let out = if g < cur {
+                profiles::collect_profile_generation(&self.dir, self.profile, &self.key, g, self.limits.budget, self.limits.max_records)?
+            } else if g > cur {
+                crate::sweep::collect_aborted(&self.dir, g)?
+            } else {
+                continue;
+            };
+            // a pinned generation is kept silently (Go); one whose retirement
+            // cannot be proven is kept too and reported by `gc_report`
+            if out == crate::sweep::GcOutcome::Collected {
                 removed.push(g);
             }
+        }
+        if !removed.is_empty() {
+            crate::health::settle(&self.dir, cur)?;
         }
         Ok(removed)
     }
@@ -280,6 +410,8 @@ impl Archive {
 /// readers handle by a verified scan).
 pub struct ArchiveWriter {
     w: profiles::ProfileWriter,
+    markers: crate::health::Markers,
+    hk: Option<crate::health::HealthKeys>,
 }
 impl ArchiveWriter {
     pub fn put(&mut self, path: &str, length: u64, reader: &mut dyn Read) -> io::Result<u64> {
@@ -288,8 +420,13 @@ impl ArchiveWriter {
     pub fn put_stream(&mut self, path: &str, reader: &mut dyn Read) -> io::Result<u64> {
         self.w.put_stream(path, reader)
     }
+    /// Delete the live version; for a path without one whose version an
+    /// Emergency Pruning gave up, durably acknowledge the loss (§13.9).
     pub fn delete(&mut self, path: &str) -> io::Result<()> {
-        self.w.delete(path)
+        match self.w.delete(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.markers.lookup(self.hk.as_ref(), path)?.is_some() => self.markers.clear(self.hk.as_ref(), path),
+            r => r,
+        }
     }
     pub fn close(self) -> io::Result<()> {
         self.w.close()

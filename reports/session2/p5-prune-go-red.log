@@ -1,0 +1,63 @@
+   Compiling stash-rs v0.1.0 (/home/claude/rs/stash-rs)
+error[E0599]: no method named `prune_records` found for struct `stash_rs::archive::Archive` in the current scope
+  --> tests/p5_prune_go.rs:38:33
+   |
+38 |         let (recs, foreign) = a.prune_records().unwrap();
+   |                                 ^^^^^^^^^^^^^ method not found in `stash_rs::archive::Archive`
+
+error[E0599]: no method named `prune_details` found for struct `stash_rs::archive::Archive` in the current scope
+  --> tests/p5_prune_go.rs:46:11
+   |
+46 |         a.prune_details(r, |dt| { if dt.kind == "object" { objects.push((dt.path, dt.status)); } Ok(()) }).unwrap();
+   |           ^^^^^^^^^^^^^ method not found in `stash_rs::archive::Archive`
+
+error[E0599]: no method named `unrecoverable` found for struct `stash_rs::archive::Archive` in the current scope
+  --> tests/p5_prune_go.rs:50:11
+   |
+50 |         a.unrecoverable(|u| { listed.push(u.path); true }).unwrap();
+   |           ^^^^^^^^^^^^^ method not found in `stash_rs::archive::Archive`
+
+error[E0599]: no method named `lookup_unrecoverable` found for struct `stash_rs::archive::Archive` in the current scope
+  --> tests/p5_prune_go.rs:53:19
+   |
+53 |         let u = a.lookup_unrecoverable("src/d/f2.bin").unwrap().expect("marker");
+   |                   ^^^^^^^^^^^^^^^^^^^^ method not found in `stash_rs::archive::Archive`
+
+error[E0599]: no method named `lookup_unrecoverable` found for struct `stash_rs::archive::Archive` in the current scope
+  --> tests/p5_prune_go.rs:56:19
+   |
+56 |         assert!(a.lookup_unrecoverable("src/d/f1.bin").unwrap().is_none(), "live path");
+   |                   ^^^^^^^^^^^^^^^^^^^^ method not found in `stash_rs::archive::Archive`
+
+error[E0599]: no method named `lookup_unrecoverable` found for struct `stash_rs::archive::Archive` in the current scope
+  --> tests/p5_prune_go.rs:57:19
+   |
+57 |         assert!(a.lookup_unrecoverable("nope").unwrap().is_none());
+   |                   ^^^^^^^^^^^^^^^^^^^^ method not found in `stash_rs::archive::Archive`
+
+error[E0599]: no associated function or constant named `open_keyless_for_health` found for struct `stash_rs::archive::Archive` in the current scope
+   --> tests/p5_prune_go.rs:60:31
+    |
+ 60 |             let ak = Archive::open_keyless_for_health(&d).unwrap();
+    |                               ^^^^^^^^^^^^^^^^^^^^^^^ associated function or constant not found in `stash_rs::archive::Archive`
+    |
+note: if you're trying to build a new `stash_rs::archive::Archive`, consider using `stash_rs::archive::Archive::open` which returns `Result<stash_rs::archive::Archive, std::io::Error>`
+   --> src/archive.rs:156:5
+    |
+156 |     pub fn open(dir: &Path, key: Option<[u8; 32]>, limits: Limits) -> io::Result<Self> {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `lookup_unrecoverable` found for struct `stash_rs::archive::Archive` in the current scope
+  --> tests/p5_prune_go.rs:70:19
+   |
+70 |         assert!(a.lookup_unrecoverable("src/d/f2.bin").unwrap().is_none());
+   |                   ^^^^^^^^^^^^^^^^^^^^ method not found in `stash_rs::archive::Archive`
+
+error[E0599]: no method named `unrecoverable` found for struct `stash_rs::archive::Archive` in the current scope
+  --> tests/p5_prune_go.rs:72:11
+   |
+72 |         a.unrecoverable(|u| { listed.push(u.path); true }).unwrap();
+   |           ^^^^^^^^^^^^^ method not found in `stash_rs::archive::Archive`
+
+For more information about this error, try `rustc --explain E0599`.
+error: could not compile `stash-rs` (test "p5_prune_go") due to 9 previous errors

@@ -80,8 +80,37 @@ pub(crate) fn online(dir:&Path,budget:usize,max_records:usize,mut during:impl Fn
 }
 /// Explicit collection only. Validate the authoritative generation before
 /// moving an older directory out of the generation namespace and deleting it.
+/// Generations held by an unexpired reader pin of the Go reference (§13.1.1,
+/// `pins/<16 hex gen>-<random>.pin`: "STPIN\0\0\0", expiry u64 LE Unix ns,
+/// CRC32C). A pin that does not decode never expires; an unreadable pin
+/// directory stops GC (when in doubt, keep the old generation).
+pub fn pinned_generations(dir:&Path)->io::Result<std::collections::BTreeSet<u64>>{
+    let mut out=std::collections::BTreeSet::new();
+    let ents=match fs::read_dir(dir.join("pins")){Ok(e)=>e,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(out),Err(e)=>return Err(io::Error::new(e.kind(),format!("reading reader pins: {e} (GC stopped)")))};
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos() as i128).unwrap_or(0);
+    for e in ents{
+        let n=e?.file_name().to_string_lossy().into_owned();
+        if !n.ends_with(".pin")||n.len()<17||n.as_bytes()[16]!=b'-'{continue;}
+        let Ok(gen)=u64::from_str_radix(&n[..16],16) else{continue};
+        let b=match fs::read(dir.join("pins").join(&n)){Ok(b)=>b,Err(e) if e.kind()==io::ErrorKind::NotFound=>continue,Err(e)=>return Err(io::Error::new(e.kind(),format!("reading reader pin {n}: {e} (GC stopped)")))};
+        if b.len()==20&&&b[..8]==b"STPIN\0\0\0"&&u32::from_le_bytes(b[16..20].try_into().unwrap())==crate::wire::crc32c(&[&b[..16]])&&i128::from(i64::from_le_bytes(b[8..16].try_into().unwrap()))<now{continue;}
+        out.insert(gen);
+    }
+    Ok(out)
+}
+/// Remove a generation above `root.current`: an aborted compaction attempt
+/// (the writer gate is held, so no compaction is staging it).
+pub(crate) fn collect_aborted(dir:&Path,id:u64)->io::Result<GcOutcome>{
+    standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;if id<=root.generation_id{return Err(bad())}
+    if pinned_generations(dir)?.contains(&id){return Ok(GcOutcome::Pinned)}
+    let g=dir.join(format!("generation-{id:016X}"));if !fs::symlink_metadata(&g)?.file_type().is_dir(){return Err(bad())}
+    let lease=match crate::leases::GenerationLease::try_exclusive(&g){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(GcOutcome::Pinned),Err(e)=>return Err(e)};
+    let retired=dir.join(format!("retired-{id:016X}"));match fs::symlink_metadata(&retired){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
+    fs::rename(&g,&retired)?;sync(dir)?;fs::remove_dir_all(&retired)?;sync(dir)?;drop(lease);Ok(GcOutcome::Collected)
+}
 pub(crate) fn collect(dir:&Path,id:u64,verify:impl FnOnce(&Path,&Header)->io::Result<()>)->io::Result<GcOutcome>{
     standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;if id>=root.generation_id{return Err(bad())}
+    if pinned_generations(dir)?.contains(&id){return Ok(GcOutcome::Pinned)}
     let g=dir.join(format!("generation-{id:016X}"));if !fs::symlink_metadata(&g)?.file_type().is_dir(){return Err(bad())}
     let lease=match crate::leases::GenerationLease::try_exclusive(&g){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(GcOutcome::Pinned),Err(e)=>return Err(e)};
     let h=first_header(&g)?;if h.archive_id!=root.archive_id||h.generation_id!=id{return Err(bad())}

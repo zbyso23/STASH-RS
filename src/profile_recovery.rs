@@ -265,6 +265,63 @@ pub fn build_profile_group(
         blob_loss_tolerant: n.div_ceil(h.blob_count as usize) <= m,
     })
 }
+/// A live member of an UNRECOVERABLE group, to be written again in a new
+/// group (§13.7.1): its source trailer, its stored payload in the clear
+/// (still compressed) and its plaintext entry metadata.
+pub(crate) struct RegroupMember {
+    pub trailer: MasterTrailer,
+    pub plain: crate::crypto::SecretBytes,
+    pub body: crate::crypto::SecretBytes,
+    pub ordinal: u64,
+}
+/// Rewrite members with new group fields and ordinals; the compressed bytes
+/// are kept, an encrypted member is sealed again with a fresh nonce of the
+/// destination generation (Go `writeRegroup`). Every member keeps its
+/// frame_quanta `q`.
+pub(crate) fn build_regroup(h: &Header, keys: Option<&Keys>, id: u32, q: u32, data: &[RegroupMember], parity_ordinals: &[u64], budget: usize) -> Result<crate::recovery::BuiltGroup> {
+    h.validate()?;
+    h.check_quanta(q)?;
+    if h.encrypted() && keys.is_none() {
+        return Err(Error::Unsupported);
+    }
+    let (k, m) = (data.len(), parity_ordinals.len());
+    let n = k.checked_add(m).ok_or(Error::Overflow)?;
+    if id == 0 || k == 0 || k > h.parity_k as usize || m == 0 || m != h.parity_m as usize || n > 256 {
+        return Err(Error::Invalid);
+    }
+    let size = usize::try_from(u64::from(q) * QUANTUM).map_err(|_| Error::Overflow)?;
+    let len = usize::try_from(parity_shard_len(q)?).map_err(|_| Error::Overflow)?;
+    let blobs: Vec<u8> = (0..n).map(|i| (i % h.blob_count as usize) as u8).collect();
+    let mut frames = Vec::with_capacity(n);
+    let mut shards = Vec::with_capacity(k);
+    for (i, d) in data.iter().enumerate() {
+        if d.trailer.frame_quanta != q || d.trailer.block_type == 1 {
+            return Err(Error::Invalid);
+        }
+        let mut t = d.trailer.clone();
+        t.group_id = id;
+        t.group_index = i as u8;
+        t.group_k = k as u8;
+        t.group_m = m as u8;
+        t.frame_ordinal = d.ordinal;
+        t.data_len = u32::try_from(d.plain.len() + if h.encrypted() { 28 } else { 0 }).map_err(|_| Error::Overflow)?;
+        t.hash_payload = [0; 32];
+        let (stored, metadata) = if h.encrypted() {
+            let keys = keys.ok_or(Error::Invalid)?;
+            let nonce = secure::frame_nonce(h.generation_id, blobs[i], d.ordinal)?;
+            let aad = secure::frame_aad(h, &t)?;
+            (secure::seal(&keys.frame, &nonce, &aad, &d.plain, budget)?, secure::seal(&keys.pretrailer, &nonce, &aad, &d.body, budget)?)
+        } else {
+            (d.plain.to_vec(), d.body.to_vec())
+        };
+        t.hash_payload = if h.hash_id == 1 { blake3(&stored) } else { core::sha256(&stored) };
+        let f = make_profile_frame(h, keys, &t, &metadata, &stored, size, budget)?;
+        shards.push(crate::parity::canonical_shard_wire(&f, h, len)?);
+        frames.push(f);
+    }
+    frames.extend(encode_profile_parity(h, keys, id, q, &shards, parity_ordinals, budget)?);
+    Ok(crate::recovery::BuiltGroup { frames, blobs, blob_loss_tolerant: n.div_ceil(h.blob_count as usize) <= m })
+}
 /// Encode parity over canonical DATA/PACKED shard bytes. The caller has reserved all ordinals.
 pub(crate) fn encode_profile_parity(h:&Header, keys:Option<&Keys>, id:u32, q:u32, shards:&[Vec<u8>], parity_ordinals:&[u64], budget:usize)->Result<Vec<Vec<u8>>> {
     use crate::parity::Code;
