@@ -7,3 +7,59 @@ impl Output{fn compress(self,root:bool)->[u32;8]{let mut v=[0;16];v[..8].copy_fr
 fn chunk(data:&[u8],counter:u64)->Output{let n=data.len().div_ceil(64).max(1);let mut cv=IV;for i in 0..n{let b=&data[i*64..data.len().min(i*64+64)];let mut buf=[0;64];buf[..b.len()].copy_from_slice(b);let o=Output{cv,words:std::array::from_fn(|j|u32::from_le_bytes(buf[j*4..j*4+4].try_into().unwrap())),counter,len:b.len() as u32,flags:if i==0{1}else{0}|if i+1==n{2}else{0}};if i+1==n{return o;}cv=o.compress(false);}unreachable!()}
 fn tree(data:&[u8],counter:u64)->Output{let n=data.len().div_ceil(1024);if n<=1{return chunk(data,counter);}let left=1usize << (usize::BITS-1-(n-1).leading_zeros());let split=left*1024;let a=tree(&data[..split],counter).compress(false);let b=tree(&data[split..],counter+left as u64).compress(false);let mut words=[0;16];words[..8].copy_from_slice(&a);words[8..].copy_from_slice(&b);Output{cv:IV,words,counter:0,len:64,flags:4}}
 pub fn blake3(data:&[u8])->[u8;32]{let words=tree(data,0).compress(true);let mut out=[0;32];for (b,w) in out.chunks_exact_mut(4).zip(words){b.copy_from_slice(&w.to_le_bytes());}out}
+
+/// Incremental unkeyed BLAKE3. Keeps only the final chunk and a bounded
+/// binary-tree stack; a full last chunk is not finalized until more input arrives.
+pub struct Blake3 {
+    buffer: [u8; 1024],
+    used: usize,
+    chunks: u64,
+    stack: [[u32; 8]; 64],
+    depth: usize,
+}
+impl Default for Blake3 { fn default() -> Self { Self::new() } }
+impl Blake3 {
+    pub fn new() -> Self {
+        Self { buffer: [0; 1024], used: 0, chunks: 0, stack: [[0;8];64], depth: 0 }
+    }
+    fn parent(left: [u32;8], right: [u32;8]) -> Output {
+        let mut words = [0;16];
+        words[..8].copy_from_slice(&left);
+        words[8..].copy_from_slice(&right);
+        Output { cv: IV, words, counter: 0, len: 64, flags: 4 }
+    }
+    fn push_chunk(&mut self) -> crate::wire::Result<()> {
+        use crate::wire::Error;
+        let mut cv = chunk(&self.buffer, self.chunks).compress(false);
+        self.chunks = self.chunks.checked_add(1).ok_or(Error::Overflow)?;
+        for _ in 0..self.chunks.trailing_zeros() {
+            self.depth = self.depth.checked_sub(1).ok_or(Error::Invalid)?;
+            cv = Self::parent(self.stack[self.depth], cv).compress(false);
+        }
+        *self.stack.get_mut(self.depth).ok_or(Error::Overflow)? = cv;
+        self.depth += 1;
+        self.used = 0;
+        Ok(())
+    }
+    pub fn update(&mut self, mut bytes: &[u8]) -> crate::wire::Result<()> {
+        while !bytes.is_empty() {
+            if self.used == self.buffer.len() { self.push_chunk()?; }
+            let n = bytes.len().min(self.buffer.len() - self.used);
+            self.buffer[self.used..self.used+n].copy_from_slice(&bytes[..n]);
+            self.used += n;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> [u8;32] {
+        let mut out = chunk(&self.buffer[..self.used], self.chunks);
+        for left in self.stack[..self.depth].iter().rev() {
+            out = Self::parent(*left, out.compress(false));
+        }
+        let mut result = [0;32];
+        for (b,w) in result.chunks_exact_mut(4).zip(out.compress(true)) {
+            b.copy_from_slice(&w.to_le_bytes());
+        }
+        result
+    }
+}

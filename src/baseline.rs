@@ -236,7 +236,7 @@ fn validate_locations(out: &mut [Loc]) -> Result<()> {
 struct Pending { path:String, ver:u64, source:usize, batches:BTreeMap<u32,Vec<Loc>>, duplicate:bool }
 fn number(v:J)->Result<u32>{if let J::N(n)=v{Ok(n)}else{Err(Error::Invalid)}}
 fn tx_id(v:J)->Result<String>{let s=string(v)?;if s.len()!=32||!s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Invalid);}Ok(s)}
-struct Replay { live:BTreeMap<String,Version>, last_seq:u64, max_ver:Option<u64>, committed_bytes:u64, manifest_records:usize, extent_records:usize, open:Vec<String> }
+struct Replay { live:BTreeMap<String,Version>, last_seq:u64, max_ver:Option<u64>, committed_bytes:u64, manifest_records:usize, extent_records:usize, open:Vec<String>, open_linked:bool }
 fn replay(mut reader: impl BufRead, max:usize, allow_torn:bool, check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {
     replay_lines(max, |line| {
         let n=reader.by_ref().take(1048578).read_until(b'\n',line).map_err(|_|Error::Truncated)?;
@@ -326,7 +326,8 @@ fn replay_fields(max:usize,mut next:impl FnMut()->Result<Option<(usize,usize,BTr
         }
         committed_bytes = committed_bytes.checked_add(n as u64).ok_or(Error::Overflow)?;
     }
-    Ok(Replay{live,last_seq:seq,max_ver:versions.last().copied(),committed_bytes,manifest_records:records,extent_records:total,open:pending.into_keys().collect()})
+    let open_linked=pending.values().any(|t|t.source!=0);
+    Ok(Replay{live,last_seq:seq,max_ver:versions.last().copied(),committed_bytes,manifest_records:records,extent_records:total,open:pending.into_keys().collect(),open_linked})
 }
 /// Extract committed ADD/DEL object, rebuilding the physical index from a strict
 /// uninterrupted scan. Caller must discard output on error (it may be partial).
@@ -634,6 +635,7 @@ pub(crate) mod profile_json {
         match op {
           "ADD_ENC"|"DEL_ENC"|"ADD_BEGIN_ENC"=>{let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;decimal(pop(&mut m,"file_ver")?)?;if op=="ADD_ENC"{validate_locations(&mut parse_loc(pop(&mut m,"loc")?)?)?;}if op=="ADD_BEGIN_ENC"{tx_id(pop(&mut m,"tx_id")?)?;}},
           "ADD_EXTENT_ENC"|"ADD_COMMIT_ENC"|"ADD_ABORT_ENC"=>{tx_id(pop(&mut m,"tx_id")?)?;if op=="ADD_EXTENT_ENC"{number(pop(&mut m,"extent_sequence")?)?;parse_loc(pop(&mut m,"loc")?)?;}if op=="ADD_COMMIT_ENC"{number(pop(&mut m,"extent_record_count")?)?;number(pop(&mut m,"extent_count")?)?;}},
+          "LINK_MANIFEST_ENC"=>{let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;if !path.starts_with("submanifests/") || number(pop(&mut m,"hash_id")?)?!=2{return Err(Error::Invalid)};let hash=string(pop(&mut m,"hash")?)?;if hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Invalid)};decimal(pop(&mut m,"lines")?)?;},
           _=>return Err(Error::Unsupported)
         } if !m.is_empty(){return Err(Error::Invalid)} Ok(())
     }
@@ -646,32 +648,10 @@ pub(crate) mod profile_json {
         pub records:usize,
         pub extent_records:usize,
         pub open:Vec<String>,
+        pub open_linked:bool,
     }
     #[cfg(feature="zstd-system")]
-    pub(crate) fn replay_profile(mut reader:impl BufRead,secure:bool,chain:&mut crate::secure::ManifestChain,keys:&crate::crypto::Keys,budget:usize,max:usize)->Result<ProfileReplay>{
-        let mut line=Vec::new();
-        let mut used=0usize;
-        let replay=replay_fields(max,||{
-            line.clear();
-            let n=reader.by_ref().take((budget.min(1048577)+1) as u64).read_until(b'\n',&mut line).map_err(|_|Error::Truncated)?;
-            if n==0{return Ok(None)}
-            if n>budget||n>1048577||line.last()!=Some(&b'\n'){return Err(Error::Invalid)}
-            let m=if secure {
-                let (seq,op,plain)=chain.open_record(keys,&line,budget)?;
-                let mut m=fields(&plain)?;
-                pop(&mut m,"prev")?;
-                m.insert("seq".into(),J::S(seq.to_string()));
-                m.insert("op".into(),J::S(op.strip_suffix("_ENC").ok_or(Error::Invalid)?.into()));
-                m
-            }else{fields(&line[..n-1])?};
-            // Charge retained history as well as live records. Conservative logical
-            // accounting, not an allocator/RSS measurement.
-            let path_bytes=match m.get("path"){Some(J::S(s))=>s.len(),_=>0};
-            let locations=match m.get("loc"){Some(J::A(a))=>a.len(),_=>0};
-            used=used.checked_add(128).and_then(|v|v.checked_add(path_bytes.checked_mul(3)?)).and_then(|v|v.checked_add(locations.checked_mul(64)?)).ok_or(Error::Overflow)?;
-            if used>budget{return Err(Error::Overflow)}
-            Ok(Some((0,n,m)))
-        },|_,v|if v.loc.iter().any(|l|l.blob!=0){Err(Error::Invalid)}else{Ok(())})?;
-        Ok(ProfileReplay{objects:replay.live.into_iter().map(|(p,v)|(p,(v.ver,v.loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))).collect(),metadata_used:used,last_seq:replay.last_seq,max_ver:replay.max_ver,records:replay.manifest_records,extent_records:replay.extent_records,open:replay.open})
-    }
+    mod graph;
+    #[cfg(feature="zstd-system")]
+    pub(crate) use graph::{replay_profile_graph,hash_manifest_file};
 }

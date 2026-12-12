@@ -1,0 +1,17 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0432]: unresolved import `stash_rs::blake3::Blake3`
+ --> tests/rs6q_blake3_stream.rs:1:16
+  |
+1 | use stash_rs::{blake3::Blake3, core::hex};
+  |                ^^^^^^^^------
+  |                        |
+  |                        no `Blake3` in `blake3`
+  |
+help: a similar name exists in the module
+  |
+1 - use stash_rs::{blake3::Blake3, core::hex};
+1 + use stash_rs::{blake3::blake3, core::hex};
+  |
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs6q_blake3_stream") due to 1 previous error

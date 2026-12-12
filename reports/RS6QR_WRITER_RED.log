@@ -1,0 +1,33 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0422]: cannot find struct, variant or union type `ProfileLayout` in this scope
+  --> tests/rs6q_graph.rs:31:76
+   |
+31 |   create_profile_snapshot_stream_layout(&t.0,profile,&KEY,4,&mut objects,B,ProfileLayout{blob_count:1,linked_manifest:true}).unwrap();
+   |                                                                            ^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `create_profile_snapshot_stream_layout` in this scope
+  --> tests/rs6q_graph.rs:31:3
+   |
+31 |   create_profile_snapshot_stream_layout(&t.0,profile,&KEY,4,&mut objects,B,ProfileLayout{blob_count:1,linked_manifest:true}).unwrap();
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+   |
+note: similarly named function `create_profile_snapshot_stream` defined here
+  --> src/profiles.rs:80:1
+   |
+80 | / pub fn create_profile_snapshot_stream(
+81 | |     dir: &Path,
+82 | |     profile: Profile,
+83 | |     dek: &[u8; 32],
+...  |
+86 | |     budget: usize,
+87 | | ) -> io::Result<()> {
+   | |___________________^
+help: a function with a similar name exists
+   |
+31 -   create_profile_snapshot_stream_layout(&t.0,profile,&KEY,4,&mut objects,B,ProfileLayout{blob_count:1,linked_manifest:true}).unwrap();
+31 +   create_profile_snapshot_stream(&t.0,profile,&KEY,4,&mut objects,B,ProfileLayout{blob_count:1,linked_manifest:true}).unwrap();
+   |
+
+Some errors have detailed explanations: E0422, E0425.
+For more information about an error, try `rustc --explain E0422`.
+error: could not compile `stash-rs` (test "rs6q_graph") due to 2 previous errors

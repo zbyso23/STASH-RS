@@ -259,7 +259,7 @@ fn b64_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 /// Per-file authenticated chain. Low-level writer requires externally reserved seq.
-/// No tail freshness guarantee; LINK_MANIFEST is deliberately unsupported here.
+/// No tail freshness guarantee; a graph reader must also verify linked files.
 pub struct ManifestChain {
     id: [u8; 32],
     generation: u64,
@@ -350,6 +350,7 @@ impl ManifestChain {
 pub(crate) fn build_secure_data(
     h: &Header,
     keys: &Keys,
+    blob: u8,
     path: &str,
     ver: u64,
     offset: u64,
@@ -358,7 +359,7 @@ pub(crate) fn build_secure_data(
     budget: usize,
 ) -> Result<Vec<u8>> {
     h.validate()?;
-    if !h.encrypted() || h.hash_id != 2 || h.codec_id != 0 || h.parity_scheme != 0 {
+    if !h.encrypted() || h.hash_id != 2 || h.codec_id != 0 || h.parity_scheme != 0 || blob >= h.blob_count {
         return Err(Error::Unsupported);
     }
     let meta = encode_entries(&[Entry {
@@ -400,7 +401,7 @@ pub(crate) fn build_secure_data(
     };
     t.validate(h, q)?;
     let aad = frame_aad(h, &t)?;
-    let nonce = frame_nonce(h.generation_id, 0, ordinal)?;
+    let nonce = frame_nonce(h.generation_id, blob, ordinal)?;
     let payload = seal(&keys.frame, &nonce, &aad, data, budget)?;
     let body = seal(&keys.pretrailer, &nonce, &aad, &meta, budget)?;
     t.hash_payload = sha256(&payload);

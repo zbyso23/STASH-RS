@@ -1,0 +1,50 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.92s
+     Running tests/rs6_restore.rs (target/debug/build/stash-rs/2ccfbc25f9a48346/out/rs6_restore-2ccfbc25f9a48346)
+
+running 2 tests
+test replay_authenticated_delete ... ok
+test append_transaction_and_delete ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/rs6mn.rs (target/debug/build/stash-rs/4970c2af7cb4f959/out/rs6mn-4970c2af7cb4f959)
+
+running 10 tests
+test baseline_unified ... ok
+test fast_group_recovery_and_limits ... ok
+test packed_oversize_falls_back_to_data ... ok
+test disk_profile_discovery_and_staging ... ok
+test profile_member_gate ... ok
+test secure_group_recovery ... ok
+test writer_rejects_unreadable_metadata_budget ... ok
+test packed_snapshot_and_range ... ok
+test ranges_and_inventory ... ok
+test stream_create_and_reject_wrong_length ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/rs6o_nonce.rs (target/debug/build/stash-rs/d3d5d51234db60c6/out/rs6o_nonce-d3d5d51234db60c6)
+
+running 3 tests
+test unindexed_orphan_ordinals_cannot_be_reused ... ok
+test exhausted_namespace_rejected_before_any_reservation ... ok
+test all_allocators_rollback_refused_without_mutation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/rs6q_graph.rs (target/debug/build/stash-rs/55fe506d74e6ea44/out/rs6q_graph-55fe506d74e6ea44)
+
+running 2 tests
+test graph_read_interleaved_and_tamper ... ok
+test linked_writer_and_append ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/rs6r_multiblob.rs (target/debug/build/stash-rs/29d1ceb45eba5e56/out/rs6r_multiblob-29d1ceb45eba5e56)
+
+running 1 test
+test multiblob_snapshot_append_and_nonce_namespaces ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+

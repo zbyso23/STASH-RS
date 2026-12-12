@@ -1,0 +1,141 @@
+//! Bounded, generation-global merge of authenticated manifest files.
+use super::*;
+use crate::{blake3::Blake3, crypto::Keys, secure::ManifestChain};
+use std::io::{Seek, SeekFrom, Take};
+
+struct Cursor {
+    reader: BufReader<Take<File>>,
+    chain: Option<ManifestChain>, // root chain is owned by caller
+    last: u64,
+}
+struct Record {
+    fields: BTreeMap<String, J>,
+    bytes: usize,
+    charge: usize,
+}
+struct Graph<'a> {
+    generation: &'a Path,
+    header: &'a Header,
+    keys: &'a Keys,
+    root_chain: &'a mut ManifestChain,
+    cursors: BTreeMap<usize, Cursor>,
+    ready: BTreeMap<(u64, usize), Record>,
+    links: BTreeSet<String>,
+    #[cfg(unix)]
+    files: BTreeSet<(u64,u64)>,
+    ready_bytes: usize,
+    used: usize,
+    budget: usize,
+    max: usize,
+    count: usize,
+    last: u64,
+}
+impl<'a> Graph<'a> {
+    fn open(generation: &'a Path, header: &'a Header, keys: &'a Keys, root_chain: &'a mut ManifestChain, budget: usize, max: usize) -> Result<Self> {
+        if max==0 || max>1_000_000 { return Err(Error::Overflow); }
+        let mut s=Self { generation, header, keys, root_chain, cursors:BTreeMap::new(), ready:BTreeMap::new(), links:BTreeSet::new(), #[cfg(unix)] files:BTreeSet::new(), ready_bytes:0, used:0, budget, max, count:0, last:0 };
+        let (file,size)=s.open_file("manifest.jsonl")?;
+        s.cursors.insert(0,Cursor { reader:BufReader::with_capacity(4096,file.take(size)), chain:None, last:0 });
+        s.advance(0)?;
+        Ok(s)
+    }
+    fn open_file(&mut self, path:&str) -> Result<(File,u64)> {
+        // Reject symlinks and duplicate inode identities. The archive tree is
+        // assumed quiescent; hostile concurrent renames are outside this API.
+        let mut target=self.generation.to_path_buf();
+        for part in path.split('/') {
+            target.push(part);
+            let m=std::fs::symlink_metadata(&target).map_err(|_|Error::Invalid)?;
+            if m.file_type().is_symlink(){return Err(Error::Invalid);}
+        }
+        let f=File::open(target).map_err(|_|Error::Truncated)?;
+        let meta=f.metadata().map_err(|_|Error::Invalid)?;
+        if !meta.is_file(){return Err(Error::Invalid);}
+        #[cfg(unix)] { use std::os::unix::fs::MetadataExt; if !self.files.insert((meta.dev(),meta.ino())){return Err(Error::Invalid);} }
+        Ok((f,meta.len()))
+    }
+    fn check_budget(&self) -> Result<()> {
+        // Conservative charges for retained replay metadata, parsed lookahead,
+        // and reader buffers. Not a complete allocator/RSS measurement.
+        let total=self.used.checked_add(self.ready_bytes)
+            .and_then(|v|v.checked_add(self.cursors.len().checked_mul(4096)?)).ok_or(Error::Overflow)?;
+        if total>self.budget{return Err(Error::Overflow);} Ok(())
+    }
+    fn advance(&mut self, source:usize)->Result<()> {
+        let c=self.cursors.get_mut(&source).ok_or(Error::Invalid)?;
+        let mut raw=Vec::new();
+        let n=c.reader.by_ref().take((self.budget.min(1048577)+1) as u64).read_until(b'\n',&mut raw).map_err(|_|Error::Truncated)?;
+        if n==0{self.cursors.remove(&source);return Ok(());}
+        if n>self.budget||n>1048577||raw.last()!=Some(&b'\n')||raw.contains(&0){return Err(Error::Invalid);}
+        let m=if self.header.encrypted(){
+            let chain=if source==0{&mut *self.root_chain}else{c.chain.as_mut().ok_or(Error::Invalid)?};
+            let (seq,op,plain)=chain.open_record(self.keys,&raw,self.budget)?;
+            let mut m=fields(&plain)?;pop(&mut m,"prev")?;
+            m.insert("seq".into(),J::S(seq.to_string()));
+            m.insert("op".into(),J::S(op.strip_suffix("_ENC").ok_or(Error::Invalid)?.into()));m
+        }else{fields(&raw[..n-1])?};
+        let seq=match m.get("seq"){Some(J::S(v))=>decimal(J::S(v.clone()))?,_=>return Err(Error::Invalid)};
+        if seq<=c.last{return Err(Error::Invalid);}c.last=seq;
+        let charge=n.checked_mul(4).and_then(|v|v.checked_add(128)).ok_or(Error::Overflow)?;
+        self.ready_bytes=self.ready_bytes.checked_add(charge).ok_or(Error::Overflow)?;
+        self.ready.insert((seq,source),Record{fields:m,bytes:n,charge});self.check_budget()
+    }
+    fn add_link(&mut self,mut m:BTreeMap<String,J>,parent:u64)->Result<()> {
+        if self.links.len()>=65535||self.cursors.len()>=MAX_GRAPH_CURSORS{return Err(Error::Overflow);}
+        pop(&mut m,"seq")?;pop(&mut m,"op")?;
+        if let Some(ts)=m.remove("ts"){decimal(ts)?;}
+        let path=string(pop(&mut m,"path")?)?;validate_path(path.as_bytes())?;
+        if !path.starts_with("submanifests/")||!self.links.insert(path.clone()){return Err(Error::Invalid);}
+        if number(pop(&mut m,"hash_id")?)?!=u32::from(self.header.hash_id){return Err(Error::Invalid);}
+        let hash=string(pop(&mut m,"hash")?)?;let expected=decimal(pop(&mut m,"lines")?)?;
+        if !m.is_empty()||expected>self.max.saturating_sub(self.count) as u64{return Err(Error::Invalid);}
+        self.used=self.used.checked_add(path.len().checked_mul(2).and_then(|v|v.checked_add(128)).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?;
+        self.check_budget()?;
+        let (mut f,size)=self.open_file(&path)?;
+        if size>expected.checked_mul(1048577).ok_or(Error::Overflow)?{return Err(Error::Overflow);}
+        let (digest,lines)=hash_manifest_file(&mut f,size,self.header.hash_id,expected)?;
+        if lines!=expected||hex(&digest)!=hash{return Err(Error::Invalid);}
+        f.seek(SeekFrom::Start(0)).map_err(|_|Error::Invalid)?;
+        let source=self.links.len();
+        let chain=if self.header.encrypted(){Some(ManifestChain::new(&self.header.archive_id,self.header.generation_id,&path)?)}else{None};
+        self.cursors.insert(source,Cursor{reader:BufReader::with_capacity(4096,f.take(size)),chain,last:parent});
+        self.advance(source)
+    }
+    fn next(&mut self)->Result<Option<(usize,usize,BTreeMap<String,J>)>> {
+        while let Some(((seq,source),r))=self.ready.pop_first(){
+            self.ready_bytes-=r.charge;
+            if seq<=self.last{return Err(Error::Invalid);}self.last=seq;
+            self.count=self.count.checked_add(1).ok_or(Error::Overflow)?;if self.count>self.max{return Err(Error::Overflow);}
+            let path_bytes=match r.fields.get("path"){Some(J::S(s))=>s.len(),_=>0};
+            let locations=match r.fields.get("loc"){Some(J::A(a))=>a.len(),_=>0};
+            self.used=self.used.checked_add(128).and_then(|v|v.checked_add(path_bytes.checked_mul(3)?)).and_then(|v|v.checked_add(locations.checked_mul(64)?)).ok_or(Error::Overflow)?;
+            self.check_budget()?;
+            self.advance(source)?;
+            if matches!(r.fields.get("op"),Some(J::S(op)) if op=="LINK_MANIFEST") {
+                if source!=0{return Err(Error::Invalid);}self.add_link(r.fields,seq)?;
+            }else{return Ok(Some((source,r.bytes,r.fields)));}
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn replay_profile_graph(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize)->Result<ProfileReplay>{
+    let mut source=Graph::open(generation,header,keys,chain,budget,max)?;
+    let replay=replay_fields(max,||source.next(),|_,v|if v.loc.iter().any(|l|l.blob>=header.blob_count){Err(Error::Invalid)}else{Ok(())})?;
+    Ok(ProfileReplay{objects:replay.live.into_iter().map(|(p,v)|(p,(v.ver,v.loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))).collect(),metadata_used:source.used,last_seq:source.last,max_ver:replay.max_ver,records:source.count,extent_records:replay.extent_records,open:replay.open,open_linked:replay.open_linked})
+}
+
+/// Hash the exact stored bytes, including LF, without loading the complete file.
+pub(crate) fn hash_manifest_file(reader:&mut impl Read,size:u64,hash_id:u8,max_lines:u64)->Result<([u8;32],u64)> {
+    if !matches!(hash_id,1|2){return Err(Error::Invalid);}
+    let mut sha=Sha256::new();let mut b3=Blake3::new();let mut left=size;let mut lines=0u64;let mut last=None;let mut buf=[0u8;4096];
+    while left!=0 {
+        let n=left.min(buf.len() as u64) as usize;
+        reader.read_exact(&mut buf[..n]).map_err(|_|Error::Truncated)?;
+        if hash_id==1{b3.update(&buf[..n])?;}else{sha.update(&buf[..n])?;}
+        lines=lines.checked_add(buf[..n].iter().filter(|&&b|b==10).count() as u64).ok_or(Error::Overflow)?;
+        if lines>max_lines{return Err(Error::Invalid);}last=Some(buf[n-1]);left-=n as u64;
+    }
+    if last.is_some_and(|b|b!=10){return Err(Error::Invalid);}
+    Ok((if hash_id==1{b3.finish()}else{sha.finish()},lines))
+}
