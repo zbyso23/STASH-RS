@@ -1,0 +1,114 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+warning: unused import: `sweep::*`
+ --> tests/rs7_gc.rs:1:36
+  |
+1 | use stash_rs::{baseline::*,core::*,sweep::*,wire::*};
+  |                                    ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+error[E0425]: cannot find function `compact_online` in this scope
+ --> tests/rs7_gc.rs:5:140
+  |
+5 | ...&[("a",b"old"),("b",b"dead")]).unwrap();let r=compact_online(&t.0,1<<20,100,||{append_snapshot(&t.0,"a",3,&mut &b"new"[..],1<<20,1...
+  |                                                  ^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `collect_generation` in this scope
+ --> tests/rs7_gc.rs:6:218
+  |
+6 | ...compact(&t.0,1<<20,100).unwrap();assert_eq!(collect_generation(&t.0,0,1<<20,100).unwrap(),GcOutcome::Pinned);let mut b=Vec::new();...
+  |                                                ^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0433]: cannot find type `GcOutcome` in this scope
+ --> tests/rs7_gc.rs:6:264
+  |
+6 | ...lect_generation(&t.0,0,1<<20,100).unwrap(),GcOutcome::Pinned);let mut b=Vec::new();pin.read_range("a",0,3,&mut b).unwrap();assert_...
+  |                                               ^^^^^^^^^ use of undeclared type `GcOutcome`
+
+error[E0425]: cannot find function `collect_generation` in this scope
+ --> tests/rs7_gc.rs:6:383
+  |
+6 | ...ap();assert_eq!(b,b"old");drop(pin);assert!(collect_generation(&t.0,r.generation_id,1<<20,100).is_err());let blob=gen(&t,r.generat...
+  |                                                ^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `collect_generation` in this scope
+ --> tests/rs7_gc.rs:6:589
+  |
+6 | ...rite(&blob,&orig[..64]).unwrap();assert_eq!(collect_generation(&t.0,0,1<<20,100).unwrap(),GcOutcome::Blocked);assert!(gen(&t,0).ex...
+  |                                                ^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0433]: cannot find type `GcOutcome` in this scope
+ --> tests/rs7_gc.rs:6:635
+  |
+6 | ...lect_generation(&t.0,0,1<<20,100).unwrap(),GcOutcome::Blocked);assert!(gen(&t,0).exists());fs::write(&blob,orig).unwrap();assert_e...
+  |                                               ^^^^^^^^^ use of undeclared type `GcOutcome`
+
+error[E0425]: cannot find function `collect_generation` in this scope
+ --> tests/rs7_gc.rs:6:725
+  |
+6 | ...);fs::write(&blob,orig).unwrap();assert_eq!(collect_generation(&t.0,0,1<<20,100).unwrap(),GcOutcome::Collected);assert!(!gen(&t,0)...
+  |                                                ^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0433]: cannot find type `GcOutcome` in this scope
+ --> tests/rs7_gc.rs:6:771
+  |
+6 | ...lect_generation(&t.0,0,1<<20,100).unwrap(),GcOutcome::Collected);assert!(!gen(&t,0).exists());assert!(gen(&t,r.generation_id).exis...
+  |                                               ^^^^^^^^^ use of undeclared type `GcOutcome`
+
+error[E0425]: cannot find function `compact_online` in this scope
+ --> tests/rs7_gc.rs:7:129
+  |
+7 | ...apshot(&t.0,2,&[("a",b"old")]).unwrap();let r=compact_online(&t.0,1<<20,100,||Ok(())).unwrap();assert!(!r.rebuilt);let active=r.st...
+  |                                                  ^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `compact_online` in this scope
+ --> tests/rs7_gc.rs:7:240
+  |
+7 | ...lt);let active=r.staged.generation_id;assert!(compact_online(&t.0,1<<20,100,||{compact(&t.0,1<<20,100)?;Ok(())}).is_err());assert!...
+  |                                                  ^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `compact_profile_online` in this scope
+    --> tests/rs7_gc.rs:9:287
+     |
+   9 | ...n(&t.0,p,&key,1<<20,100).unwrap();let r=compact_profile_online(&t.0,p,&key,1<<20,100,||{append_profile(&t.0,p,&key,"a",b"new",1...
+     |                                            ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+     |
+note: similarly named function `compact_profile_observed` defined here
+    --> src/profiles.rs:1053:1
+     |
+1053 | pub fn compact_profile_observed(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,observe:impl FnMut(crate::sweep::SwitchStage)->io::Result<()>)->io::Result<crate::sweep::StagedGeneration>{
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+     |
+   9 - #[test]fn profiles_online_gc(){use stash_rs::profiles::*;for p in [Profile::Fast,Profile::Secure]{let t=Temp::new(&format!("{p:?}"));let key=[7;32];create_profile_snapshot(&t.0,p,&key,2,&[("a",b"old")],1<<20).unwrap();let pin=ProfileSnapshot::open(&t.0,p,&key,1<<20,100).unwrap();let r=compact_profile_online(&t.0,p,&key,1<<20,100,||{append_profile(&t.0,p,&key,"a",b"new",1<<20,100)?;Ok(())}).unwrap();assert!(r.rebuilt);assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"new");assert_eq!(collect_profile_generation(&t.0,p,&key,0,1<<20,100).unwrap(),GcOutcome::Pinned);drop(pin);assert_eq!(collect_profile_generation(&t.0,p,&key,0,1<<20,100).unwrap(),GcOutcome::Collected);assert!(!gen(&t,0).exists());}}
+   9 + #[test]fn profiles_online_gc(){use stash_rs::profiles::*;for p in [Profile::Fast,Profile::Secure]{let t=Temp::new(&format!("{p:?}"));let key=[7;32];create_profile_snapshot(&t.0,p,&key,2,&[("a",b"old")],1<<20).unwrap();let pin=ProfileSnapshot::open(&t.0,p,&key,1<<20,100).unwrap();let r=compact_profile_observed(&t.0,p,&key,1<<20,100,||{append_profile(&t.0,p,&key,"a",b"new",1<<20,100)?;Ok(())}).unwrap();assert!(r.rebuilt);assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"new");assert_eq!(collect_profile_generation(&t.0,p,&key,0,1<<20,100).unwrap(),GcOutcome::Pinned);drop(pin);assert_eq!(collect_profile_generation(&t.0,p,&key,0,1<<20,100).unwrap(),GcOutcome::Collected);assert!(!gen(&t,0).exists());}}
+     |
+
+error[E0425]: cannot find function `collect_profile_generation` in this scope
+ --> tests/rs7_gc.rs:9:504
+  |
+9 | ...,1<<20,100).unwrap(),b"new");assert_eq!(collect_profile_generation(&t.0,p,&key,0,1<<20,100).unwrap(),GcOutcome::Pinned);drop(pin);...
+  |                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0433]: cannot find type `GcOutcome` in this scope
+ --> tests/rs7_gc.rs:9:565
+  |
+9 | ...neration(&t.0,p,&key,0,1<<20,100).unwrap(),GcOutcome::Pinned);drop(pin);assert_eq!(collect_profile_generation(&t.0,p,&key,0,1<<20,...
+  |                                               ^^^^^^^^^ use of undeclared type `GcOutcome`
+
+error[E0425]: cannot find function `collect_profile_generation` in this scope
+ --> tests/rs7_gc.rs:9:605
+  |
+9 | ...GcOutcome::Pinned);drop(pin);assert_eq!(collect_profile_generation(&t.0,p,&key,0,1<<20,100).unwrap(),GcOutcome::Collected);assert!...
+  |                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0433]: cannot find type `GcOutcome` in this scope
+ --> tests/rs7_gc.rs:9:666
+  |
+9 | ...neration(&t.0,p,&key,0,1<<20,100).unwrap(),GcOutcome::Collected);assert!(!gen(&t,0).exists());}}
+  |                                               ^^^^^^^^^ use of undeclared type `GcOutcome`
+
+Some errors have detailed explanations: E0425, E0433.
+For more information about an error, try `rustc --explain E0425`.
+warning: `stash-rs` (test "rs7_gc") generated 1 warning
+error: could not compile `stash-rs` (test "rs7_gc") due to 15 previous errors; 1 warning emitted

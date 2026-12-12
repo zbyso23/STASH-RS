@@ -236,7 +236,7 @@ fn validate_locations(out: &mut [Loc]) -> Result<()> {
 struct Pending { path:String, ver:u64, source:usize, batches:BTreeMap<u32,Vec<Loc>>, duplicate:bool }
 fn number(v:J)->Result<u32>{if let J::N(n)=v{Ok(n)}else{Err(Error::Invalid)}}
 fn tx_id(v:J)->Result<String>{let s=string(v)?;if s.len()!=32||!s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Invalid);}Ok(s)}
-struct Replay { live:BTreeMap<String,Version>, last_seq:u64, max_ver:Option<u64>, committed_bytes:u64, manifest_records:usize, extent_records:usize, open:Vec<String>, open_linked:bool }
+struct Replay { applied_max:BTreeMap<String,u64>, live:BTreeMap<String,Version>, last_seq:u64, max_ver:Option<u64>, committed_bytes:u64, manifest_records:usize, extent_records:usize, open:Vec<String>, open_linked:bool }
 fn replay(mut reader: impl BufRead, max:usize, allow_torn:bool, check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {
     replay_lines(max, |line| {
         let n=reader.by_ref().take(1048578).read_until(b'\n',line).map_err(|_|Error::Truncated)?;
@@ -331,7 +331,7 @@ fn replay_fields_history(max:usize,mut next:impl FnMut()->Result<Option<(usize,u
         committed_bytes = committed_bytes.checked_add(n as u64).ok_or(Error::Overflow)?;
     }
     let open_linked=pending.values().any(|t|t.source!=0);
-    Ok(Replay{live,last_seq:seq,max_ver:versions.last().copied(),committed_bytes,manifest_records:records,extent_records:total,open:pending.into_keys().collect(),open_linked})
+    Ok(Replay{applied_max,live,last_seq:seq,max_ver:versions.last().copied(),committed_bytes,manifest_records:records,extent_records:total,open:pending.into_keys().collect(),open_linked})
 }
 /// Extract committed ADD/DEL object, rebuilding the physical index from a strict
 /// uninterrupted scan. Caller must discard output on error (it may be partial).
@@ -390,7 +390,9 @@ fn resolve_extent(blob:&mut BlobReader<File>,index:&[IndexRecord],path:&str,v:&V
 }
 fn extract_impl(dir:&Path,path:&str,budget:u64,max_records:usize,mut out:impl Write,allow_torn:bool,range:Option<(u64,u64)>)->Result<()> {
     validate_path(path.as_bytes())?;
+    let _gate=crate::leases::snapshot_gate(dir).map_err(|_|Error::Invalid)?;
     let (_,g,mut blobs)=open_blobs(dir,budget)?;
+    let _lease=crate::leases::GenerationLease::try_shared(&g).map_err(|_|Error::Invalid)?;
     let count=blobs.len();
     let state=replay_graph(&g,max_records,allow_torn,|_,v|if v.loc.iter().all(|l|usize::from(l.blob)<count){Ok(())}else{Err(Error::Invalid)})?;
     let v=state.live.get(path).ok_or(Error::Invalid)?;
@@ -448,7 +450,8 @@ pub(crate) fn inspect_manifest_tail(dir:&Path,budget:u64,max_records:usize)->Res
 #[derive(Debug,PartialEq,Eq)]
 pub struct ObjectInfo {pub path:String,pub file_ver:u64,pub length:u64}
 pub fn list_objects(dir:&Path,budget:u64,max_records:usize)->Result<Vec<ObjectInfo>>{
- let (_,g,mut blobs)=open_blobs(dir,budget)?;let indices=scan_blobs(&mut blobs,max_records)?;
+ let _gate=crate::leases::snapshot_gate(dir).map_err(|_|Error::Invalid)?;
+ let (_,g,mut blobs)=open_blobs(dir,budget)?;let _lease=crate::leases::GenerationLease::try_shared(&g).map_err(|_|Error::Invalid)?;let indices=scan_blobs(&mut blobs,max_records)?;
  let state=replay_graph(&g,max_records,true,|path,v|{for l in &v.loc{let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())})?;
  state.live.into_iter().map(|(path,v)|{let last=v.loc.last().ok_or(Error::Invalid)?;Ok(ObjectInfo{path,file_ver:v.ver,length:last.offset.checked_add(last.len).ok_or(Error::Overflow)?})}).collect()
 }
@@ -648,6 +651,7 @@ pub(crate) mod profile_json {
     }
     #[cfg(feature="zstd-system")]
     pub(crate) struct ProfileReplay {
+        pub applied_max:BTreeMap<String,u64>,
         pub objects: BTreeMap<String,(u64,Vec<(u8,[u8;32],u64,u64)>)>,
         pub metadata_used: usize,
         pub root_committed_bytes:u64,
@@ -801,7 +805,8 @@ pub fn stage_compaction(dir:&Path,budget:u64,max_records:usize)->std::io::Result
     use crate::sweep as s;
     let _gate=s::gate(dir)?;stage_under_gate(dir,budget,max_records)
 }
-fn stage_under_gate(dir:&Path,budget:u64,max_records:usize)->std::io::Result<crate::sweep::StagedGeneration>{
+fn stage_under_gate(dir:&Path,budget:u64,max_records:usize)->std::io::Result<crate::sweep::StagedGeneration>{stage_with_release(dir,budget,max_records,&mut |_|Ok(()))}
+fn stage_with_release(dir:&Path,budget:u64,max_records:usize,release:&mut dyn FnMut(&Path)->std::io::Result<()>)->std::io::Result<crate::sweep::StagedGeneration>{
     use crate::sweep as s;
     let plan=mark_under_gate(dir,budget,max_records).map_err(s::err)?;
     let (_,source,mut blobs)=open_blobs(dir,budget).map_err(s::err)?;let h=blobs[0].header.clone();
@@ -809,6 +814,7 @@ fn stage_under_gate(dir:&Path,budget:u64,max_records:usize)->std::io::Result<cra
     let lines=state.live.values().try_fold(0usize,|a,v|a.checked_add(s::lines(v.loc.len())).ok_or_else(s::bad))?;if lines>max_records{return Err(s::bad())}
     let (dest,g)=s::reserve(dir,&h)?;
     if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;s::write_alloc(&g,&dest,4,0,a.reserved_through)?;}
+    s::sync(&g.join("alloc"))?;s::sync(&g)?;release(&g)?;
     let bytes=s::copy_frames(&dest,&g,&mut blobs,&plan.frames,budget,|h,b|Ok(verify_store(b,h)?.trailer))?;
     let mut m=std::fs::OpenOptions::new().create_new(true).write(true).open(g.join("manifest.jsonl"))?;let mut seq=1u64;
     for (p,v) in &state.live{let loc:Vec<_>=v.loc.iter().map(|l|format!("[{},\"{}\",\"{}\",\"{}\"]",l.blob,hex(&l.hash),l.offset,l.len)).collect();s::manifest_records(p,v.ver,&loc,|op,fields|{writeln!(m,"{{\"seq\":\"{seq}\",\"op\":\"{op}\",{}",&fields[1..])?;seq+=1;Ok(())})?;}m.sync_all()?;s::finish(&g)?;
@@ -825,4 +831,25 @@ pub fn compact_observed(dir:&Path,budget:u64,max_records:usize,observe:impl FnMu
     let _gate=crate::sweep::gate(dir)?;
     let staged=stage_under_gate(dir,budget,max_records)?;
     crate::sweep::publish(dir,&staged,observe)?;Ok(staged)
+}
+
+/// Concurrent opaque copy; if the source changes, rebuild under Freeze.
+pub fn compact_online(dir:&Path,budget:u64,max_records:usize,during:impl FnMut()->std::io::Result<()>)->std::io::Result<crate::sweep::OnlineCompaction>{
+    crate::sweep::online(dir,usize::try_from(budget).map_err(|_|crate::sweep::bad())?,max_records,during,|release|stage_with_release(dir,budget,max_records,release))
+}
+/// Collect one older generation after full active Mark validation.
+pub fn collect_generation(dir:&Path,id:u64,budget:u64,max_records:usize)->std::io::Result<crate::sweep::GcOutcome>{
+    use crate::sweep as s;
+    s::collect(dir,id,|old,_|{
+        mark_under_gate(dir,budget,max_records).map_err(s::err)?;
+        let (_,g,_)=open_blobs(dir,budget).map_err(s::err)?;
+        let current=replay_graph(&g,max_records,false,|_,_|Ok(())).map_err(s::err)?;
+        let prior=replay_graph(old,max_records,true,|_,_|Ok(())).map_err(s::err)?;
+        for (path,v) in prior.live{
+            // A missing path is safe only when the verified current history
+            // proves that version (or a newer committed version) was applied.
+            if current.applied_max.get(&path).is_none_or(|n|*n<v.ver){return Err(s::bad())}
+            if let Some(now)=current.live.get(&path){if now.ver==v.ver&&*now!=v{return Err(s::bad())}}
+        }Ok(())
+    })
 }

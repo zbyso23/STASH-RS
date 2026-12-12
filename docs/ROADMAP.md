@@ -163,3 +163,6 @@ See RS7BC_SWEEP.md. New shared destination builder, BASELINE and FAST/SECURE sta
 
 ### RS.7D checkpoint — STANDARD offline switch
 Implemented continuous writer gate through Mark/Sweep/verified atomic root publication; active-generation append (BASELINE and FAST/SECURE), retained pins and repeated parity compaction. See `RS7D_SWITCH.md` for precise scope and remaining online delta merge, verification and crash gates. Targeted debug RS7 tests passed 12 full feature / 8 scalar. RS.7D is partial until concurrent Freeze/Merge is implemented and complete regression performed.
+
+### RS.7D.3 / RS.7E checkpoint — concurrent opaque Sweep + explicit conservative GC
+See RS7DE_ONLINE_GC.md. Online copy releases writer gate after Mark/reservations, revalidates source at Freeze and rebuilds under lock if changed. Incremental bounded delta merge remains open. Explicit older-generation collection protects active roots and reader/compactor leases, validates live extents and parity, and requires cross-generation version-history proof. Retirement rename is durable, interrupted-retirement cleanup remains open. Targeted RS7 matrix 20/20 full-feature debug/release and 13/13 scalar debug/release; whole-project regression not rerun. No HARDENED or emergency prune. No new dependencies/unsafe. RS7D.3/E implemented subsets, not fully conformant.

@@ -132,7 +132,7 @@ pub(crate) fn replay_profile_history(generation:&Path,header:&Header,chain:&mut 
 fn replay_profile_graph_impl(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize,all_extents:bool,mut verify:impl FnMut(&str,u64,u8,[u8;32],u64,u64,bool)->Result<()>)->Result<ProfileReplay>{
     let mut source=Graph::open(generation,header,keys,chain,budget,max)?;
     let replay=replay_fields_history(max,||source.next(),|path,v|{for l in &v.loc {if l.blob>=header.blob_count{return Err(Error::Invalid);}verify(path,v.ver,l.blob,l.hash,l.offset,l.len,v.loc.len()==1)?;}Ok(())},all_extents)?;
-    Ok(ProfileReplay{objects:replay.live.into_iter().map(|(p,v)|(p,(v.ver,v.loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))).collect(),metadata_used:source.used,root_committed_bytes:source.root_committed_bytes,last_seq:source.last,max_ver:replay.max_ver,records:source.count,extent_records:replay.extent_records,open:replay.open,open_linked:replay.open_linked})
+    Ok(ProfileReplay{applied_max:replay.applied_max,objects:replay.live.into_iter().map(|(p,v)|(p,(v.ver,v.loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))).collect(),metadata_used:source.used,root_committed_bytes:source.root_committed_bytes,last_seq:source.last,max_ver:replay.max_ver,records:source.count,extent_records:replay.extent_records,open:replay.open,open_linked:replay.open_linked})
 }
 
 /// Hash the exact stored bytes, including LF, without loading the complete file.

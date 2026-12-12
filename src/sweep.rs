@@ -41,3 +41,51 @@ pub(crate) fn publish(dir:&Path,s:&StagedGeneration,mut observe:impl FnMut(Switc
     observe(SwitchStage::RootReplaced)?;
     sync(dir)?;observe(SwitchStage::RootDurable)?;Ok(())
 }
+
+/// Optimistic concurrent copy result. A changed source is rebuilt under the
+/// final exclusive gate; this is not yet a bounded incremental delta merge.
+#[derive(Debug)]
+pub struct OnlineCompaction {pub staged:StagedGeneration,pub rebuilt:bool}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum GcOutcome {Collected,Pinned,Blocked}
+fn root_at(dir:&Path)->io::Result<Root>{Root::decode(&fs::read(dir.join("root.current"))?).map_err(err)}
+fn standard(dir:&Path)->io::Result<()>{match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),_=>Err(bad())}}
+// Fingerprint metadata and append-only blob lengths under the writer gate.
+// This detects cooperative writes, not hostile in-place file replacement.
+fn stamp(dir:&Path,root:&Root,budget:usize,max_records:usize)->io::Result<[u8;32]>{
+    use std::io::Read;use crate::core::Sha256;
+    if budget<4096{return Err(bad())}
+    let g=dir.join(format!("generation-{:016X}",root.generation_id));let mut h=Sha256::new();h.update(&root.encode()).map_err(err)?;
+    let mut count=0usize;let mut buf=[0u8;4096];
+    for sub in ["alloc","submanifests","frames","index"]{
+        let mut paths=Vec::new();for entry in fs::read_dir(g.join(sub))?{let e=entry?;count=count.checked_add(1).ok_or_else(bad)?;if count>max_records.saturating_add(1024)||count.saturating_mul(128)>budget{return Err(bad())}if !e.file_type()?.is_file(){return Err(bad())}paths.push(e.path());}paths.sort();
+        for p in paths{let name=p.file_name().and_then(|n|n.to_str()).ok_or_else(bad)?;h.update(sub.as_bytes()).map_err(err)?;h.update(&(name.len() as u64).to_le_bytes()).map_err(err)?;h.update(name.as_bytes()).map_err(err)?;let mut f=File::open(p)?;h.update(&f.metadata()?.len().to_le_bytes()).map_err(err)?;if sub!="frames"{loop{let n=f.read(&mut buf)?;if n==0{break}h.update(&buf[..n]).map_err(err)?;}}}
+    }
+    let mut f=File::open(g.join("manifest.jsonl"))?;loop{let n=f.read(&mut buf)?;if n==0{break}h.update(&buf[..n]).map_err(err)?;}
+    Ok(h.finish())
+}
+/// `stage` must invoke release only after source state, open blob handles,
+/// destination IDs and destination allocators have been captured durably.
+pub(crate) fn online(dir:&Path,budget:usize,max_records:usize,mut during:impl FnMut()->io::Result<()>,mut stage:impl FnMut(&mut dyn FnMut(&Path)->io::Result<()>)->io::Result<StagedGeneration>)->io::Result<OnlineCompaction>{
+    standard(dir)?;let mut lock=Some(gate(dir)?);let source=root_at(dir)?;let before=stamp(dir,&source,budget,max_records)?;
+    let source_path=dir.join(format!("generation-{:016X}",source.generation_id));let _source_pin=crate::leases::GenerationLease::try_shared(&source_path)?;
+    let mut dest_pin=None;
+    let mut staged=stage(&mut |g|{dest_pin=Some(crate::leases::GenerationLease::try_shared(g)?);drop(lock.take());during()})?;
+    let _freeze=gate(dir)?;let current=root_at(dir)?;if current!=source{return Err(io::Error::other("source generation changed during Sweep"))}
+    let rebuilt=stamp(dir,&current,budget,max_records)?!=before;
+    if rebuilt{staged=stage(&mut |_|Ok(()))?;}
+    publish(dir,&staged,|_|Ok(()))?;drop(dest_pin);Ok(OnlineCompaction{staged,rebuilt})
+}
+/// Explicit collection only. Validate the authoritative generation before
+/// moving an older directory out of the generation namespace and deleting it.
+pub(crate) fn collect(dir:&Path,id:u64,verify:impl FnOnce(&Path,&Header)->io::Result<()>)->io::Result<GcOutcome>{
+    standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;if id>=root.generation_id{return Err(bad())}
+    let g=dir.join(format!("generation-{id:016X}"));if !fs::symlink_metadata(&g)?.file_type().is_dir(){return Err(bad())}
+    let lease=match crate::leases::GenerationLease::try_exclusive(&g){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(GcOutcome::Pinned),Err(e)=>return Err(e)};
+    let mut f=File::open(g.join("frames/blob-00.stash"))?;let mut b=[0;64];use std::io::Read;f.read_exact(&mut b)?;let h=Header::decode(&b).map_err(err)?;if h.archive_id!=root.archive_id||h.generation_id!=id{return Err(bad())}drop(f);
+    if verify(&g,&h).is_err(){return Ok(GcOutcome::Blocked)}
+    // A previous Switch may have returned after rename but before fsync.
+    sync(&dir.join("root.current"))?;sync(dir)?;
+    let retired=dir.join(format!("retired-{id:016X}"));match fs::symlink_metadata(&retired){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
+    fs::rename(&g,&retired)?;sync(dir)?;fs::remove_dir_all(&retired)?;sync(dir)?;drop(lease);Ok(GcOutcome::Collected)
+}

@@ -1026,8 +1026,8 @@ pub fn stage_profile_compaction(dir:&Path,profile:Profile,dek:&[u8;32],budget:us
     use crate::sweep as s;
     let _gate=s::gate(dir)?;stage_profile_under_gate(dir,profile,dek,budget,max_records)
 }
-fn stage_profile_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{
-    use crate::{sweep as s,baseline::MarkedFrame,core::BlobReader};use std::collections::BTreeMap;
+fn profile_mark_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<(ProfileSnapshot,Vec<crate::core::BlobReader<File>>,Vec<crate::baseline::MarkedFrame>,BTreeSet<u32>)>{
+    use crate::{baseline::MarkedFrame,core::BlobReader};use std::collections::BTreeMap;
     let mut snap=ProfileSnapshot::open_under_writer_gate(dir,profile,dek,budget,max_records)?;
     let mut wanted=BTreeSet::new();
     for o in snap.list(){snap.read_range_observed(&o.path,0,o.length,io::sink(),|b,off|{wanted.insert((b,off));})?;}
@@ -1037,8 +1037,16 @@ fn stage_profile_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,
     if !wanted.is_empty(){return Err(bad())}
     for id in live_groups{let ms=groups.get(&id).ok_or_else(bad)?;let t=&ms[0].1;let(k,m,q)=(t.group_k as usize,t.group_m as usize,t.frame_quanta);let n=k+m;if ms.len()!=n||ms.iter().map(|(i,_)|all[*i].blob).collect::<BTreeSet<_>>().len()<2||u64::from(q)*4096*(2*n+k+4) as u64>budget as u64{return Err(bad())}let mut frames=vec![None;n];for(i,t)in ms{let slot=frames.get_mut(t.group_index as usize).ok_or_else(bad)?;if slot.is_some()||(t.group_k as usize,t.group_m as usize,t.frame_quanta)!=(k,m,q){return Err(bad())}let f=&all[*i];*slot=Some(blobs[f.blob as usize].read_raw_at_bounded(f.record.physical_offset,budget as u64).map_err(err)?);chosen.insert(*i);}crate::profile_recovery::recover_profile_group(&h,Some(&keys),id,q,k,m,&frames,budget).map_err(err)?;}
     let frames:Vec<_>=all.into_iter().enumerate().filter_map(|(i,f)|chosen.contains(&i).then_some(f)).collect();
+    Ok((snap,blobs,frames,groups.keys().copied().collect()))
+}
+fn stage_profile_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{stage_profile_release(dir,profile,dek,budget,max_records,&mut |_|Ok(()))}
+fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,release:&mut dyn FnMut(&Path)->io::Result<()>)->io::Result<crate::sweep::StagedGeneration>{
+    use crate::sweep as s;
+    let (snap,mut blobs,frames,groups)=profile_mark_under_gate(dir,profile,dek,budget,max_records)?;
+    let h=snap.h.clone();let source=dir.join(format!("generation-{:016X}",h.generation_id));let keys=derive_keys(dek,&h.archive_id);
     let lines=snap.objects.values().try_fold(0usize,|a,(_,ls)|a.checked_add(s::lines(ls.len())).ok_or_else(bad))?;if lines>max_records{return Err(bad())}
-    let (dest,g)=s::reserve(dir,&h)?;s::write_alloc(&g,&dest,2,0,lines as u64+1)?;for b in 0..h.blob_count{let a=s::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),&h,3,b)?;if frames.iter().any(|f|f.blob==b&&f.record.frame_ordinal>=a.reserved_through){return Err(bad())}s::write_alloc(&g,&dest,3,b,a.reserved_through)?;}if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;if groups.keys().any(|id|u64::from(*id)>=a.reserved_through){return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through)?;}s::sync(&g.join("alloc"))?;s::sync(&g)?;
+    let (dest,g)=s::reserve(dir,&h)?;s::write_alloc(&g,&dest,2,0,lines as u64+1)?;for b in 0..h.blob_count{let a=s::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),&h,3,b)?;if frames.iter().any(|f|f.blob==b&&f.record.frame_ordinal>=a.reserved_through){return Err(bad())}s::write_alloc(&g,&dest,3,b,a.reserved_through)?;}if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;if groups.iter().any(|id|u64::from(*id)>=a.reserved_through){return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through)?;}s::sync(&g.join("alloc"))?;s::sync(&g)?;
+    release(&g)?;
     let bytes=s::copy_frames(&dest,&g,&mut blobs,&frames,budget as u64,|h,b|crate::profile_recovery::verify_member(h,Some(&keys),b,budget))?;
     let mut journal=OpenOptions::new().create_new(true).write(true).open(g.join("manifest.jsonl"))?;let mut chain=ManifestChain::new(&h.archive_id,dest.generation_id,"manifest.jsonl").map_err(err)?;let mut seq=1u64;
     for (p,(v,ls)) in &snap.objects{let loc:Vec<_>=ls.iter().map(|(b,hash,off,len)|format!("[{b},\"{}\",\"{off}\",\"{len}\"]",hex(hash))).collect();s::manifest_records(p,*v,&loc,|op,fields|{let line=if h.encrypted(){chain.seal_record(&keys,seq,&format!("{op}_ENC"),fields,budget).map_err(err)?}else{format!("{{\"seq\":\"{seq}\",\"op\":\"{op}\",{}\n",&fields[1..]).into_bytes()};if line.len()>budget||line.len()>1048577{return Err(bad())}journal.write_all(&line)?;seq+=1;Ok(())})?;}journal.sync_all()?;s::finish(&g)?;
@@ -1055,3 +1063,17 @@ pub fn compact_profile_observed(dir:&Path,profile:Profile,dek:&[u8;32],budget:us
     let staged=stage_profile_under_gate(dir,profile,dek,budget,max_records)?;
     crate::sweep::publish(dir,&staged,observe)?;Ok(staged)
 }
+
+/// Optimistic concurrent copy with exclusive rebuild fallback.
+pub fn compact_profile_online(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,during:impl FnMut()->io::Result<()>)->io::Result<crate::sweep::OnlineCompaction>{crate::sweep::online(dir,budget,max_records,during,|release|stage_profile_release(dir,profile,dek,budget,max_records,release))}
+/// Explicit GC, requiring successful profile-specific active Mark validation.
+pub fn collect_profile_generation(dir:&Path,profile:Profile,dek:&[u8;32],id:u64,budget:usize,max_records:usize)->io::Result<crate::sweep::GcOutcome>{crate::sweep::collect(dir,id,|old,old_h|{
+    let (snap,_,_,_)=profile_mark_under_gate(dir,profile,dek,budget,max_records)?;
+    let h=&snap.h;if old_h.hash_id!=h.hash_id||old_h.codec_id!=h.codec_id||old_h.encrypted()!=h.encrypted(){return Err(bad())}
+    let keys=derive_keys(dek,&h.archive_id);let g=dir.join(format!("generation-{:016X}",h.generation_id));
+    let mut chain=ManifestChain::new(&h.archive_id,h.generation_id,"manifest.jsonl").map_err(err)?;
+    let current=profile_json::replay_profile_graph(&g,h,&mut chain,&keys,budget,max_records).map_err(err)?;
+    let mut chain=ManifestChain::new(&h.archive_id,old_h.generation_id,"manifest.jsonl").map_err(err)?;
+    let prior=profile_json::replay_profile_graph(old,old_h,&mut chain,&keys,budget,max_records).map_err(err)?;
+    for (path,v) in prior.objects{if current.applied_max.get(&path).is_none_or(|n|*n<v.0){return Err(bad())}if let Some(now)=current.objects.get(&path){if now.0==v.0&&*now!=v{return Err(bad())}}}Ok(())
+})}
