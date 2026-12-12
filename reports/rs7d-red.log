@@ -1,0 +1,70 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0432]: unresolved import `stash_rs::sweep::SwitchStage`
+ --> tests/rs7_switch.rs:1:36
+  |
+1 | use stash_rs::{baseline::*,core::*,sweep::SwitchStage,wire::Root};
+  |                                    ^^^^^^^-----------
+  |                                           |
+  |                                           no `SwitchStage` in `sweep`
+
+error[E0425]: cannot find function `compact_observed` in this scope
+ --> tests/rs7_switch.rs:5:243
+  |
+5 | ...&mut &b"new"[..],65536,100).unwrap();assert!(compact_observed(&t.0,65536,100,|s|{if s==SwitchStage::DestinationDurable{assert!(app...
+  |                                                 ^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `compact` in this scope
+ --> tests/rs7_switch.rs:5:477
+  |
+5 | ...}Ok(())}).is_err());assert_eq!(root(&t),0);let r=compact(&t.0,65536,100).unwrap();assert_eq!(r.generation_id,2);assert_eq!(root(&t...
+  |                                                     ^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `compact_profile` in this scope
+   --> tests/rs7_switch.rs:7:293
+    |
+  7 | ...p,&key,"a",b"new",1<<20,100).unwrap();let r=compact_profile(&t.0,p,&key,1<<20,100).unwrap();assert_eq!(r.generation_id,1);append...
+    |                                                ^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `extract_profile` defined here
+   --> src/profiles.rs:747:1
+    |
+747 | / pub fn extract_profile(
+748 | |     dir: &Path,
+749 | |     profile: Profile,
+750 | |     dek: &[u8; 32],
+...   |
+753 | |     max_records: usize,
+754 | | ) -> io::Result<Vec<u8>> {
+    | |________________________^
+help: a function with a similar name exists
+    |
+  7 - #[test]fn profiles_switch_append_twice(){use stash_rs::profiles::*;for p in [Profile::Fast,Profile::Secure]{let t=Temp::new(&format!("{p:?}"));let key=[7;32];create_profile_snapshot(&t.0,p,&key,2,&[("a",b"old")],1<<20).unwrap();append_profile(&t.0,p,&key,"a",b"new",1<<20,100).unwrap();let r=compact_profile(&t.0,p,&key,1<<20,100).unwrap();assert_eq!(r.generation_id,1);append_profile(&t.0,p,&key,"b",b"next",1<<20,100).unwrap();assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"new");compact_profile(&t.0,p,&key,1<<20,100).unwrap();append_profile(&t.0,p,&key,"a",b"latest",1<<20,100).unwrap();assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"latest");assert_eq!(extract_profile(&t.0,p,&key,"b",1<<20,100).unwrap(),b"next");}}
+  7 + #[test]fn profiles_switch_append_twice(){use stash_rs::profiles::*;for p in [Profile::Fast,Profile::Secure]{let t=Temp::new(&format!("{p:?}"));let key=[7;32];create_profile_snapshot(&t.0,p,&key,2,&[("a",b"old")],1<<20).unwrap();append_profile(&t.0,p,&key,"a",b"new",1<<20,100).unwrap();let r=extract_profile(&t.0,p,&key,1<<20,100).unwrap();assert_eq!(r.generation_id,1);append_profile(&t.0,p,&key,"b",b"next",1<<20,100).unwrap();assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"new");compact_profile(&t.0,p,&key,1<<20,100).unwrap();append_profile(&t.0,p,&key,"a",b"latest",1<<20,100).unwrap();assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"latest");assert_eq!(extract_profile(&t.0,p,&key,"b",1<<20,100).unwrap(),b"next");}}
+    |
+
+error[E0425]: cannot find function `compact_profile` in this scope
+   --> tests/rs7_switch.rs:7:501
+    |
+  7 | ...&t.0,p,&key,"a",1<<20,100).unwrap(),b"new");compact_profile(&t.0,p,&key,1<<20,100).unwrap();append_profile(&t.0,p,&key,"a",b"lat...
+    |                                                ^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `extract_profile` defined here
+   --> src/profiles.rs:747:1
+    |
+747 | / pub fn extract_profile(
+748 | |     dir: &Path,
+749 | |     profile: Profile,
+750 | |     dek: &[u8; 32],
+...   |
+753 | |     max_records: usize,
+754 | | ) -> io::Result<Vec<u8>> {
+    | |________________________^
+help: a function with a similar name exists
+    |
+  7 - #[test]fn profiles_switch_append_twice(){use stash_rs::profiles::*;for p in [Profile::Fast,Profile::Secure]{let t=Temp::new(&format!("{p:?}"));let key=[7;32];create_profile_snapshot(&t.0,p,&key,2,&[("a",b"old")],1<<20).unwrap();append_profile(&t.0,p,&key,"a",b"new",1<<20,100).unwrap();let r=compact_profile(&t.0,p,&key,1<<20,100).unwrap();assert_eq!(r.generation_id,1);append_profile(&t.0,p,&key,"b",b"next",1<<20,100).unwrap();assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"new");compact_profile(&t.0,p,&key,1<<20,100).unwrap();append_profile(&t.0,p,&key,"a",b"latest",1<<20,100).unwrap();assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"latest");assert_eq!(extract_profile(&t.0,p,&key,"b",1<<20,100).unwrap(),b"next");}}
+  7 + #[test]fn profiles_switch_append_twice(){use stash_rs::profiles::*;for p in [Profile::Fast,Profile::Secure]{let t=Temp::new(&format!("{p:?}"));let key=[7;32];create_profile_snapshot(&t.0,p,&key,2,&[("a",b"old")],1<<20).unwrap();append_profile(&t.0,p,&key,"a",b"new",1<<20,100).unwrap();let r=compact_profile(&t.0,p,&key,1<<20,100).unwrap();assert_eq!(r.generation_id,1);append_profile(&t.0,p,&key,"b",b"next",1<<20,100).unwrap();assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"new");extract_profile(&t.0,p,&key,1<<20,100).unwrap();append_profile(&t.0,p,&key,"a",b"latest",1<<20,100).unwrap();assert_eq!(extract_profile(&t.0,p,&key,"a",1<<20,100).unwrap(),b"latest");assert_eq!(extract_profile(&t.0,p,&key,"b",1<<20,100).unwrap(),b"next");}}
+    |
+
+Some errors have detailed explanations: E0425, E0432.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs7_switch") due to 5 previous errors

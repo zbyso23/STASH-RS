@@ -1,0 +1,25 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+warning: unused imports: `baseline::MarkedFrame` and `core::BlobReader`
+    --> src/profiles.rs:1026:28
+     |
+1026 |     use crate::{sweep as s,baseline::MarkedFrame,core::BlobReader};use std::collections::BTreeMap;
+     |                            ^^^^^^^^^^^^^^^^^^^^^ ^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `std::collections::BTreeMap`
+    --> src/profiles.rs:1026:72
+     |
+1026 |     use crate::{sweep as s,baseline::MarkedFrame,core::BlobReader};use std::collections::BTreeMap;
+     |                                                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `stash-rs` (lib) generated 2 warnings (run `cargo fix --lib -p stash-rs` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.49s
+     Running tests/rs7_switch.rs (target/debug/build/stash-rs/41de82697c088d4e/out/rs7_switch-41de82697c088d4e)
+
+running 2 tests
+test baseline_switch_crash_and_pin ... ok
+test profiles_switch_append_twice ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+

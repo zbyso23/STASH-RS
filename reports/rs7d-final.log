@@ -1,0 +1,32 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.53s
+     Running tests/rs7_mark.rs (target/debug/build/stash-rs/ce59c05cb85f3c52/out/rs7_mark-ce59c05cb85f3c52)
+
+running 4 tests
+test mark_packed_frame_once ... ok
+test mark_linked_live_versions_only ... ok
+test mark_dead_group_members_and_refuse_missing_parity ... ok
+test mark_keeps_parity_siblings ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/rs7_sweep.rs (target/debug/build/stash-rs/b405ecc62f54a67a/out/rs7_sweep-b405ecc62f54a67a)
+
+running 3 tests
+test baseline_sweep_preserves_live_and_root ... ok
+test profile_opaque_sweep ... ok
+test profile_sweep_parity_and_failed_key ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/rs7_switch.rs (target/debug/build/stash-rs/41de82697c088d4e/out/rs7_switch-41de82697c088d4e)
+
+running 5 tests
+test baseline_switch_crash_and_pin ... ok
+test switch_boundaries_and_stale_stage ... ok
+test baseline_parity_switch_append ... ok
+test profiles_switch_append_twice ... ok
+test profile_parity_repeated_switch ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+

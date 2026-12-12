@@ -1,0 +1,28 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.03s
+     Running tests/rs7_mark.rs (target/debug/build/stash-rs/4188ae0fa2dd93f6/out/rs7_mark-4188ae0fa2dd93f6)
+
+running 4 tests
+test mark_packed_frame_once ... ok
+test mark_linked_live_versions_only ... ok
+test mark_dead_group_members_and_refuse_missing_parity ... ok
+test mark_keeps_parity_siblings ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/rs7_sweep.rs (target/debug/build/stash-rs/17fdb09a7df5624f/out/rs7_sweep-17fdb09a7df5624f)
+
+running 1 test
+test baseline_sweep_preserves_live_and_root ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/rs7_switch.rs (target/debug/build/stash-rs/5fb07fb0381d7e69/out/rs7_switch-5fb07fb0381d7e69)
+
+running 3 tests
+test baseline_switch_crash_and_pin ... ok
+test switch_boundaries_and_stale_stage ... ok
+test baseline_parity_switch_append ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+

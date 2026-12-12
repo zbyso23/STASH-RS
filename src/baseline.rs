@@ -415,8 +415,8 @@ fn extract_impl(dir:&Path,path:&str,budget:u64,max_records:usize,mut out:impl Wr
 pub(crate) struct AppendInspection {pub max_group:u32,pub header:Header,pub generation:std::path::PathBuf,pub last_seq:u64,pub max_ver:Option<u64>,pub next_ordinals:Vec<u64>,pub records:usize,pub manifest_records:usize,pub extent_records:usize,pub open:Vec<String>,pub live:BTreeMap<String,u64>}
 pub(crate) fn inspect_append_mode(dir:&Path,budget:u64,max_records:usize,parity:bool)->Result<AppendInspection>{inspect_append_graph_mode(dir,budget,max_records,parity,false)}
 pub(crate) fn inspect_append_graph_mode(dir:&Path,budget:u64,max_records:usize,parity:bool,linked:bool)->Result<AppendInspection>{
-    let (root,g,mut blobs)=open_blobs(dir,budget)?;
-    if root.generation_id!=0 || (blobs[0].header.parity_scheme!=0)!=parity || (!parity && blobs[0].header.mode!=0){return Err(Error::Unsupported);}
+    let (_,g,mut blobs)=open_blobs(dir,budget)?;
+    if (blobs[0].header.parity_scheme!=0)!=parity || (!parity && blobs[0].header.mode!=0){return Err(Error::Unsupported);}
     let indices=scan_blobs(&mut blobs,max_records)?;
     let check=|path:&str,v:&Version|{for l in &v.loc{let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())};
     let state=if linked{replay_graph(&g,max_records,false,check)?}else{replay(BufReader::new(File::open(g.join("manifest.jsonl")).map_err(|_|Error::Truncated)?),max_records,false,check)?};
@@ -799,7 +799,11 @@ fn mark_under_gate(dir:&Path,budget:u64,max_records:usize)->Result<CompactionMar
 /// No switch, deletion, or concurrent delta merge is performed.
 pub fn stage_compaction(dir:&Path,budget:u64,max_records:usize)->std::io::Result<crate::sweep::StagedGeneration>{
     use crate::sweep as s;
-    let _gate=s::gate(dir)?;let plan=mark_under_gate(dir,budget,max_records).map_err(s::err)?;
+    let _gate=s::gate(dir)?;stage_under_gate(dir,budget,max_records)
+}
+fn stage_under_gate(dir:&Path,budget:u64,max_records:usize)->std::io::Result<crate::sweep::StagedGeneration>{
+    use crate::sweep as s;
+    let plan=mark_under_gate(dir,budget,max_records).map_err(s::err)?;
     let (_,source,mut blobs)=open_blobs(dir,budget).map_err(s::err)?;let h=blobs[0].header.clone();
     let state=replay_graph(&source,max_records,true,|_,_|Ok(())).map_err(s::err)?;
     let lines=state.live.values().try_fold(0usize,|a,v|a.checked_add(s::lines(v.loc.len())).ok_or_else(s::bad))?;if lines>max_records{return Err(s::bad())}
@@ -813,4 +817,12 @@ pub fn stage_compaction(dir:&Path,budget:u64,max_records:usize)->std::io::Result
     let replay=replay_graph(&g,max_records,false,|path,v|{for l in &v.loc{let i=l.blob as usize;resolve_extent(check.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())}).map_err(s::err)?;
     if replay.live!=state.live{return Err(s::bad())}
     Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:plan.frames.len(),copied_bytes:bytes})
+}
+
+/// Offline STANDARD compaction. Holds writer gate from Mark through durable Switch.
+pub fn compact(dir:&Path,budget:u64,max_records:usize)->std::io::Result<crate::sweep::StagedGeneration>{compact_observed(dir,budget,max_records,|_|Ok(()))}
+pub fn compact_observed(dir:&Path,budget:u64,max_records:usize,observe:impl FnMut(crate::sweep::SwitchStage)->std::io::Result<()>)->std::io::Result<crate::sweep::StagedGeneration>{
+    let _gate=crate::sweep::gate(dir)?;
+    let staged=stage_under_gate(dir,budget,max_records)?;
+    crate::sweep::publish(dir,&staged,observe)?;Ok(staged)
 }

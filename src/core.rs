@@ -740,12 +740,11 @@ fn append_impl(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u
     // This subset never creates optional manifest/frame/group allocators. A
     // writer using them must not be silently reopened with derived counters.
     if fs::read_dir(inspected.generation.join("alloc"))?.next().is_some(){return Err(invalid(Error::Unsupported));}
-    for e in fs::read_dir(dir)?{let e=e?;let name=e.file_name();let n=name.to_string_lossy();if e.file_type()?.is_dir()&&n.starts_with("generation-")&&n!="generation-0000000000000000"{return Err(invalid(Error::Unsupported));}}
     let read_alloc=|name:&str,kind:u8|->io::Result<AllocState>{
         let mut file=File::open(dir.join("alloc").join(name))?;let mut b=[0;64];file.read_exact(&mut b)?;
         if file.read(&mut[0;1])?!=0{return Err(invalid(Error::Invalid));}
         let a=AllocState::decode(&b).map_err(invalid)?;
-        if a.kind!=kind||a.archive_id!=h.archive_id||a.generation_id!=0{return Err(invalid(Error::Invalid));}Ok(a)
+        if a.kind!=kind||a.archive_id!=h.archive_id||a.generation_id!=if kind<2{0}else{h.generation_id}{return Err(invalid(Error::Invalid));}Ok(a)
     };
     let ga=read_alloc("generation.alloc",0)?;if ga.reserved_through<=h.generation_id{return Err(invalid(Error::Invalid));}
     let mut va=read_alloc("filever.alloc",1)?;
@@ -949,16 +948,15 @@ fn append_parity_impl(dir:&Path,path:&str,mut input:ParityInput<'_>,budget:usize
     let g=inspected.generation.clone();
     let k=h.parity_k as usize;let m=h.parity_m as usize;
     if (k+m).div_ceil(h.blob_count as usize)>m || h.max_frame_size()>64*1024*1024{return Err(invalid(Error::Unsupported));}
-    for e in fs::read_dir(dir)?{let e=e?;let n=e.file_name();let n=n.to_string_lossy();if e.file_type()?.is_dir()&&n.starts_with("generation-")&&n!="generation-0000000000000000"{return Err(invalid(Error::Unsupported));}}
     for e in fs::read_dir(g.join("alloc"))?{let n=e?.file_name();if n!="groups.alloc" && n!="groups.alloc.tmp"{return Err(invalid(Error::Unsupported));}}
     let read_alloc=|p:&Path,kind:u8|->io::Result<AllocState>{
         let mut f=File::open(p)?;let mut b=[0;64];f.read_exact(&mut b)?;if f.read(&mut[0;1])?!=0{return Err(invalid(Error::Invalid));}
-        let a=AllocState::decode(&b).map_err(invalid)?;if a.kind!=kind||a.archive_id!=h.archive_id||a.generation_id!=0{return Err(invalid(Error::Invalid));}Ok(a)
+        let a=AllocState::decode(&b).map_err(invalid)?;if a.kind!=kind||a.archive_id!=h.archive_id||a.generation_id!=if kind<2{0}else{h.generation_id}{return Err(invalid(Error::Invalid));}Ok(a)
     };
     let ap=dir.join("alloc");let vp=ap.join("filever.alloc");let gp=g.join("alloc/groups.alloc");
     let ga=read_alloc(&ap.join("generation.alloc"),0)?;
     let mut va=read_alloc(&vp,1)?;let mut gr=read_alloc(&gp,4)?;
-    if ga.reserved_through==0 || va.reserved_through==0 || gr.reserved_through==0 || inspected.max_ver.is_some_and(|v|v>=va.reserved_through) || u64::from(inspected.max_group)>=gr.reserved_through{return Err(invalid(Error::Invalid));}
+    if ga.reserved_through<=h.generation_id || va.reserved_through==0 || gr.reserved_through==0 || inspected.max_ver.is_some_and(|v|v>=va.reserved_through) || u64::from(inspected.max_group)>=gr.reserved_through{return Err(invalid(Error::Invalid));}
     let ver=va.reserved_through;let first=gr.reserved_through;
     let q=h.max_frame_quanta;let size=usize::try_from(h.max_frame_size()).map_err(|_|invalid(Error::Overflow))?;
     let slen=usize::try_from(parity_shard_len(q).map_err(invalid)?).map_err(|_|invalid(Error::Overflow))?;
