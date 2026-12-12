@@ -1,0 +1,9 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.97s
+     Running tests/rs6_gap_packed_parity.rs (target/debug/build/stash-rs/8b57690be89f5a3a/out/rs6_gap_packed_parity-8b57690be89f5a3a)
+
+running 1 test
+test packed_parity_snapshot_recovery_and_mutation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+

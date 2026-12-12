@@ -1,0 +1,26 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0425]: cannot find function `create_profile_packed_parity_snapshot` in this scope
+   --> tests/rs6_gap_packed_parity.rs:10:4
+    |
+ 10 |    create_profile_packed_parity_snapshot(&dir,p,&key,4,&objs,budget,ProfileLayout{blob_count:3,linked_manifest:true},ProfileParity{...
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `create_profile_packed_snapshot` defined here
+   --> src/profiles.rs:107:1
+    |
+107 | / pub fn create_profile_packed_snapshot(
+108 | |     dir: &Path,
+109 | |     profile: Profile,
+110 | |     dek: &[u8; 32],
+...   |
+113 | |     budget: usize,
+114 | | ) -> io::Result<()> {
+    | |___________________^
+help: a function with a similar name exists
+    |
+ 10 -    create_profile_packed_parity_snapshot(&dir,p,&key,4,&objs,budget,ProfileLayout{blob_count:3,linked_manifest:true},ProfileParity{scheme,k:2,m:1}).unwrap();
+ 10 +    create_profile_packed_snapshot(&dir,p,&key,4,&objs,budget,ProfileLayout{blob_count:3,linked_manifest:true},ProfileParity{scheme,k:2,m:1}).unwrap();
+    |
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs6_gap_packed_parity") due to 1 previous error

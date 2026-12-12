@@ -150,7 +150,7 @@ pub fn build_profile_group(
     budget: usize,
 ) -> Result<crate::recovery::BuiltGroup> {
     use crate::{
-        parity::{canonical_shard_wire, Code},
+        parity::canonical_shard_wire,
         recovery::BuiltGroup,
     };
     h.validate()?;
@@ -268,6 +268,20 @@ pub fn build_profile_group(
         shards.push(canonical_shard_wire(&f, h, len)?);
         frames.push(f);
     }
+    frames.extend(encode_profile_parity(h,keys,id,q,&shards,parity_ordinals,budget)?);
+    Ok(BuiltGroup {
+        frames,
+        blobs,
+        blob_loss_tolerant: n.div_ceil(h.blob_count as usize) <= m,
+    })
+}
+/// Encode parity over canonical DATA/PACKED shard bytes. The caller has reserved all ordinals.
+pub(crate) fn encode_profile_parity(h:&Header, keys:Option<&Keys>, id:u32, q:u32, shards:&[Vec<u8>], parity_ordinals:&[u64], budget:usize)->Result<Vec<Vec<u8>>> {
+    use crate::parity::Code;
+    let k=shards.len();let m=parity_ordinals.len();
+    let len=usize::try_from(parity_shard_len(q)?).map_err(|_|Error::Overflow)?;
+    let size=usize::try_from(u64::from(q)*QUANTUM).map_err(|_|Error::Overflow)?;
+    let mut frames=Vec::with_capacity(m);
     let coded = Code::new(h.parity_scheme, k, m)?
         .encode(&shards, len.checked_mul(m).ok_or(Error::Overflow)?)?;
     for (i, p) in coded.iter().enumerate() {
@@ -293,11 +307,7 @@ pub fn build_profile_group(
         };
         frames.push(make_profile_frame(h, keys, &t, &[0; 4], p, size, budget)?);
     }
-    Ok(BuiltGroup {
-        frames,
-        blobs,
-        blob_loss_tolerant: n.div_ceil(h.blob_count as usize) <= m,
-    })
+    Ok(frames)
 }
 fn make_profile_frame(
     h: &Header,

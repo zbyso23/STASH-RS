@@ -60,13 +60,16 @@ mod profile {
             let lease=self.reserve()?;let inner=ProfileSnapshot::open(dir,p,dek,self.workspace,self.max_records)?;Ok(LimitedProfileSnapshot{inner,_lease:lease})
         }
         pub fn create_snapshot(&self,dir:&Path,p:Profile,dek:&[u8;32],quanta:u32,objects:&mut[(&str,u64,&mut dyn Read)],layout:ProfileLayout)->io::Result<()> {
-            let _lease=self.reserve()?;profiles::create_profile_snapshot_stream_layout(dir,p,dek,quanta,objects,self.workspace,layout)
+            let _lease=self.reserve()?;profiles::create_profile_snapshot_impl(dir,p,dek,quanta,objects,self.workspace,false,layout,None,self.max_records)
         }
         pub fn create_parity_snapshot(&self,dir:&Path,p:Profile,dek:&[u8;32],quanta:u32,objects:&mut[(&str,u64,&mut dyn Read)],layout:ProfileLayout,parity:ProfileParity)->io::Result<()> {
-            let _lease=self.reserve()?;profiles::create_profile_parity_snapshot(dir,p,dek,quanta,objects,self.workspace,layout,parity)
+            let _lease=self.reserve()?;profiles::create_profile_snapshot_impl(dir,p,dek,quanta,objects,self.workspace,false,layout,Some(parity),self.max_records)
         }
         pub fn create_packed_snapshot(&self,dir:&Path,p:Profile,dek:&[u8;32],quanta:u32,objects:&[(&str,&[u8])])->io::Result<()> {
-            let _lease=self.reserve()?;profiles::create_profile_packed_snapshot(dir,p,dek,quanta,objects,self.workspace)
+            let _lease=self.reserve()?;profiles::create_profile_packed_snapshot_limited(dir,p,dek,quanta,objects,self.workspace,self.max_records,ProfileLayout::default(),None)
+        }
+        pub fn create_packed_parity_snapshot(&self,dir:&Path,p:Profile,dek:&[u8;32],quanta:u32,objects:&[(&str,&[u8])],layout:ProfileLayout,parity:ProfileParity)->io::Result<()> {
+            let _lease=self.reserve()?;profiles::create_profile_packed_snapshot_limited(dir,p,dek,quanta,objects,self.workspace,self.max_records,layout,Some(parity))
         }
         pub fn append(&self,dir:&Path,p:Profile,dek:&[u8;32],path:&str,len:u64,reader:&mut dyn Read,batch_size:usize)->io::Result<u64>{
             let _lease=self.reserve()?;profiles::append_profile_transaction(dir,p,dek,path,len,reader,self.workspace,self.max_records,batch_size)

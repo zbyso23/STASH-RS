@@ -5,12 +5,13 @@ pub(crate) fn build_packed(
     h: &Header,
     keys: &Keys,
     ordinal: u64,
+    group_id: u32,
     entries: &[Entry<'_>],
     logical: &[u8],
     budget: usize,
 ) -> Result<Vec<u8>> {
     h.validate()?;
-    if h.parity_scheme != 0
+    if (h.parity_scheme == 0) != (group_id == 0)
         || !matches!(
             (h.encrypted(), h.hash_id, h.codec_id),
             (false, 1, 1) | (true, 2, 0)
@@ -18,7 +19,7 @@ pub(crate) fn build_packed(
     {
         return Err(Error::Unsupported);
     }
-    let mut need = 180usize.checked_add(logical.len()).ok_or(Error::Overflow)?;
+    let mut need = (180usize + if group_id != 0 {112} else {0}).checked_add(logical.len()).ok_or(Error::Overflow)?;
     for e in entries {
         need = need.checked_add(e.path.len() + 26).ok_or(Error::Overflow)?;
     }
@@ -48,17 +49,17 @@ pub(crate) fn build_packed(
     };
     h.check_quanta(q)?;
     let size = usize::try_from(u64::from(q) * QUANTUM).map_err(|_| Error::Overflow)?;
-    if size > budget || total > size {
+    if size > budget || total.checked_add(if group_id != 0 {112} else {0}).ok_or(Error::Overflow)? > size {
         return Err(Error::Overflow);
     }
     let mut t = MasterTrailer {
         hash_id: h.hash_id,
         codec_id: codec,
         block_type: 2,
-        group_id: 0,
+        group_id,
         group_index: 0,
-        group_k: 0,
-        group_m: 0,
+        group_k: u8::from(group_id != 0),
+        group_m: if group_id != 0 {h.parity_m} else {0},
         data_len: u32::try_from(data.len() + if h.encrypted() { 28 } else { 0 })
             .map_err(|_| Error::Overflow)?,
         frame_quanta: q,

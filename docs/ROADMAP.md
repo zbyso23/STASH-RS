@@ -144,3 +144,7 @@ RS.6O remains PARTIAL; RS.6P local regression is COMPLETE for this implementatio
 ## RS.6Q–6V — final implementation checkpoint
 
 Q/R linked manifest graph and multi-blob profile writer/VFS implemented. S durable profile parity writer and append implemented for DATA; T cooperative shared logical RAM/scratch admission and static ZSTD workspace implemented; U torn root-manifest tail, group exhaustion, crash injection and internal secret lifecycle improvements. See RS6_FINAL_AUDIT.md for current scope and remaining acceptance gates; see reports/rs6v-* for actual completed test runs. No claim of complete R11 or independent security certification. RS.7 not started.
+
+## Pre-RS.7 gap closure A
+
+See RS0_6_GAP_AUDIT.md for current gap inventory and verification. Fixed ProfileIo fresh record ceiling and implemented explicit fresh FAST/SECURE PACKED parity (short group, DATA fallback, linked/multi-blob support). Full local matrix 140/140, 140/140, 99/99, 99/99. RS.7 still gated; older BASELINE and torn-blob gaps remain.

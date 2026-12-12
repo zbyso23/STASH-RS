@@ -100,7 +100,7 @@ pub fn create_profile_snapshot_stream_layout(
     dir:&Path,profile:Profile,dek:&[u8;32],quanta:u32,
     objects:&mut [(&str,u64,&mut dyn Read)],budget:usize,layout:ProfileLayout,
 )->io::Result<()> {
-    create_profile_snapshot_impl(dir,profile,dek,quanta,objects,budget,false,layout,None)
+    create_profile_snapshot_impl(dir,profile,dek,quanta,objects,budget,false,layout,None,65536)
 }
 /// Explicit single-PACKED-frame attempt for sorted, unique small objects.
 /// If the group cannot fit in a frame, routes to normal DATA snapshot creation.
@@ -112,6 +112,12 @@ pub fn create_profile_packed_snapshot(
     objects: &[(&str, &[u8])],
     budget: usize,
 ) -> io::Result<()> {
+    create_profile_packed_snapshot_limited(dir,profile,dek,quanta,objects,budget,65536,ProfileLayout::default(),None)
+}
+pub(crate) fn create_profile_packed_snapshot_limited(
+    dir: &Path, profile: Profile, dek: &[u8;32], quanta: u32,
+    objects: &[(&str,&[u8])], budget: usize, max_records: usize, layout:ProfileLayout, parity:Option<ProfileParity>,
+) -> io::Result<()> {
     if objects.len() > 65535
         || !objects
             .windows(2)
@@ -120,7 +126,7 @@ pub fn create_profile_packed_snapshot(
         return Err(bad());
     }
     let max = (quanta as usize).checked_mul(4096).ok_or_else(bad)?;
-    let mut need = 180usize;
+    let mut need = 180usize + if parity.is_some(){112}else{0};
     for (p, d) in objects {
         validate_path(p.as_bytes()).map_err(err)?;
         need = need
@@ -128,9 +134,7 @@ pub fn create_profile_packed_snapshot(
             .and_then(|v| v.checked_add(d.len()))
             .ok_or_else(bad)?;
     }
-    if objects.is_empty() || need > max || need > budget {
-        return create_profile_snapshot(dir, profile, dek, quanta, objects, budget);
-    }
+    let packed = !objects.is_empty() && need <= max && need <= budget;
     let mut readers: Vec<_> = objects
         .iter()
         .map(|(p, d)| (*p, d.len() as u64, *d))
@@ -139,7 +143,11 @@ pub fn create_profile_packed_snapshot(
         .iter_mut()
         .map(|(p, n, r)| (*p, *n, r as &mut dyn Read))
         .collect();
-    create_profile_snapshot_impl(dir, profile, dek, quanta, &mut streams, budget, true,ProfileLayout::default(),None)
+    create_profile_snapshot_impl(dir, profile, dek, quanta, &mut streams, budget, packed,layout,parity,max_records)
+}
+/// Pack one sorted group into a short parity group; fall back to DATA when too large.
+pub fn create_profile_packed_parity_snapshot(dir:&Path,profile:Profile,dek:&[u8;32],quanta:u32,objects:&[(&str,&[u8])],budget:usize,layout:ProfileLayout,parity:ProfileParity)->io::Result<()> {
+    create_profile_packed_snapshot_limited(dir,profile,dek,quanta,objects,budget,65536,layout,Some(parity))
 }
 /// Fresh multi-blob DATA snapshot with parity; group and nonce reservations
 /// are durable before the first group is constructed. Groups never cross object boundaries.
@@ -147,9 +155,9 @@ pub fn create_profile_parity_snapshot(
     dir:&Path,profile:Profile,dek:&[u8;32],quanta:u32,
     objects:&mut [(&str,u64,&mut dyn Read)],budget:usize,layout:ProfileLayout,parity:ProfileParity,
 )->io::Result<()> {
-    create_profile_snapshot_impl(dir,profile,dek,quanta,objects,budget,false,layout,Some(parity))
+    create_profile_snapshot_impl(dir,profile,dek,quanta,objects,budget,false,layout,Some(parity),65536)
 }
-fn create_profile_snapshot_impl(
+pub(crate) fn create_profile_snapshot_impl(
     dir: &Path,
     profile: Profile,
     dek: &[u8; 32],
@@ -159,9 +167,10 @@ fn create_profile_snapshot_impl(
     packed: bool,
     layout: ProfileLayout,
     parity: Option<ProfileParity>,
+    max_records: usize,
 ) -> io::Result<()> {
     let max = (quanta as usize).checked_mul(4096).ok_or_else(bad)?;
-    if !(2..=16384).contains(&quanta) || max > budget || objects.len() > 65535 || layout.blob_count==0 || (packed && layout!=ProfileLayout::default()) {
+    if !(2..=16384).contains(&quanta) || max > budget || objects.len() > 65535 || layout.blob_count==0 {
         return Err(bad());
     }
     let secure = profile == Profile::Secure;
@@ -189,7 +198,7 @@ fn create_profile_snapshot_impl(
             return Err(bad());
         }
         count = count.checked_add(n).ok_or_else(bad)?;
-        if parity.is_some(){let (g,cs)=parity_counts(&h,n)?;groups=groups.checked_add(g).ok_or_else(bad)?;
+        if parity.is_some() && !packed{let (g,cs)=parity_counts(&h,n)?;groups=groups.checked_add(g).ok_or_else(bad)?;
             for (dst,src) in counts.iter_mut().zip(cs){*dst=dst.checked_add(src).ok_or_else(bad)?;}}
 
         metadata_used = metadata_used
@@ -199,9 +208,11 @@ fn create_profile_snapshot_impl(
     }
     if packed {
         count = 1;
+        if parity.is_some(){(groups,counts)=parity_counts(&h,1)?;}
     }
     if parity.is_some(){count=counts.iter().try_fold(0usize,|a,b|a.checked_add(*b)).ok_or_else(bad)?;}
-    if count > 65536
+    if max_records == 0 || count > max_records.min(65536)
+        || objects.len().checked_add(usize::from(layout.linked_manifest)).ok_or_else(bad)? > max_records
         || count
             .checked_mul(128)
             .and_then(|n| n.checked_add(metadata_used))
@@ -290,7 +301,8 @@ fn create_profile_snapshot_impl(
                 file_ver: i as u64 + 1,
             });
         }
-        let f = crate::profile_packed::build_packed(&h, &keys, 0, &entries, &logical, budget)
+        let group_id=u32::from(parity.is_some());
+        let f = crate::profile_packed::build_packed(&h, &keys, 0, group_id, &entries, &logical, budget)
             .map_err(err)?;
         let t = decode_frame_tail(&f).map_err(err)?.trailer;
         blobs[0].write_all(&f)?;
@@ -302,6 +314,20 @@ fn create_profile_snapshot_impl(
             block_type: 2,
             frame_ordinal: 0,
         });
+        if parity.is_some(){
+            let len=usize::try_from(parity_shard_len(h.max_frame_quanta).map_err(err)?).map_err(|_|bad())?;
+            let shard=crate::parity::canonical_shard_wire(&f,&h,len).map_err(err)?;
+            let mut next=vec![0u64;h.blob_count as usize];next[0]=1;
+            let mut ordinals=Vec::new();for i in 1..=h.parity_m as usize{let b=i%next.len();ordinals.push(next[b]);next[b]+=1;}
+            let coded=crate::profile_recovery::encode_profile_parity(&h,Some(&keys),group_id,h.max_frame_quanta,&[shard],&ordinals,budget).map_err(err)?;
+            for (i,p) in coded.iter().enumerate(){
+                let b=(i+1)%h.blob_count as usize;let pt=decode_frame_tail(p).map_err(err)?.trailer;
+                let offset=64+u64::from(h.max_frame_quanta)*4096*indices[b].len() as u64;
+                blobs[b].write_all(p)?;
+                indices[b].push(IndexRecord{frame_hash:pt.hash_payload,physical_offset:offset,frame_quanta:pt.frame_quanta,block_type:1,frame_ordinal:pt.frame_ordinal});
+            }
+            for b in &blobs{b.sync_all()?;}
+        }
         for e in entries {
             let loc = format!("[0,\"{}\",\"0\",\"{}\"]", hex(&t.hash_payload), e.length);
             write_add_record(
@@ -311,7 +337,7 @@ fn create_profile_snapshot_impl(
                 secure,
                 e.path,
                 e.file_ver,
-                e.file_ver,
+                e.file_ver+u64::from(layout.linked_manifest),
                 &loc,
                 budget,
             )?;

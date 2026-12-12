@@ -1,0 +1,9 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.46s
+     Running tests/rs6_gap_records.rs (target/debug/build/stash-rs/da7237252e2acc57/out/rs6_gap_records-da7237252e2acc57)
+
+running 1 test
+test creation_respects_configured_record_limit ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
