@@ -701,3 +701,94 @@ pub fn repair_blob_tail(dir:&Path,ordinal:u8,budget:u64,max_records:usize,resync
     for _ in 0..ih.record_count{let mut b=[0;64];index.read_exact(&mut b)?;let r=IndexRecord::decode(&b,&blobs[ordinal as usize].header).map_err(bad)?;if !indices[ordinal as usize].binary_search_by_key(&(r.frame_hash,r.physical_offset),|x|(x.frame_hash,x.physical_offset)).ok().is_some_and(|i|indices[ordinal as usize][i]==r){return Err(bad(Error::Invalid));}}
     let f=OpenOptions::new().write(true).open(g.join(format!("frames/blob-{ordinal:02X}.stash")))?;let removed=f.metadata()?.len().checked_sub(end).ok_or_else(||bad(Error::Invalid))?;if removed!=0{f.set_len(end)?;f.sync_all()?;}Ok(removed)
 }
+
+/// One physical frame selected by a global Mark, identified by its source location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkedFrame {
+    pub blob: u8,
+    pub record: IndexRecord,
+}
+/// A read-only inventory, not authorization to delete or switch generations.
+/// A later Sweep must revalidate under a writer gate or capture the post-Mark delta.
+#[derive(Debug)]
+pub struct CompactionMark {
+    pub generation_id: u64,
+    pub last_seq: u64,
+    pub objects: Vec<ObjectInfo>,
+    pub frames: Vec<MarkedFrame>,
+    pub reclaimable_bytes: u64,
+}
+/// Global Mark for BASELINE STANDARD, including linked manifest history,
+/// shared PACKED frames and complete live parity groups. No archive mutation
+/// other than cooperative lock registration. A damaged source fails closed.
+/// Budget bounds individual frame reads and conservative parity workspace;
+/// max_records bounds manifest and physical inventories, not process RSS.
+pub fn mark_compaction(dir: &Path, budget: u64, max_records: usize) -> Result<CompactionMark> {
+    let _gate = crate::leases::snapshot_gate(dir).map_err(|_| Error::Invalid)?;
+    let (root, g, mut blobs) = open_blobs(dir, budget)?;
+    let _lease = crate::leases::GenerationLease::try_shared(&g).map_err(|_| Error::Invalid)?;
+    let indices = scan_blobs(&mut blobs, max_records)?;
+    let resolve = |blobs: &mut Vec<BlobReader<File>>, path: &str, v: &Version, l: &Loc| {
+        let i = usize::from(l.blob);
+        resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?, indices.get(i).ok_or(Error::Invalid)?, path, v, l)
+    };
+    let state = replay_graph(&g, max_records, true, |path, v| {
+        for l in &v.loc { resolve(&mut blobs, path, v, l)?; }
+        Ok(())
+    })?;
+    let mut selected = BTreeSet::new();
+    let mut objects = Vec::new();
+    for (path, v) in &state.live {
+        for l in &v.loc {
+            let (off, _, _) = resolve(&mut blobs, path, v, l)?;
+            selected.insert((l.blob, off));
+        }
+        let last = v.loc.last().ok_or(Error::Invalid)?;
+        objects.push(ObjectInfo { path: path.clone(), file_ver: v.ver, length: last.offset.checked_add(last.len).ok_or(Error::Overflow)? });
+    }
+    let header = blobs[0].header.clone();
+    let mut groups = BTreeMap::<u32, Vec<(u8, u64, MasterTrailer)>>::new();
+    let mut live_groups = BTreeSet::new();
+    for (i, blob) in blobs.iter_mut().enumerate() {
+        for r in &indices[i] {
+            let bytes = blob.read_at(r.physical_offset)?;
+            let t = verify_store(&bytes, &header)?.trailer;
+            if t.group_id != 0 {
+                if selected.contains(&(i as u8, r.physical_offset)) { live_groups.insert(t.group_id); }
+                groups.entry(t.group_id).or_default().push((i as u8, r.physical_offset, t));
+            }
+        }
+    }
+    for id in live_groups {
+        let members = groups.get(&id).ok_or(Error::Invalid)?;
+        let t = &members[0].2;
+        let (k, m, q) = (usize::from(t.group_k), usize::from(t.group_m), t.frame_quanta);
+        let n = k.checked_add(m).ok_or(Error::Overflow)?;
+        if members.len() != n || members.iter().map(|x| x.0).collect::<BTreeSet<_>>().len() < 2 { return Err(Error::Invalid); }
+        // Bound both the input frame buffers and recovery's conservative workspace.
+        let size = u64::from(q).checked_mul(QUANTUM).ok_or(Error::Overflow)?;
+        let workspace = size.checked_mul((2*n+k) as u64).ok_or(Error::Overflow)?;
+        if workspace > budget { return Err(Error::Overflow); }
+        let mut frames = vec![None; n];
+        for (blob, off, tr) in members {
+            let slot = frames.get_mut(usize::from(tr.group_index)).ok_or(Error::Invalid)?;
+            if slot.is_some() || (tr.group_k, tr.group_m, tr.frame_quanta) != (t.group_k, t.group_m, q) { return Err(Error::Invalid); }
+            *slot = Some(blobs[usize::from(*blob)].read_at(*off)?);
+            selected.insert((*blob, *off));
+        }
+        crate::parity::recover_group(&header, id, q, k, m, &frames, usize::try_from(budget).map_err(|_| Error::Overflow)?)?;
+    }
+    let mut frames = Vec::new();
+    let mut reclaimable_bytes = 0u64;
+    for (i, records) in indices.into_iter().enumerate() {
+        for record in records {
+            if selected.contains(&(i as u8, record.physical_offset)) {
+                frames.push(MarkedFrame { blob: i as u8, record });
+            } else {
+                reclaimable_bytes = reclaimable_bytes.checked_add(u64::from(record.frame_quanta)*QUANTUM).ok_or(Error::Overflow)?;
+            }
+        }
+    }
+    frames.sort_unstable_by_key(|f| (f.blob, f.record.physical_offset));
+    Ok(CompactionMark { generation_id: root.generation_id, last_seq: state.last_seq, objects, frames, reclaimable_bytes })
+}

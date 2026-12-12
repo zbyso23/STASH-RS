@@ -1,0 +1,11 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0432]: unresolved import `stash_rs::baseline::mark_compaction`
+ --> tests/rs7_mark.rs:1:16
+  |
+1 | use stash_rs::{baseline::mark_compaction,core::*,wire::*};
+  |                ^^^^^^^^^^---------------
+  |                          |
+  |                          no `mark_compaction` in `baseline`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `stash-rs` (test "rs7_mark") due to 1 previous error

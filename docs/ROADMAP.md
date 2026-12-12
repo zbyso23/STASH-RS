@@ -152,3 +152,7 @@ See RS0_6_GAP_AUDIT.md for current gap inventory and verification. Fixed Profile
 ## Pre-RS.7 FIX.B–F
 
 See FIX_BF_AUDIT.md: explicit Go path policy, conservative three-profile blob-tail repair, BASELINE PACKED/linked writers and streaming parity transactions, cooperative VFS generation leases. These are implemented subsets, not certification of every R11 behavior. FIX.G–I residuals remain; RS.7 is still gated.
+
+## RS.7A — BASELINE Global Mark
+
+See RS7A_MARK.md. Read-only mark plan and four targeted tests in each debug configuration; Sweep/Switch/GC/HARDENED pending. Prior FIX.B–F full release failure remains open.
