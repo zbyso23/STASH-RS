@@ -1,4 +1,5 @@
-//! Fresh, single-blob STANDARD DATA snapshots. No append, parity or compaction.
+//! STANDARD single-blob profile snapshots and authenticated transaction mutation.
+//! No archive-level parity publication, linked manifests or compaction.
 use crate::{baseline::profile_json, core::hex, crypto::derive_keys, fast::*, secure::*, wire::*};
 use std::{
     collections::BTreeSet,
@@ -417,7 +418,7 @@ fn fixed<const N: usize>(p: &Path) -> io::Result<[u8; N]> {
     }
     Ok(b)
 }
-/// A read-only view of a fresh ADD-only profile archive. Open requires a quiescent archive.
+/// A read-only view of a supported single-blob profile archive. Open requires a quiescent archive.
 /// No reader lease. Metadata accounting is conservative, not a global RSS bound.
 type Location = (u8, [u8; 32], u64, u64);
 pub struct ProfileSnapshot {
@@ -755,10 +756,17 @@ pub fn append_profile_transaction_observed(dir:&Path,profile:Profile,dek:&[u8;32
     // Bound a worst-case encoded extent record before burning IDs or writing data.
     let worst=batch_size.min(n).checked_mul(128).and_then(|v|v.checked_add(path.len().checked_mul(6)?)).and_then(|v|v.checked_add(512)).ok_or_else(bad)?;
     if worst.checked_mul(2).ok_or_else(bad)?>budget.min(1048576){return Err(bad())}
+    let manifest_count = u64::try_from(lines.checked_add(m.replay.open.len()).ok_or_else(bad)?).map_err(|_| bad())?;
+    let frame_count = u64::try_from(n).map_err(|_| bad())?;
+    // Preflight ALL namespaces before the first durable reservation. In particular,
+    // a valid exclusive bound of 2^56 is exhausted, not a usable frame ordinal.
+    m.va.reserved_through.checked_add(1).ok_or_else(bad)?;
+    m.ma.reserved_through.checked_add(manifest_count).ok_or_else(bad)?;
+    let frame_limit = m.ba.reserved_through.checked_add(frame_count).ok_or_else(bad)?;
+    if m.h.encrypted() && frame_limit > (1u64 << 56) { return Err(bad()); }
     let ver=extend_allocator(&m.vp,&mut m.va,1)?;
-    let mut seq=extend_allocator(&m.mp,&mut m.ma,(lines+m.replay.open.len()) as u64)?;
-    let start=extend_allocator(&m.bp,&mut m.ba,n as u64)?;
-    if m.h.encrypted(){frame_nonce(0,0,start.checked_add(n as u64-1).ok_or_else(bad)?).map_err(err)?;}
+    let mut seq=extend_allocator(&m.mp,&mut m.ma,manifest_count)?;
+    let start=extend_allocator(&m.bp,&mut m.ba,frame_count)?;
     observe(AppendStage::VersionReserved)?;
     let mut journal=OpenOptions::new().append(true).open(m.g.join("manifest.jsonl"))?;
     m.close_pending(&mut journal,&mut seq)?;

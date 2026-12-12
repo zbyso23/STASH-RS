@@ -1,0 +1,7 @@
+Base STASH-RS_RS6KL_reconstructed_20261204192853.zip
+Changed:
+README.md
+docs/ROADMAP.md
+src/profiles.rs
+Removed: none
+All original tests and backend crates byte-identical.

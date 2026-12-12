@@ -1,0 +1,11 @@
+   Compiling stash-rs v0.1.0 (/tmp/stash6-final/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.26s
+     Running tests/rs6o_nonce.rs (target/debug/build/stash-rs/d3d5d51234db60c6/out/rs6o_nonce-d3d5d51234db60c6)
+
+running 3 tests
+test unindexed_orphan_ordinals_cannot_be_reused ... ok
+test exhausted_namespace_rejected_before_any_reservation ... ok
+test all_allocators_rollback_refused_without_mutation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+

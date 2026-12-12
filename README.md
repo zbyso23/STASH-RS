@@ -87,3 +87,13 @@ archive writer. See `docs/ROADMAP.md` for limits and merge requirements.
 **Important:** this checkpoint is based on the last released RS.6I–6J ZIP,
 not the unavailable unpublished RS.6K–6L working tree. Merge carefully; it
 must not replace any surviving authenticated transaction/append changes.
+
+### RS.6O–6P checkpoint (supersedes the older M/N branch warning)
+
+The reconstructed K/L transaction writer and replay are included. FAST/SECURE
+single-blob STANDARD mutation supports streaming transaction append and DEL;
+all necessary reservation ranges are preflighted before durable reservations.
+The local four-configuration regression passes. Run `bash tools/rs6-regression.sh`.
+This is not full RS.6 conformance or a production security audit. Linked manifests,
+multi-blob and parity publication, aggregate resource quotas and HARDENED anchors
+remain outstanding; see the latest ROADMAP.md entry for exact scope.
