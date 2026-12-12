@@ -9,3 +9,5 @@ Run `cargo test --offline`. Rust/Cargo unavailable in authoring environment; com
 ## Differential laboratory (RS.0B)
 
 Run `bash tools/test.sh` (offline Rust). To regenerate and verify the reference corpus, run `bash tools/differential.sh /path/to/STASH-master.zip` with Go, Rust and unzip available. See docs/RS0B.md and reports/ for scope and actual results.
+
+RS.1A: `bash tools/primitive-differential.sh /path/STASH-master.zip` checks the new Go corpus. See docs/RS1A.md.

@@ -1,9 +1,9 @@
-# STASH-RS — RESUME / RS.0B
+# STASH-RS — RESUME / RS.1A
 
 - RS.0: bootstrap compiled and tested.
 - RS.0A: foundation suite passed in debug and release; broader audit continues in RS.1.
 - RS.0B: differential harness completed; 86,548 cases, zero mismatches; golden JSON verified byte-identical; see RS0B.md.
-- RS.1A: primitive types, CRC32C, LEB128.
+- RS.1A: complete; checked arithmetic, incremental CRC, exhaustive LEB128; 88,799 Go comparisons, zero mismatches.
 - RS.1B: archive header and geometry.
 - RS.1C: frame prefix and trailer.
 - RS.1D: root, allocator, index.
@@ -24,4 +24,5 @@
 - No production source changed during RS.0A.
 - Golden vectors beyond initial wire primitives remain untested.
 
-- Next: RS.1A, first new production feature under observed RED/GREEN. Exact error taxonomy and broader geometry differential coverage remain open.
+- Next: RS.1B, archive header and geometry. Exact error taxonomy and broader geometry differential coverage remain open.
+- RS.1A: offline toolchain needed re-extraction and explicit sysroot; resolved. Observed RED (missing API) then GREEN; 13 tests per profile. New Go primitive oracle: 2,251 cases. Full Go build and exact error taxonomy still open.

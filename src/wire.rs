@@ -6,10 +6,27 @@ pub const MAX_QUANTA: u32 = 0x100000;
 pub enum Error { Truncated, Magic, Unsupported, Invalid, Crc, Overflow }
 pub type Result<T> = std::result::Result<T, Error>;
 fn u32le(b: &[u8]) -> u32 { u32::from_le_bytes(b.try_into().expect("fixed slice")) }
+/// Incremental Castagnoli CRC, with no allocation.
+#[derive(Debug, Clone, Copy)]
+pub struct Crc32c(u32);
+impl Default for Crc32c { fn default() -> Self { Self::new() } }
+impl Crc32c {
+    pub const fn new() -> Self { Self(!0) }
+    pub fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes { self.0 ^= u32::from(b); for _ in 0..8 { self.0 = (self.0 >> 1) ^ (0x82f63b78 & 0u32.wrapping_sub(self.0 & 1)); } }
+    }
+    pub const fn finish(&self) -> u32 { !self.0 }
+}
 pub fn crc32c(parts: &[&[u8]]) -> u32 {
-    let mut c = !0u32;
-    for p in parts { for &b in *p { c ^= u32::from(b); for _ in 0..8 { c = (c >> 1) ^ (0x82f63b78 & 0u32.wrapping_sub(c & 1)); } } }
-    !c
+    let mut c = Crc32c::new();
+    for p in parts { c.update(p); }
+    c.finish()
+}
+/// Compute CRC with a four-byte field treated as zero, without copying.
+pub fn crc_with_zero_field(bytes: &[u8], offset: usize) -> Result<u32> {
+    let end = offset.checked_add(4).ok_or(Error::Overflow)?;
+    if end > bytes.len() { return Err(Error::Truncated); }
+    Ok(crc32c(&[&bytes[..offset], &[0;4], &bytes[end..]]))
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {

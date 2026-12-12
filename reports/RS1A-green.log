@@ -1,0 +1,11 @@
+   Compiling stash-rs v0.1.0 (/tmp/rs1a/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.30s
+     Running tests/primitives.rs (target/debug/build/stash-rs/17257ce55c907b75/out/primitives-17257ce55c907b75)
+
+running 3 tests
+test checked_boundaries ... ok
+test all_encoder_inputs ... ok
+test incremental_crc ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
