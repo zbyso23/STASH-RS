@@ -1,0 +1,21 @@
+fast	none	go=0	rs=0	SAME	result    OK
+fast	flip-payload	go=3	rs=3	SAME	result    PROBLEMS FOUND
+fast	flip-trailer	go=3	rs=3	SAME	result    PROBLEMS FOUND
+fast	truncate-tail	go=3	rs=3	SAME	result    PROBLEMS FOUND
+fast	delete-blob	go=1	rs=3	DIFF	result    PROBLEMS FOUND
+fast	zero-index	go=0	rs=0	SAME	result    OK
+fast	torn-manifest	go=0	rs=0	SAME	result    OK
+secure	none	go=0	rs=0	SAME	result    OK
+secure	flip-payload	go=3	rs=3	SAME	result    PROBLEMS FOUND
+secure	flip-trailer	go=3	rs=3	SAME	result    PROBLEMS FOUND
+secure	truncate-tail	go=3	rs=3	SAME	result    PROBLEMS FOUND
+secure	delete-blob	go=3	rs=3	SAME	result    PROBLEMS FOUND
+secure	zero-index	go=0	rs=0	SAME	result    OK
+secure	torn-manifest	go=0	rs=0	SAME	result    OK
+base-rs	none	go=0	rs=0	SAME	result    OK
+base-rs	flip-payload	go=3	rs=3	SAME	result    PROBLEMS FOUND
+base-rs	flip-trailer	go=3	rs=3	SAME	result    PROBLEMS FOUND
+base-rs	truncate-tail	go=3	rs=3	SAME	result    PROBLEMS FOUND
+base-rs	delete-blob	go=3	rs=3	SAME	result    PROBLEMS FOUND
+base-rs	zero-index	go=0	rs=0	SAME	result    OK
+base-rs	torn-manifest	go=0	rs=0	SAME	result    OK

@@ -1,0 +1,3 @@
+{"seq":"1","op":"ADD","path":"a.txt","file_ver":"1","loc":[[1,"b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060","0","6"]]}
+{"seq":"2","op":"ADD","path":"d/r.bin","file_ver":"2","loc":[[0,"9c825042680a4c4f61a8ab38e0e7228a11f3e03f0a26f8686e49a3a2ba3092b8","0","9000"]]}
+{"seq":"3","op":"ADD","path":"d/t.txt","file_ver":"3","loc":[[0,"cc12541c464ce5e5d185b2ff73ceef59399091b085652c7ddf31cc3e1d17dbd5","0","12288"],[1,"ccd01078de018da60f8bd4fb55ec710f82106e0f7113d3b84644fe8fb57f69e1","12288","7712"]]}

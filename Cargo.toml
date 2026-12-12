@@ -24,3 +24,8 @@ required-features = ["crypto-system", "zstd-system"]
 [[example]]
 name = "interop_mutate"
 required-features = ["crypto-system", "zstd-system"]
+
+# S2.4 command-line interface (mirrors the Go reference CLI)
+[[bin]]
+name = "stash-rs"
+required-features = ["crypto-system", "zstd-system"]

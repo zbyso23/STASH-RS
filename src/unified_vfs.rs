@@ -57,6 +57,13 @@ impl UnifiedSnapshot {
             p => Ok(Self::Advanced(ProfileSnapshot::open(dir, p, dek, budget, max_records)?)),
         }
     }
+    /// Number of extents of the live version (Go `stash stat` "extents").
+    pub fn extents(&self, path: &str) -> Option<usize> {
+        match self {
+            Self::Baseline(s) => s.extents(path),
+            Self::Advanced(s) => s.extents(path),
+        }
+    }
     pub fn stat(&self, path: &str) -> Option<ObjectInfo> {
         match self {
             Self::Baseline(s) => s.stat(path),

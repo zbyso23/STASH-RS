@@ -1,0 +1,39 @@
+   Compiling stash-rs v0.1.0 (/home/claude/rs/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.82s
+     Running tests/s2_index_rebuild.rs (target/debug/deps/s2_index_rebuild-8612ef16aa03c092)
+
+running 1 test
+test damaged_missing_and_lagging_indexes_are_rebuilt_by_scan ... FAILED
+
+failures:
+
+---- damaged_missing_and_lagging_indexes_are_rebuilt_by_scan stdout ----
+
+thread 'damaged_missing_and_lagging_indexes_are_rebuilt_by_scan' (24853) panicked at tests/s2_index_rebuild.rs:65:70:
+baseline missing: append No such file or directory (os error 2)
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/std/src/panicking.rs:689:5
+   1: core::panicking::panic_fmt
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/core/src/panicking.rs:80:14
+   2: s2_index_rebuild::damaged_missing_and_lagging_indexes_are_rebuilt_by_scan::{closure#1}
+             at ./tests/s2_index_rebuild.rs:65:70
+   3: <core::result::Result<u64, std::io::error::Error>>::unwrap_or_else::<s2_index_rebuild::damaged_missing_and_lagging_indexes_are_rebuilt_by_scan::{closure#1}>
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/core/src/result.rs:1622:23
+   4: s2_index_rebuild::damaged_missing_and_lagging_indexes_are_rebuilt_by_scan
+             at ./tests/s2_index_rebuild.rs:65:51
+   5: s2_index_rebuild::damaged_missing_and_lagging_indexes_are_rebuilt_by_scan::{closure#0}
+             at ./tests/s2_index_rebuild.rs:25:61
+   6: <s2_index_rebuild::damaged_missing_and_lagging_indexes_are_rebuilt_by_scan::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/core/src/ops/function.rs:250:5
+   7: <fn() -> core::result::Result<(), alloc::string::String> as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/core/src/ops/function.rs:250:5
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    damaged_missing_and_lagging_indexes_are_rebuilt_by_scan
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+error: test failed, to rerun pass `--test s2_index_rebuild`

@@ -1,0 +1,619 @@
+//! `stash-rs`: command-line interface mirroring the Go reference `stash` CLI
+//! (cmd/stash/main.go) for the commands implemented so far. Same key file
+//! format, `STASH_KEY`, flag syntax (Go `flag`: `-name value`, `-name=value`,
+//! flags before arguments) and exit codes: 0 ok, 1 error, 2 usage, 3 damage.
+use stash_rs::{
+    archive::{self, Archive, CreateOptions, Limits},
+    profiles::{Codecs, Profile, ProfileParity},
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+const EXIT_ERROR: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+const EXIT_PROBLEMS: u8 = 3;
+
+struct Cmd {
+    name: &'static str,
+    args: &'static str,
+    help: &'static str,
+    min: usize,
+    max: Option<usize>,
+    flags: &'static [(&'static str, bool, &'static str)], // name, is_bool, help
+    run: fn(&Flags, &[String]) -> Result<(), Failure>,
+}
+
+const COMMON: &[(&str, bool, &str)] = &[
+    ("key-file", false, "archive key file (or $STASH_KEY, 64 hex digits)"),
+    ("memory-mib", false, "working budget for archive-scale operations in MiB (default 256)"),
+    ("policy", false, "expected security policy: standard (hardened is not supported yet)"),
+];
+
+fn commands() -> Vec<Cmd> {
+    vec![
+        Cmd { name: "keygen", args: "<keyfile>", help: "write a new random archive key (64 hex digits, mode 0600)", min: 1, max: Some(1), flags: &[], run: cmd_keygen },
+        Cmd { name: "create", args: "<archive>", help: "create a new archive", min: 1, max: Some(1), flags: &[
+            ("profile", false, "baseline, secure (needs a key) or fast; sets hash, compression and encryption"),
+            ("mode", false, "frame mode: variable or fixed (default variable)"),
+            ("hash", false, "sha256 (default) or blake3"),
+            ("compression", false, "store (default), zstd-fast, zstd or zstd-dense"),
+            ("parity", false, "none, xor or rs (default none)"),
+            ("k", false, "data frames per parity group"),
+            ("m", false, "parity frames per group (rs)"),
+            ("blobs", false, "number of blob files (default 4)"),
+            ("frame-size", false, "maximum frame size, e.g. 64K or 4M (default 4M)"),
+        ], run: cmd_create },
+        Cmd { name: "info", args: "<archive>", help: "show the archive parameters (no key needed)", min: 1, max: Some(1), flags: &[], run: cmd_info },
+        Cmd { name: "put", args: "<archive> <file|dir|->...", help: "store files; directories are stored recursively", min: 2, max: None, flags: &[
+            ("as", false, "archive path for a single file or stdin (-)"),
+            ("prefix", false, "archive path prefix for stored files"),
+            ("q", true, "do not list stored objects"),
+        ], run: cmd_put },
+        Cmd { name: "get", args: "<archive> <path>", help: "write one object to stdout or -o", min: 2, max: Some(2), flags: &[("o", false, "output file (default stdout)")], run: cmd_get },
+        Cmd { name: "export", args: "<archive> <dir>", help: "write every live object (under -prefix) into a directory", min: 2, max: Some(2), flags: &[("prefix", false, "export only paths with this prefix")], run: cmd_export },
+        Cmd { name: "ls", args: "<archive> [prefix]", help: "list live objects", min: 1, max: Some(2), flags: &[("l", true, "show size and version")], run: cmd_ls },
+        Cmd { name: "stat", args: "<archive> <path>...", help: "show object versions", min: 2, max: None, flags: &[], run: cmd_stat },
+        Cmd { name: "rm", args: "<archive> <path>...", help: "delete objects", min: 2, max: None, flags: &[], run: cmd_rm },
+        Cmd { name: "verify", args: "<archive>", help: "read and check everything (exit 3 on damage)", min: 1, max: Some(1), flags: &[], run: cmd_verify },
+        Cmd { name: "compact", args: "<archive>", help: "copy live data into a new generation", min: 1, max: Some(1), flags: &[("keep-old", true, "keep the previous generation (stash-rs gc removes it)")], run: cmd_compact },
+        Cmd { name: "gc", args: "<archive>", help: "remove unused old generations", min: 1, max: Some(1), flags: &[], run: cmd_gc },
+    ]
+}
+
+enum Failure {
+    Error(String),
+    Usage(String),
+    Problems,
+}
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Failure::Error(e.to_string())
+    }
+}
+fn fail<T>(s: impl Into<String>) -> Result<T, Failure> {
+    Err(Failure::Error(s.into()))
+}
+
+#[derive(Default)]
+struct Flags(BTreeMap<String, String>);
+impl Flags {
+    fn get(&self, k: &str) -> Option<&str> {
+        self.0.get(k).map(String::as_str)
+    }
+    fn bool(&self, k: &str) -> bool {
+        self.get(k) == Some("true")
+    }
+}
+
+fn usage(out: &mut dyn Write) {
+    let _ = writeln!(out, "usage: stash-rs <command> [flags] <args>\n");
+    for c in commands() {
+        let _ = writeln!(out, "  {:<32} {}", format!("{} {}", c.name, c.args), c.help);
+    }
+    let _ = writeln!(out, "\nRun \"stash-rs <command> -h\" for the flags of a command.");
+}
+
+fn cmd_usage(c: &Cmd, out: &mut dyn Write) {
+    let _ = writeln!(out, "usage: stash-rs {} [flags] {}\n  {}", c.name, c.args, c.help);
+    let mut all: Vec<_> = c.flags.to_vec();
+    if c.name != "keygen" {
+        all.extend_from_slice(COMMON);
+    }
+    all.sort();
+    for (n, b, h) in all {
+        let _ = writeln!(out, "  -{n}{}\n    \t{h}", if b { "" } else { " string" });
+    }
+}
+
+/// Go `flag` semantics: flags precede arguments; `--` ends flags.
+fn parse(c: &Cmd, args: &[String]) -> Result<(Flags, Vec<String>), Failure> {
+    let mut known: BTreeMap<&str, bool> = c.flags.iter().map(|f| (f.0, f.1)).collect();
+    if c.name != "keygen" {
+        known.extend(COMMON.iter().map(|f| (f.0, f.1)));
+    }
+    let mut flags = Flags::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        let body = a.trim_start_matches('-');
+        if body == "h" || body == "help" {
+            return Err(Failure::Usage(String::new()));
+        }
+        let (name, inline) = match body.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (body, None),
+        };
+        let Some(&is_bool) = known.get(name) else {
+            return Err(Failure::Usage(format!("flag provided but not defined: -{name}")));
+        };
+        let v = if is_bool {
+            inline.unwrap_or_else(|| "true".into())
+        } else if let Some(v) = inline {
+            v
+        } else {
+            i += 1;
+            args.get(i).cloned().ok_or_else(|| Failure::Usage(format!("flag needs an argument: -{name}")))?
+        };
+        if is_bool && v != "true" && v != "false" {
+            return Err(Failure::Usage(format!("invalid boolean value {v:?} for -{name}")));
+        }
+        flags.0.insert(name.to_string(), v);
+        i += 1;
+    }
+    let rest = args[i..].to_vec();
+    if rest.len() < c.min || c.max.is_some_and(|m| rest.len() > m) {
+        return Err(Failure::Usage(String::new()));
+    }
+    Ok((flags, rest))
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut err = io::stderr();
+    let Some(name) = args.first() else {
+        usage(&mut err);
+        return ExitCode::from(EXIT_USAGE);
+    };
+    if name == "help" || name == "-h" || name == "--help" {
+        usage(&mut io::stdout());
+        return ExitCode::SUCCESS;
+    }
+    let cmds = commands();
+    let Some(c) = cmds.iter().find(|c| c.name == name) else {
+        let _ = writeln!(err, "stash-rs: unknown command {name:?}");
+        usage(&mut err);
+        return ExitCode::from(EXIT_USAGE);
+    };
+    let result = parse(c, &args[1..]).and_then(|(f, rest)| {
+        if let Some(p) = f.get("policy").map(str::to_string).or_else(|| std::env::var("STASH_POLICY").ok().filter(|s| !s.is_empty())) {
+            match p.to_ascii_lowercase().as_str() {
+                "standard" => {}
+                "hardened" => return fail("policy hardened: HARDENED is not supported by stash-rs yet"),
+                _ => return fail(format!("invalid: policy {p:?} (standard or hardened)")),
+            }
+        }
+        (c.run)(&f, &rest)
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failure::Usage(m)) => {
+            if !m.is_empty() {
+                let _ = writeln!(err, "{m}");
+            }
+            cmd_usage(c, &mut err);
+            ExitCode::from(EXIT_USAGE)
+        }
+        Err(Failure::Problems) => ExitCode::from(EXIT_PROBLEMS),
+        Err(Failure::Error(m)) => {
+            let _ = writeln!(err, "stash-rs {}: {m}", c.name);
+            ExitCode::from(EXIT_ERROR)
+        }
+    }
+}
+
+// ---- helpers
+
+fn read_key(f: &Flags) -> Result<Option<[u8; 32]>, Failure> {
+    let s = if let Some(p) = f.get("key-file") {
+        let b = fs::read(p)?;
+        if b.len() == 32 {
+            return Ok(Some(b.try_into().unwrap()));
+        }
+        String::from_utf8(b).map_err(|_| Failure::Error("invalid: a key is 32 raw bytes or 64 hex digits".into()))?
+    } else {
+        match std::env::var("STASH_KEY") {
+            Ok(s) if !s.is_empty() => s,
+            _ => return Ok(None),
+        }
+    };
+    let s = s.trim();
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fail("invalid: a key is 32 raw bytes or 64 hex digits");
+    }
+    let mut k = [0u8; 32];
+    for (i, b) in k.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    Ok(Some(k))
+}
+
+fn limits(f: &Flags) -> Result<Limits, Failure> {
+    let mut l = Limits::default();
+    if let Some(m) = f.get("memory-mib") {
+        let m: usize = m.parse().map_err(|_| Failure::Usage(format!("invalid value {m:?} for -memory-mib")))?;
+        if m < 64 {
+            return fail("invalid: -memory-mib must be at least 64");
+        }
+        l.budget = m << 20;
+    }
+    Ok(l)
+}
+
+fn open(f: &Flags, dir: &str) -> Result<Archive, Failure> {
+    Ok(Archive::open(Path::new(dir), read_key(f)?, limits(f)?)?)
+}
+
+fn size(n: u64) -> String {
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let units = b"KMGTPE";
+    let (mut v, mut i) = (n as f64 / 1024.0, 0);
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1} {}iB", units[i] as char)
+}
+
+fn parse_size(s: &str) -> Result<u64, Failure> {
+    let up = s.to_ascii_uppercase();
+    let (num, mul) = match up.chars().last() {
+        Some('K') => (&s[..s.len() - 1], 1u64 << 10),
+        Some('M') => (&s[..s.len() - 1], 1 << 20),
+        Some('G') => (&s[..s.len() - 1], 1 << 30),
+        _ => (s, 1),
+    };
+    let n: u64 = num.parse().map_err(|_| Failure::Error(format!("invalid: size {s:?}")))?;
+    n.checked_mul(mul).filter(|v| *v <= 1 << 31).ok_or_else(|| Failure::Error(format!("invalid: size {s:?}")))
+}
+
+fn int_flag(f: &Flags, k: &str) -> Result<u64, Failure> {
+    f.get(k).map_or(Ok(0), |v| v.parse().map_err(|_| Failure::Usage(format!("invalid value {v:?} for -{k}"))))
+}
+
+// ---- commands
+
+fn cmd_keygen(_: &Flags, a: &[String]) -> Result<(), Failure> {
+    let mut k = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut k)?;
+    let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut file = o.open(&a[0])?;
+    writeln!(file, "{hex}")?;
+    file.sync_all()?;
+    eprintln!("wrote {}; keep a copy outside the archive: without it the encrypted content is lost", a[0]);
+    Ok(())
+}
+
+fn cmd_create(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let key = read_key(f)?;
+    let mut c = Codecs { hash_id: 2, codec_id: 0, encrypted: key.is_some() };
+    if let Some(p) = f.get("profile") {
+        if f.get("hash").is_some() || f.get("compression").is_some() {
+            return fail("invalid: a profile fixes hash and compression");
+        }
+        c = match p {
+            "baseline" => Profile::Baseline,
+            "secure" => Profile::Secure,
+            "fast" => Profile::Fast,
+            _ => return fail(format!("invalid: profile {p:?}")),
+        }
+        .codecs();
+        if c.encrypted != key.is_some() {
+            return fail("invalid: the secure profile needs a key (stash-rs keygen, then -key-file), baseline and fast take none");
+        }
+    }
+    match f.get("hash") {
+        None | Some("sha256") => {}
+        Some("blake3") => c.hash_id = 1,
+        Some(h) => return fail(format!("invalid: hash {h:?}")),
+    }
+    match f.get("compression") {
+        None | Some("store") => {}
+        Some("zstd-fast") => c.codec_id = 1,
+        Some("zstd") => c.codec_id = 2,
+        Some("zstd-dense") => c.codec_id = 3,
+        Some(x) => return fail(format!("invalid: compression {x:?}")),
+    }
+    let fixed = match f.get("mode").unwrap_or("variable") {
+        "variable" => false,
+        "fixed" => true,
+        m => return fail(format!("invalid: mode {m:?}")),
+    };
+    let (k, m) = (int_flag(f, "k")?, int_flag(f, "m")?);
+    let parity = match f.get("parity").unwrap_or("none") {
+        "none" => None,
+        "xor" => Some(ProfileParity { scheme: 1, k: u8::try_from(k).map_err(|_| Failure::Error("invalid: k".into()))?, m: if m == 0 { 1 } else { u8::try_from(m).map_err(|_| Failure::Error("invalid: m".into()))? } }),
+        "rs" => Some(ProfileParity { scheme: 2, k: u8::try_from(k).map_err(|_| Failure::Error("invalid: k".into()))?, m: u8::try_from(m).map_err(|_| Failure::Error("invalid: m".into()))? }),
+        p => return fail(format!("invalid: parity {p:?}")),
+    };
+    let blobs = match int_flag(f, "blobs")? {
+        0 => 4,
+        b => u8::try_from(b).ok().filter(|b| *b < 255).ok_or_else(|| Failure::Error("invalid: blobs must be 1..254".into()))?,
+    };
+    let max_frame_size = match f.get("frame-size") {
+        Some(s) => parse_size(s)?,
+        None => 4 << 20,
+    };
+    let (_, tolerant) = Archive::create(Path::new(&a[0]), CreateOptions { codecs: c, fixed, blobs, max_frame_size, parity }, key, limits(f)?)
+        .map_err(|e| Failure::Error(e.to_string()))?;
+    if !tolerant {
+        let p = parity.unwrap();
+        eprintln!("warning: {blobs} blobs cannot hold k={} m={} parity groups with at most m members per blob; losing one blob can make groups unrecoverable (SPEC §7.4)", p.k, p.m);
+    }
+    print_info(&a[0])
+}
+
+fn print_info(dir: &str) -> Result<(), Failure> {
+    let i = archive::info(Path::new(dir))?;
+    let h = &i.header;
+    let mut rows: Vec<(&str, String)> = vec![
+        ("archive id", i.archive_id.iter().map(|b| format!("{b:02x}")).collect()),
+        ("generation", i.generation.to_string()),
+    ];
+    if i.generations.len() > 1 {
+        rows.push(("generations on disk", format!("{:?}", i.generations).replace(',', "")));
+    }
+    rows.push(("frame mode", format!("{}, frames up to {}", if h.mode == 1 { "fixed" } else { "variable" }, size(h.max_frame_size()))));
+    rows.push(("hash", if h.hash_id == 1 { "blake3" } else { "sha256" }.into()));
+    rows.push(("compression", ["store", "zstd-fast", "zstd", "zstd-dense"][h.codec_id as usize].into()));
+    rows.push(("encryption", if h.encrypted() { "AES-256-GCM" } else { "no" }.into()));
+    rows.push(("blobs", h.blob_count.to_string()));
+    rows.push(("parity", match h.parity_scheme {
+        0 => "none".into(),
+        1 => format!("xor, k={}", h.parity_k),
+        _ => format!("reed-solomon, k={} m={}", h.parity_k, h.parity_m),
+    }));
+    rows.push(("policy", if i.hardened { "HARDENED" } else { "STANDARD" }.into()));
+    let w = rows.iter().map(|r| r.0.len()).max().unwrap_or(0) + 2;
+    let mut out = io::stdout().lock();
+    for (k, v) in rows {
+        writeln!(out, "{k:<w$}{v}")?;
+    }
+    Ok(())
+}
+
+fn cmd_info(_: &Flags, a: &[String]) -> Result<(), Failure> {
+    print_info(&a[0])
+}
+
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut es: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    es.sort_by_key(|e| e.file_name());
+    for e in es {
+        let t = e.file_type()?;
+        if t.is_dir() {
+            walk_files(&e.path(), out)?;
+        } else if t.is_file() {
+            out.push(e.path()); // symlinks and devices are not objects
+        }
+    }
+    Ok(())
+}
+
+fn join(base: &str, rel: &str) -> String {
+    let base = base.trim_matches('/');
+    if base.is_empty() || base == "." { rel.to_string() } else { format!("{base}/{rel}") }
+}
+
+fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let srcs = &a[1..];
+    let as_ = f.get("as").unwrap_or("");
+    let prefix = f.get("prefix").unwrap_or("");
+    let quiet = f.bool("q");
+    if !as_.is_empty() && srcs.len() != 1 {
+        return fail("invalid: -as takes exactly one source");
+    }
+    let ar = open(f, &a[0])?;
+    let (mut files, mut bytes) = (0u64, 0u64);
+    let mut store = |name: String, len: u64, r: &mut dyn Read| -> Result<(), Failure> {
+        let ver = ar.put(&name, len, r).map_err(|e| Failure::Error(format!("{name}: {e}")))?;
+        files += 1;
+        bytes += len;
+        if !quiet {
+            println!("{name}\tv{ver}\t{len}");
+        }
+        Ok(())
+    };
+    for src in srcs {
+        if src == "-" {
+            if as_.is_empty() {
+                return fail("invalid: stdin needs -as <path>");
+            }
+            // stdin has no length; it is buffered up to the working budget
+            let cap = ar_budget(f)?;
+            let mut buf = vec![];
+            io::stdin().lock().take(cap as u64 + 1).read_to_end(&mut buf)?;
+            if buf.len() > cap {
+                return fail(format!("stdin is larger than the working budget ({}); store it from a file or raise -memory-mib", size(cap as u64)));
+            }
+            store(format!("{prefix}{as_}"), buf.len() as u64, &mut &buf[..])?;
+            continue;
+        }
+        let p = Path::new(src);
+        let md = fs::metadata(p)?;
+        if !md.is_dir() {
+            let name = if as_.is_empty() { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { as_.to_string() };
+            let mut file = fs::File::open(p)?;
+            let len = file.metadata()?.len();
+            store(format!("{prefix}{name}"), len, &mut file)?;
+            continue;
+        }
+        let base = if as_.is_empty() {
+            let clean = p.components().next_back().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+            if clean == "." || clean.is_empty() { String::new() } else { clean }
+        } else {
+            as_.to_string()
+        };
+        let mut list = vec![];
+        walk_files(p, &mut list)?;
+        for file in list {
+            let rel: Vec<String> = file.strip_prefix(p).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            let mut fh = fs::File::open(&file)?;
+            let len = fh.metadata()?.len();
+            store(format!("{prefix}{}", join(&base, &rel.join("/"))), len, &mut fh)?;
+        }
+    }
+    eprintln!("stored {files} objects, {}", size(bytes));
+    Ok(())
+}
+
+fn ar_budget(f: &Flags) -> Result<usize, Failure> {
+    Ok(limits(f)?.budget)
+}
+
+fn cmd_get(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let ar = open(f, &a[0])?;
+    let mut s = ar.snapshot()?;
+    let info = s.stat(&a[1]).ok_or_else(|| Failure::Error(format!("{}: not found", a[1])))?;
+    match f.get("o") {
+        None | Some("-") => {
+            let mut out = io::stdout().lock();
+            s.read_range(&a[1], 0, info.length, &mut out)?;
+            out.flush()?;
+        }
+        Some(o) => write_file(Path::new(o), |w| s.read_range(&a[1], 0, info.length, w))?,
+    }
+    Ok(())
+}
+
+/// Write through a temporary file in the target directory and rename, so a
+/// failed read never leaves a partial file under the final name.
+fn write_file(name: &Path, fill: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    let dir = name.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut n = [0u8; 8];
+    fs::File::open("/dev/urandom")?.read_exact(&mut n)?;
+    let tmp = dir.join(format!(".stash-{}", n.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    let r = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        fill(&mut file)?;
+        file.sync_all()?;
+        fs::rename(&tmp, name)
+    })();
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
+fn cmd_export(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let ar = open(f, &a[0])?;
+    let mut s = ar.snapshot()?;
+    let root = PathBuf::from(&a[1]);
+    fs::create_dir_all(&root)?;
+    let prefix = f.get("prefix").unwrap_or("");
+    let mut list = s.list();
+    list.sort_by(|x, y| x.path.cmp(&y.path));
+    let (mut n, mut failed) = (0, 0);
+    for o in list.into_iter().filter(|o| o.path.starts_with(prefix)) {
+        // canonical archive paths have no "..", "." or empty components (§6.4.5)
+        let target = o.path.split('/').fold(root.clone(), |p, c| p.join(c));
+        match write_file(&target, |w| s.read_range(&o.path, 0, o.length, w)) {
+            Ok(()) => n += 1,
+            Err(e) => {
+                eprintln!("{}: {e}", o.path);
+                failed += 1;
+            }
+        }
+    }
+    eprintln!("exported {n} objects");
+    if failed > 0 {
+        return fail(format!("{failed} objects could not be read"));
+    }
+    Ok(())
+}
+
+fn cmd_ls(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let s = open(f, &a[0])?.snapshot()?;
+    let prefix = a.get(1).map(String::as_str).unwrap_or("");
+    let mut list: Vec<_> = s.list().into_iter().filter(|o| o.path.starts_with(prefix)).collect();
+    list.sort_by(|x, y| x.path.cmp(&y.path));
+    let mut out = io::stdout().lock();
+    if f.bool("l") {
+        let ws = list.iter().map(|o| o.length.to_string().len()).max().unwrap_or(0);
+        let wv = list.iter().map(|o| o.file_ver.to_string().len() + 1).max().unwrap_or(0);
+        for o in list {
+            // Go tabwriter(minwidth 2, padding 2, AlignRight) over "size\tvN\t\tpath"
+            writeln!(out, "{:>w1$}{:>w2$}  {}", o.length, format!("v{}", o.file_ver), o.path, w1 = ws + 2, w2 = wv + 2)?;
+        }
+    } else {
+        for o in list {
+            writeln!(out, "{}", o.path)?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_stat(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let s = open(f, &a[0])?.snapshot()?;
+    for p in &a[1..] {
+        let o = s.stat(p).ok_or_else(|| Failure::Error(format!("{p}: not found")))?;
+        println!("path      {}\nversion   {}\nsize      {} ({})\nextents   {}", o.path, o.file_ver, o.length, size(o.length), s.extents(p).unwrap_or(0));
+    }
+    Ok(())
+}
+
+fn cmd_rm(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let ar = open(f, &a[0])?;
+    for p in &a[1..] {
+        ar.delete(p).map_err(|e| Failure::Error(format!("{p}: {e}")))?;
+    }
+    Ok(())
+}
+
+fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let rep = open(f, &a[0])?.verify()?;
+    let mut w = io::stdout().lock();
+    if let Some(e) = &rep.open_error {
+        writeln!(w, "manifest  UNREADABLE: {e}")?;
+    }
+    writeln!(w, "versions  {} ({} read)", rep.versions, size(rep.bytes))?;
+    for b in &rep.blobs {
+        let state = if let Some(e) = &b.error {
+            format!("unavailable: {e}")
+        } else if !b.damaged.is_empty() || b.unscanned_from.is_some() {
+            format!("DAMAGED: {} regions, {} unscanned", b.damaged.len(), usize::from(b.unscanned_from.is_some()))
+        } else {
+            "ok".into()
+        };
+        writeln!(w, "blob {:02X}   {} frames, {state}", b.ordinal, b.frames)?;
+    }
+    if let Some(e) = &rep.scan_error {
+        writeln!(w, "scan      FAILED: {e}")?;
+    }
+    let g = &rep.groups;
+    if g.total > 0 {
+        writeln!(w, "groups    {}: {} healthy, {} degraded, {} unrecoverable, {} conflicting", g.total, g.healthy, g.degraded, g.unrecoverable, g.conflicting)?;
+    }
+    for (p, e) in &rep.failed {
+        writeln!(w, "FAILED    {p}: {e}")?;
+    }
+    if !rep.ok() {
+        writeln!(w, "result    PROBLEMS FOUND")?;
+        return Err(Failure::Problems);
+    }
+    writeln!(w, "result    OK")?;
+    Ok(())
+}
+
+fn cmd_compact(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let (staged, removed) = open(f, &a[0])?.compact(f.bool("keep-old"))?;
+    println!("generation {} -> {}: frames copied {}, {}", staged.source_generation, staged.generation_id, staged.copied_frames, size(staged.copied_bytes));
+    if !removed.is_empty() {
+        println!("removed generations {removed:?}");
+    }
+    Ok(())
+}
+
+fn cmd_gc(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let removed = open(f, &a[0])?.gc()?;
+    println!("removed generations {removed:?}");
+    Ok(())
+}

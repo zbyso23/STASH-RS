@@ -38,7 +38,10 @@ impl Profile {
     }
     /// The named profile, or `Custom`, of a header.
     pub fn of_header(h: &Header) -> Self {
-        let c = Codecs { hash_id: h.hash_id, codec_id: h.codec_id, encrypted: h.encrypted() };
+        Self::of_codecs(Codecs { hash_id: h.hash_id, codec_id: h.codec_id, encrypted: h.encrypted() })
+    }
+    /// The named profile with exactly these codecs, else `Custom`.
+    pub fn of_codecs(c: Codecs) -> Self {
         [Profile::Baseline, Profile::Fast, Profile::Secure].into_iter().find(|p| p.codecs() == c).unwrap_or(Profile::Custom(c))
     }
     /// Read the current generation's header (no key needed) and return its profile.
@@ -215,17 +218,50 @@ pub(crate) fn create_profile_snapshot_impl(
     parity: Option<ProfileParity>,
     max_records: usize,
 ) -> io::Result<()> {
+    create_profile_snapshot_mode(dir,profile,dek,quanta,objects,budget,packed,layout,parity,max_records,None)
+}
+/// Options of an empty archive (Go `stash create`): every R11 geometry the
+/// profile writer can later append to.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct EmptyArchive { pub max_frame_quanta:u32, pub fixed:bool, pub blob_count:u8, pub parity:Option<ProfileParity> }
+/// Create an empty archive (root, allocators of every kind, empty manifest and
+/// indexes, key.check when encrypted). Unlike the snapshot creators this allows
+/// VARIABLE parity and configurations where blob-loss-tolerant placement is
+/// impossible; `blob_loss_tolerant` reports the latter (§7.4 MUST report).
+pub fn create_profile_empty(dir:&Path,profile:Profile,dek:&[u8;32],o:EmptyArchive,budget:usize)->io::Result<()>{
+    create_profile_snapshot_mode(dir,profile,dek,o.max_frame_quanta,&mut [],budget,false,ProfileLayout{blob_count:o.blob_count,linked_manifest:false},o.parity,65536,Some(u8::from(o.fixed)))
+}
+/// §7.4: false when no placement can keep every group within group_m members per blob.
+pub fn blob_loss_tolerant(blob_count:u8,parity:ProfileParity)->bool{
+    (parity.k as usize+parity.m as usize).div_ceil(blob_count.max(1) as usize)<=parity.m as usize
+}
+#[allow(clippy::too_many_arguments)]
+fn create_profile_snapshot_mode(
+    dir: &Path,
+    profile: Profile,
+    dek: &[u8; 32],
+    quanta: u32,
+    objects: &mut [(&str, u64, &mut dyn Read)],
+    budget: usize,
+    packed: bool,
+    layout: ProfileLayout,
+    parity: Option<ProfileParity>,
+    max_records: usize,
+    mode: Option<u8>,
+) -> io::Result<()> {
     let max = (quanta as usize).checked_mul(4096).ok_or_else(bad)?;
     if !(2..=16384).contains(&quanta) || max > budget || objects.len() > 65535 || layout.blob_count==0 {
         return Err(bad());
     }
     let c = profile.codecs();
     let secure = c.encrypted;
-    let mut h = Header { mode:u8::from(parity.is_some()), hash_id:c.hash_id, codec_id:c.codec_id,
+    let empty=mode.is_some();
+    if empty&&!objects.is_empty(){return Err(bad());}
+    let mut h = Header { mode:mode.unwrap_or(u8::from(parity.is_some())), hash_id:c.hash_id, codec_id:c.codec_id,
         parity_scheme:parity.map_or(0,|p|p.scheme),parity_k:parity.map_or(0,|p|p.k),parity_m:parity.map_or(0,|p|p.m),
         blob_count:layout.blob_count,flags:u8::from(secure),max_frame_quanta:quanta,generation_id:0,archive_id:[0;32] };
     h.validate().map_err(err)?;
-    if parity.is_some(){check_parity_creation(&h,budget)?;}
+    if parity.is_some(){if empty{check_parity_geometry(&h,budget)?}else{check_parity_creation(&h,budget)?}}
     let mut counts=vec![0usize;layout.blob_count as usize];let mut groups=0usize;
     let mut paths = BTreeSet::new();
     let mut count = 0usize;
@@ -525,6 +561,43 @@ fn write_add_record(
     journal.sync_all()?;
     Ok(())
 }
+/// Structural validation of a stored index (§10.5, §10.5.1). `None` when the
+/// index is missing, malformed, stale, identity-mismatched, unsorted or lagging.
+fn try_load_index(g:&Path,h:&Header,b:u8,blob_len:u64,max_records:usize)->io::Result<Option<Vec<IndexRecord>>>{
+    let mut idx=match File::open(g.join(format!("index/blob-{b:02X}.idx"))){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
+    let mut raw=[0;64];if idx.read_exact(&mut raw).is_err(){return Ok(None);}
+    let Ok(ih)=IndexHeader::decode(&raw) else{return Ok(None)};
+    let Ok(size)=ih.file_size() else{return Ok(None)};
+    if ih.archive_id!=h.archive_id||ih.generation_id!=h.generation_id||ih.blob_ordinal!=b||ih.hash_id!=h.hash_id||ih.record_count>max_records as u64||ih.record_count>blob_len.saturating_sub(64)/4096||size!=idx.metadata()?.len(){return Ok(None);}
+    let mut index=Vec::new();let mut offsets=BTreeSet::new();let mut end=64u64;
+    for _ in 0..ih.record_count{
+        idx.read_exact(&mut raw)?;let Ok(r)=IndexRecord::decode(&raw,h) else{return Ok(None)};
+        if !offsets.insert(r.physical_offset){return Ok(None);}
+        let Some(e)=u64::from(r.frame_quanta).checked_mul(QUANTUM).and_then(|n|n.checked_add(r.physical_offset)) else{return Ok(None)};
+        if e>blob_len{return Ok(None);}end=end.max(e);index.push(r);
+    }
+    if !index.windows(2).all(|p|(p[0].frame_hash,p[0].physical_offset)<(p[1].frame_hash,p[1].physical_offset)){return Ok(None);}
+    // §10.5.1 lagging index: frames after the indexed end. Rebuilt below by a full scan.
+    if end<blob_len{return Ok(None);}
+    Ok(Some(index))
+}
+/// The index of blob `b`: the stored index when structurally valid and complete,
+/// else an in-memory index rebuilt by a raw scan of the blob (§10.5: "discarded and
+/// rebuilt by scan"). Readers never write it; every candidate is still validated
+/// against the actual frame on use. Scan frames are verified (hash, metadata,
+/// AEAD when encrypted); overlapping conflict candidates are left out.
+fn load_index(g:&Path,h:&Header,keys:&crate::crypto::Keys,b:u8,max_records:usize,budget:usize)->io::Result<Vec<IndexRecord>>{
+    let path=g.join(format!("frames/blob-{b:02X}.stash"));
+    let blob_len=fs::metadata(&path)?.len();
+    if let Some(ix)=try_load_index(g,h,b,blob_len,max_records)?{return Ok(ix);}
+    let reader=crate::core::BlobReader::open(File::open(&path)?,h.max_frame_size()).map_err(err)?;
+    let mut readers=[(b,reader)];
+    let scan_budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
+    let d=crate::recovery::discover_with(&mut readers,max_records,blob_len.saturating_mul(2),|h,f|crate::profile_recovery::verify_member(h,Some(keys),f,scan_budget)).map_err(err)?;
+    let mut index:Vec<IndexRecord>=d.scans.into_iter().flat_map(|(_,s)|s.frames).filter(|f|!f.overlap_conflict).map(|f|f.record).collect();
+    index.sort_by_key(|r|(r.frame_hash,r.physical_offset));
+    Ok(index)
+}
 /// Conservative per-group working-buffer bound; not a process-wide RSS bound.
 /// Creation (this writer only creates FIXED parity archives with blob-loss-tolerant
 /// placement); opening an existing archive for writing uses `check_parity_geometry`.
@@ -685,21 +758,16 @@ impl ProfileSnapshot {
                 if Header::decode(&hb).map_err(err)?!=h{return Err(bad());}
                 blobs.push(blob);
             }
-            let mut idx=File::open(g.join(format!("index/blob-{b:02X}.idx")))?;
-            let mut raw=[0;64];idx.read_exact(&mut raw)?;
-            let ih=IndexHeader::decode(&raw).map_err(err)?;
-            if ih.archive_id!=h.archive_id||ih.generation_id!=h.generation_id||ih.blob_ordinal!=b||ih.hash_id!=h.hash_id||ih.record_count>max_records as u64||ih.record_count>blobs[b as usize].metadata()?.len().saturating_sub(64)/4096||ih.file_size().map_err(err)?!=idx.metadata()?.len(){return Err(bad());}
-            count=count.checked_add(usize::try_from(ih.record_count).map_err(|_|bad())?).ok_or_else(bad)?;
+            let index=load_index(&g,&h,&keys,b,max_records,budget)?;
+            count=count.checked_add(index.len()).ok_or_else(bad)?;
             if count>max_records||count.checked_mul(128).and_then(|n|n.checked_add(metadata_used)).ok_or_else(bad)?>budget{return Err(bad());}
-            let mut index=Vec::new();let mut offsets=BTreeSet::new();
-            for _ in 0..ih.record_count {
-                idx.read_exact(&mut raw)?;let r=IndexRecord::decode(&raw,&h).map_err(err)?;
-                if !offsets.insert(r.physical_offset){return Err(bad());}index.push(r);
-            }
-            if !index.windows(2).all(|p|(p[0].frame_hash,p[0].physical_offset)<(p[1].frame_hash,p[1].physical_offset)){return Err(bad());}
             indices.push(index);
         }
         Ok(Self{_lease:lease,objects,blobs,h,keys,indices,budget})
+    }
+    /// Number of extents (`loc` entries) of the live version.
+    pub fn extents(&self, path: &str) -> Option<usize> {
+        self.objects.get(path).map(|o| o.1.len())
     }
     pub fn stat(&self, path: &str) -> Option<crate::baseline::ObjectInfo> {
         let (v, loc) = self.objects.get(path)?;
@@ -884,7 +952,7 @@ impl Mutation {
     lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
     // Validate all live references using existing snapshot reader before mutation.
     let mut snap=ProfileSnapshot::open_under_writer_gate(dir,profile,dek,budget,max)?;
-    if (snap.h.parity_scheme==0&&snap.h.mode!=0) || snap.h.max_frame_size()>64*1024*1024{return Err(bad())}
+    if snap.h.max_frame_size()>64*1024*1024{return Err(bad())}/* S2.1c: FIXED without parity is legal (Go -mode fixed); frame builders honour h.mode */
     for obj in snap.list(){snap.read_range(&obj.path,0,obj.length,io::sink())?;}
     let h=snap.h.clone(); let keys=derive_keys(dek,&h.archive_id);
     let g=dir.join(format!("generation-{:016X}",h.generation_id));

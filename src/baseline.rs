@@ -620,6 +620,8 @@ impl VfsSnapshot {
     }
     pub fn generation_id(&self)->u64{self.generation_id}
     pub fn manifest_length(&self)->u64{self.manifest_length}
+    /// Number of extents (`loc` entries) of the live version.
+    pub fn extents(&self,path:&str)->Option<usize>{self.live.get(path).map(|v|v.loc.len())}
     pub fn stat(&self,path:&str)->Option<ObjectInfo>{
         let v=self.live.get(path)?;let last=v.loc.last()?;
         Some(ObjectInfo{path:path.to_owned(),file_ver:v.ver,length:last.offset.checked_add(last.len)?})

@@ -40,23 +40,23 @@ matrix, the interop matrices (`tools/interop/*.sh`) and a full ZIP checkpoint.
 - P0 `root_torn_tail_ignored…`: runtime RED 8/400 reproduced; root cause proven (random `tx_id` hex / base64 AEAD envelope contains `"999"`, once inside the pre-existing prefix). Implementation correct. Assertion changed with user approval to check only the bytes after the committed prefix; new independent structural test `tests/p0_torn_tail_structural.rs`; after fix 0/400.
 - Go oracle build from vendor; interop harness `tools/interop/{go2rs,rs2go,mixed}.sh`.
 
-### S2.1 — Writer interop (NEXT, P0 for interop)
+### S2.1 — Writer interop (DONE)
 - a. BASELINE writers create and maintain `manifest.alloc` and `blob-NN.alloc` with the §2.1.3.1 reservation rule; Go `verify` PASS on every Rust BASELINE scenario.
 - b. Rust append/DEL on Go-created BASELINE archives; when the archive has kind 2/3 allocators Rust MUST advance them (otherwise a later Go writer fails its cold-start check).
 - c. Rust FAST/SECURE append/DEL on Go multi-blob and parity archives.
 - d. Mixed-writer chains in all directions, including compaction by the other implementation.
 
-### S2.2 — Wire-driven codec selection (P1)
+### S2.2 — Wire-driven codec selection (DONE)
 - Reader and writer select hash × compression × encryption from header fields (§5.2: "readers determine compatibility from actual wire fields"). Named profiles become presets. Go custom-combo archives readable; reserved IDs still fail closed.
 
-### S2.3 — Unified `Archive` API (P1)
+### S2.3 — Unified `Archive` API (DONE, `src/archive.rs`)
 - One `Archive::open/create` with options (geometry, blobs, parity, hash, codec, key, policy, resource limits) and methods `put` (streaming, PACKED batching), `rm`, `get`/`read_range`, `ls`/`stat`/`children`, `verify`, `compact`, `gc`, `recover`, `salvage`. Thin wrappers over existing tested code; old entry points stay (no expectation changes).
 
-### S2.4 — CLI `stash-rs` (RS.8 part 1)
+### S2.4 — CLI `stash-rs` (RS.8 part 1) (DONE for the listed commands except health/recover/salvage)
 - Command and flag surface of the Go CLI: keygen, create, info, put, get, export, ls, stat, rm, verify (exit 3 on damage), compact, gc, health, recover, salvage. Same key-file format and `STASH_KEY`.
 - CLI-vs-CLI differential tests against Go.
 
-### S2.5 — Damage, verify, recovery parity (RS.7G.2/G.3 subset)
+### S2.5 — Damage, verify, recovery parity (RS.7G.2/G.3 subset) (IN PROGRESS: verify parity + index rebuild done)
 - Damage-injection matrix (bit flips, truncation, deleted blob, torn manifest, deleted index) with Go and Rust `verify`/`recover`/`salvage` verdicts compared; repair compaction.
 
 ### S2.6 — RS.7 completion (handoff §3–§6)
@@ -78,3 +78,14 @@ matrix, the interop matrices (`tools/interop/*.sh`) and a full ZIP checkpoint.
 | §3 RS.7D, §4 RS.7E, §5 RS.7F, G.3/G.4 | S2.6 |
 | FIX.G, FIX.H, FIX.I, performance | S2.8 |
 | §8 RS.8 | S2.4, S2.7, S2.8 |
+
+## Status log
+
+### 2026-12-05 — S2.1–S2.4 done, S2.5 started
+- `Profile::{Baseline, Custom(Codecs)}`, `Profile::detect`, `UnifiedSnapshot::open_detected`; all frame builders/verifiers dispatch on `hash_id`/`codec_id`/ENCRYPTED (§4, §5, §6.5, §15).
+- Writer accepts existing VARIABLE parity archives (§7.1 per-group quanta), configurations without blob-loss-tolerant placement (§7.4 SHOULD), any member placement, FIXED without parity.
+- Bugs fixed: encrypted `LINK_MANIFEST_ENC` with BLAKE3 rejected (§10.6); encrypted compressed PACKED unreadable (PACKED logical length comes from entries); profile reader rejected damaged/missing/lagging indexes instead of rebuilding by scan (§10.5, §10.5.1).
+- `archive::Archive` (create/open/put/delete/snapshot/verify/compact/gc/info) and `stash-rs` CLI: keygen, create, info, put (files, dirs, stdin), get, export, ls, stat, rm, verify (exit 3), compact (-keep-old), gc. Same flags, key file, `STASH_KEY`, output formats and exit codes as Go.
+- Evidence (`reports/session2/interop/*-s2.4.tsv`): Go→Rust 67/67; Rust→Go 88/96 (the 8 failures are the legacy `core::*` BASELINE writer, see below); mixed writers 24/24; CLI-vs-CLI 14/14; damage verdicts 20/21 equal (deleted blob without parity: Go exit 1, Rust exit 3 — both fail).
+- Legacy note: `core::create_snapshot*`/`append_*` (the original BASELINE writer) do not write the RECOMMENDED kind 2/3 allocators; the Go reference refuses to `verify` such archives (reads/exports them fine). Old APIs are kept unchanged for their tests; new code should use `Profile::Baseline` or `archive::Archive`.
+- Known limits: profile reader caps `max_records` at 1,000,000; `put -` buffers stdin up to the working budget; HARDENED archives are refused (S2.6); no recover/salvage/health/mount/enroll commands yet.

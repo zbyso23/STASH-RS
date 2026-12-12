@@ -101,3 +101,14 @@ remain outstanding; see the latest ROADMAP.md entry for exact scope.
 ### RS.6 final implementation checkpoint
 
 See [RS.6 final audit](docs/RS6_FINAL_AUDIT.md) for tested profile scope, shared resource API limits, crash consistency and remaining interoperability/security gates. Reproduce the local matrix with `bash tools/rs6-regression.sh`.
+
+### Session 2 (S2.1–S2.4): interoperable writer, unified API, CLI
+
+Build with system libcrypto and libzstd:
+
+```sh
+cargo build --release --features crypto-system,zstd-system --bin stash-rs
+target/release/stash-rs help
+```
+
+`stash-rs` mirrors the Go reference CLI (`keygen create info put get export ls stat rm verify compact gc`), including key files, `STASH_KEY`, flags and exit codes. Library users: `stash_rs::archive::Archive`. Archives are interchangeable with the Go reference for every STANDARD profile and custom hash/compression/encryption combination; HARDENED archives are refused. Interop harness: `tools/interop/` (build the Go oracle with `tools/interop/build-go.sh ../reference/STASH-master.zip ../reference/stash-vendor.zip /tmp/go`). Status and evidence: `docs/ROADMAP_S2.md`.

@@ -37,7 +37,7 @@ fn rust_mutates_go_variable_and_nontolerant_parity_archives() {
     let mut base: Vec<(String, Vec<u8>)> = ["a.txt", "d/r.bin", "d/t.txt"].iter().map(|p| (p.to_string(), fs::read(src.join(p)).unwrap())).collect();
     base.sort();
     for prof in ["baseline", "fast", "secure"] {
-        for cfg in ["xorv", "rsnt"] {
+        for cfg in ["xorv", "rsnt", "fixd"] {
             let name = format!("go-{prof}-{cfg}");
             let d: PathBuf = std::env::temp_dir().join(format!("s2gp-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&d);

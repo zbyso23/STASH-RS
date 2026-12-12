@@ -1,0 +1,8 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/s2_index_rebuild.rs (target/debug/deps/s2_index_rebuild-8612ef16aa03c092)
+
+running 1 test
+test damaged_missing_and_lagging_indexes_are_rebuilt_by_scan ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+

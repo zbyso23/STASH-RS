@@ -30,6 +30,8 @@ pub mod unified_vfs;
 pub mod profile_recovery;
 #[cfg(all(feature="crypto-system",feature="zstd-system"))]
 mod profile_packed;
+#[cfg(all(feature="crypto-system",feature="zstd-system"))]
+pub mod archive;
 
 pub mod resources;
 
