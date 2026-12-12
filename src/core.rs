@@ -174,7 +174,7 @@ pub fn build_data(
     };
     h.check_quanta(q)?;
     let size = u64::from(q) * QUANTUM;
-    if size > budget {
+    if size > budget || total > size {
         return Err(Error::Overflow);
     }
     let t = MasterTrailer {
@@ -202,6 +202,33 @@ pub fn build_data(
     b[..16].copy_from_slice(&encode_prefix(q)?);
     b[16..16 + payload.len()].copy_from_slice(payload);
     b[n - tail.len()..].copy_from_slice(&tail);
+    Ok(b)
+}
+/// Construct a plaintext STORE PACKED frame from canonical sorted entries.
+pub fn build_packed(h: &Header, ordinal: u64, entries: &[Entry<'_>], payload: &[u8], budget: u64) -> Result<Vec<u8>> {
+    h.validate()?;
+    if h.hash_id != 2 || h.codec_id != 0 || h.encrypted() || h.parity_scheme != 0 { return Err(Error::Unsupported); }
+    if entries.is_empty() || entries.len() > 65535 { return Err(Error::Invalid); }
+    let mut total_bound = 124u64.checked_add(payload.len() as u64).ok_or(Error::Overflow)?;
+    for e in entries {
+        validate_path(e.path.as_bytes())?;
+        let (_, n) = encode_path_len(e.path.len() as u16)?;
+        total_bound = total_bound.checked_add((n + e.path.len() + 24) as u64).ok_or(Error::Overflow)?;
+        if total_bound > budget || total_bound > h.max_frame_size() { return Err(Error::Overflow); }
+    }
+    let body = encode_entries(entries)?;
+    let len = u32::try_from(payload.len()).map_err(|_| Error::Overflow)?;
+    let total = 120u64 + u64::from(len) + body.len() as u64;
+    let q = if h.mode == 1 { h.max_frame_quanta } else { u32::try_from(total.div_ceil(QUANTUM)).map_err(|_| Error::Overflow)? };
+    h.check_quanta(q)?;
+    let size = u64::from(q) * QUANTUM;
+    if size > budget || total > size { return Err(Error::Overflow); }
+    let t = MasterTrailer { hash_id:2, codec_id:0, block_type:2, group_id:0, group_index:0, group_k:0, group_m:0, data_len:len, frame_quanta:q, object_id:[0;16], logical_offset:0, logical_length:0, frame_ordinal:ordinal, hash_payload:sha256(payload) };
+    validate_entry_placement(entries,&t,h)?;
+    let tail=encode_tail(&body,&t)?;
+    let n=usize::try_from(size).map_err(|_| Error::Overflow)?;
+    let mut b=Vec::new(); b.try_reserve_exact(n).map_err(|_| Error::Overflow)?; b.resize(n,0);
+    b[..16].copy_from_slice(&encode_prefix(q)?); b[16..16+payload.len()].copy_from_slice(payload); b[n-tail.len()..].copy_from_slice(&tail);
     Ok(b)
 }
 pub struct BlobReader<R> {
@@ -284,6 +311,75 @@ impl<R: Read + Seek> BlobReader<R> {
         Ok(out)
     }
 }
+/// A validated physical frame. Resync candidates have unverified provenance
+/// (integrity hashes are not authentication); overlapping candidates are conflicts.
+#[derive(Debug)]
+pub struct RecoveryFrame {
+    pub record: IndexRecord,
+    pub resync_candidate: bool,
+    pub overlap_conflict: bool,
+}
+#[derive(Debug)]
+pub struct RecoveryScan {
+    pub frames: Vec<RecoveryFrame>,
+    /// Half-open physical byte ranges not covered by a validated frame.
+    pub damaged: Vec<(u64,u64)>,
+    /// First offset not probed, if a configured work/record limit stopped the scan.
+    pub unscanned_from: Option<u64>,
+    /// Conservative charged bytes: full candidate frame size plus prefix probes.
+    pub resync_work_bytes: u64,
+}
+impl<R: Read + Seek> BlobReader<R> {
+    fn prefix_size_at(&mut self, offset:u64) -> Result<u64> {
+        self.reader.seek(SeekFrom::Start(offset)).map_err(|_| Error::Truncated)?;
+        let mut b=[0;16]; self.reader.read_exact(&mut b).map_err(|_| Error::Truncated)?;
+        let q=decode_prefix(&b,&self.header)?;
+        frame_end(offset,q,self.size)?;
+        Ok(u64::from(q)*QUANTUM)
+    }
+    /// Read-only recovery inventory (§11.2.1), VARIABLE plaintext SHA-256/STORE,
+    /// no parity. After a fault probe every grid position, including the inside
+    /// of valid candidates. Never claim these bytes are committed objects.
+    pub fn scan_recovery(&mut self,max_records:usize,max_resync_work:u64)->Result<RecoveryScan>{
+        let h=&self.header;
+        if h.mode!=0 || h.hash_id!=2 || h.codec_id!=0 || h.encrypted() || h.parity_scheme!=0 {return Err(Error::Unsupported);}
+        let mut report=RecoveryScan{frames:Vec::new(),damaged:Vec::new(),unscanned_from:None,resync_work_bytes:0};
+        let mut off=64u64; let mut covered=off; let mut resync=false;
+        let mut active:Vec<(usize,u64)>=Vec::new();
+        while off<self.size {
+            if report.frames.len()>=max_records {report.unscanned_from=Some(off);break;}
+            if resync {
+                let left=max_resync_work-report.resync_work_bytes;
+                if left<16 {report.unscanned_from=Some(off);break;}
+                report.resync_work_bytes+=16;
+                match self.prefix_size_at(off) {
+                    Ok(n)=>{if n>max_resync_work-report.resync_work_bytes {report.unscanned_from=Some(off);break;} report.resync_work_bytes+=n;},
+                    Err(_)=>{off=off.checked_add(QUANTUM).ok_or(Error::Overflow)?;continue;}
+                }
+            }
+            match self.read_at(off){
+                Ok(b)=>{
+                    let t=decode_frame_tail(&b)?.trailer;
+                    let end=off.checked_add(b.len() as u64).ok_or(Error::Overflow)?;
+                    if off>covered {report.damaged.try_reserve(1).map_err(|_| Error::Overflow)?;report.damaged.push((covered,off));}
+                    covered=covered.max(end);
+                    active.retain(|&(_,e)|e>off);
+                    let conflict=!active.is_empty();
+                    for &(i,_) in &active {report.frames[i].overlap_conflict=true;}
+                    let i=report.frames.len();
+                    report.frames.try_reserve(1).map_err(|_| Error::Overflow)?;
+                    report.frames.push(RecoveryFrame{record:IndexRecord{frame_hash:t.hash_payload,physical_offset:off,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal},resync_candidate:resync,overlap_conflict:conflict});
+                    if resync {active.try_reserve(1).map_err(|_| Error::Overflow)?;active.push((i,end));off=off.checked_add(QUANTUM).ok_or(Error::Overflow)?;} else {off=end;}
+                },
+                Err(Error::Overflow)=>return Err(Error::Overflow),
+                Err(_)=>{resync=true;off=off.checked_add(QUANTUM).ok_or(Error::Overflow)?;}
+            }
+        }
+        let scanned=report.unscanned_from.unwrap_or(self.size).min(self.size);
+        if covered<scanned {report.damaged.try_reserve(1).map_err(|_| Error::Overflow)?;report.damaged.push((covered,scanned));}
+        Ok(report)
+    }
+}
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -316,14 +412,56 @@ fn json_string(s: &str) -> String {
     out.push('"');
     out
 }
+/// Write a complete immutable version and return its bounded canonical ADD
+/// line. No manifest mutation until caller flushes the referenced frames.
+fn write_object(h:&Header,blobs:&mut [File],path:&str,ver:u64,seq:u64,length:u64,data:&mut dyn Read,ordinals:&mut [u64],records:&mut usize,max_records:usize)->io::Result<String>{
+    validate_path(path.as_bytes()).map_err(invalid)?;
+    let body=encode_entries(&[Entry{path,offset:0,length:0,file_ver:ver}]).map_err(invalid)?;
+    let capacity=usize::try_from(h.max_frame_size()).map_err(|_|invalid(Error::Overflow))?.checked_sub(120+body.len()).ok_or_else(||invalid(Error::Overflow))?;
+    let chunk=capacity/4096*4096;
+    if length>capacity as u64 && chunk==0{return Err(invalid(Error::Invalid));}
+    let extent_count=if length<=capacity as u64{1}else{(length-capacity as u64).div_ceil(chunk as u64)+1};
+    if extent_count>max_records.saturating_sub(*records) as u64{return Err(invalid(Error::Overflow));}
+    let mut offset=0u64;
+    let mut line=format!("{{\"seq\":\"{seq}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{ver}\",\"loc\":[",json_string(path));
+    loop{
+        let remaining=length-offset;
+        let n=if remaining<=capacity as u64{remaining as usize}else{chunk};
+        let mut payload=Vec::new();payload.try_reserve_exact(n).map_err(|_|invalid(Error::Overflow))?;payload.resize(n,0);data.read_exact(&mut payload)?;
+        let which=*records%blobs.len();
+        let ordinal=&mut ordinals[which];
+        let b=build_data(h,path,ver,offset,*ordinal,&payload,h.max_frame_size()).map_err(invalid)?;
+        *ordinal=ordinal.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+        *records=records.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+        let digest=decode_frame_tail(&b).map_err(invalid)?.trailer.hash_payload;
+        if offset!=0{line.push(',');}
+        line.push_str(&format!("[{which},\"{}\",\"{offset}\",\"{n}\"]",hex(&digest)));
+        if line.len()>1048574{return Err(invalid(Error::Overflow));}
+        blobs[which].write_all(&b)?;
+        offset+=n as u64;
+        if offset==length{if data.read(&mut[0;1])?!=0{return Err(invalid(Error::Invalid));}break;}
+    }
+    line.push_str("]}\n");Ok(line)
+}
 /// Linux fresh-generation writer only. No append, reopening for writes or recovery.
 /// Inputs are borrowed whole objects; frame buffers are bounded at 64 MiB.
 pub fn create_snapshot(dir: &Path, max_quanta: u32, objects: &[(&str, &[u8])]) -> io::Result<()> {
-    if !(2..=16384).contains(&max_quanta) || objects.len() > 65535 {
+    let mut readers: Vec<&[u8]> = objects.iter().map(|(_,b)| *b).collect();
+    let mut inputs: Vec<(&str,u64,&mut dyn Read)> = objects.iter().zip(readers.iter_mut()).map(|((p,b),r)| (*p,b.len() as u64,r as &mut dyn Read)).collect();
+    create_snapshot_stream(dir,max_quanta,&mut inputs,2*u64::from(max_quanta)*QUANTUM,1000000)
+}
+/// Sized streaming input. Frame/payload buffers together bounded by buffer_budget;
+/// index records and manifest metadata have separate count/line limits.
+pub fn create_snapshot_stream(dir: &Path, max_quanta: u32, objects: &mut [(&str,u64,&mut dyn Read)], buffer_budget:u64, max_records:usize) -> io::Result<()> {
+    create_snapshot_stream_multi(dir,max_quanta,1,objects,buffer_budget,max_records)
+}
+/// Multi-blob fresh BASELINE snapshot; distribute extents round-robin.
+pub fn create_snapshot_stream_multi(dir:&Path,max_quanta:u32,blob_count:u8,objects:&mut [(&str,u64,&mut dyn Read)],buffer_budget:u64,max_records:usize)->io::Result<()> {
+    if blob_count==0 || !(2..=16384).contains(&max_quanta) || objects.len() > 65535 || 2*u64::from(max_quanta)*QUANTUM > buffer_budget || max_records == 0 || max_records > 1000000 {
         return Err(invalid(Error::Invalid));
     }
     let mut paths = std::collections::BTreeSet::new();
-    for (p, _) in objects {
+    for (p, _, _) in objects.iter() {
         validate_path(p.as_bytes()).map_err(invalid)?;
         if !paths.insert(*p) {
             return Err(invalid(Error::Invalid));
@@ -338,7 +476,7 @@ pub fn create_snapshot(dir: &Path, max_quanta: u32, objects: &[(&str, &[u8])]) -
         parity_scheme: 0,
         parity_k: 0,
         parity_m: 0,
-        blob_count: 1,
+        blob_count,
         flags: 0,
         max_frame_quanta: max_quanta,
         generation_id: 0,
@@ -369,101 +507,33 @@ pub fn create_snapshot(dir: &Path, max_quanta: u32, objects: &[(&str, &[u8])]) -
         )?;
     }
     sync_dir(&dir.join("alloc"))?;
-    let bp = g.join("frames/blob-00.stash");
-    let mut blob = OpenOptions::new().write(true).create_new(true).open(&bp)?;
-    blob.write_all(&h.encode().map_err(invalid)?)?;
+    let mut blobs=Vec::new();
+    let hb=h.encode().map_err(invalid)?;
+    for i in 0..blob_count{let mut b=OpenOptions::new().write(true).create_new(true).open(g.join(format!("frames/blob-{i:02X}.stash")))?;b.write_all(&hb)?;blobs.push(b);}
     let mut manifest = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(g.join("manifest.jsonl"))?;
-    let mut ordinal = 0u64;
-    for (i, (path, data)) in objects.iter().enumerate() {
+    let mut ordinals = vec![0u64;usize::from(blob_count)];
+    let mut records_written=0usize;
+    for (i, (path, length, data)) in objects.iter_mut().enumerate() {
         let ver = i as u64 + 1;
-        let body = encode_entries(&[Entry {
-            path,
-            offset: 0,
-            length: 0,
-            file_ver: ver,
-        }])
-        .map_err(invalid)?;
-        let capacity = h.max_frame_size() as usize - 120 - body.len();
-        let chunk = capacity / 4096 * 4096;
-        let mut offset = 0usize;
-        let mut line = format!(
-            "{{\"seq\":\"{ver}\",\"op\":\"ADD\",\"path\":{},\"file_ver\":\"{ver}\",\"loc\":[",
-            json_string(path)
-        );
-        loop {
-            let remaining = data.len() - offset;
-            let n = if remaining <= capacity {
-                remaining
-            } else {
-                chunk
-            };
-            if n == 0 && remaining > 0 {
-                return Err(invalid(Error::Invalid));
-            }
-            let payload = &data[offset..offset + n];
-            let b = build_data(
-                &h,
-                path,
-                ver,
-                offset as u64,
-                ordinal,
-                payload,
-                h.max_frame_size(),
-            )
-            .map_err(invalid)?;
-            ordinal = ordinal
-                .checked_add(1)
-                .ok_or_else(|| invalid(Error::Overflow))?;
-            if ordinal > 1000000 {
-                return Err(invalid(Error::Overflow));
-            }
-            blob.write_all(&b)?;
-            if offset != 0 {
-                line.push(',')
-            }
-            line.push_str(&format!(
-                "[0,\"{}\",\"{offset}\",\"{n}\"]",
-                hex(&sha256(payload))
-            ));
-            if line.len() > 1048574 {
-                return Err(invalid(Error::Overflow));
-            }
-            offset += n;
-            if offset == data.len() {
-                break;
-            }
-        }
-        line.push_str("]}\n");
-        blob.sync_all()?;
+        let line=write_object(&h,&mut blobs,path,ver,ver,*length,*data,&mut ordinals,&mut records_written,max_records)?;
+        for b in &blobs{b.sync_all()?;}
         manifest.write_all(line.as_bytes())?;
         manifest.sync_all()?;
     }
-    blob.sync_all()?;
+    for b in &blobs{b.sync_all()?;}
     manifest.sync_all()?;
-    let mut reader = BlobReader::open(File::open(&bp)?, h.max_frame_size()).map_err(invalid)?;
-    let records = reader.scan_index(1000000).map_err(invalid)?;
-    let mut idx = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(g.join("index/blob-00.idx"))?;
-    idx.write_all(
-        &IndexHeader {
-            generation_id: 0,
-            archive_id: id,
-            blob_ordinal: 0,
-            hash_id: 2,
-            record_count: records.len() as u64,
-        }
-        .encode()
-        .map_err(invalid)?,
-    )?;
-    for r in records {
-        idx.write_all(&r.encode().map_err(invalid)?)?;
+    let mut remaining=max_records;
+    for i in 0..blob_count{
+        let mut reader=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash")))?,h.max_frame_size()).map_err(invalid)?;
+        let records=reader.scan_index(remaining).map_err(invalid)?;remaining-=records.len();
+        let mut idx=OpenOptions::new().write(true).create_new(true).open(g.join(format!("index/blob-{i:02X}.idx")))?;
+        idx.write_all(&IndexHeader{generation_id:0,archive_id:id,blob_ordinal:i,hash_id:2,record_count:records.len() as u64}.encode().map_err(invalid)?)?;
+        for r in records{idx.write_all(&r.encode().map_err(invalid)?)?;}
+        idx.sync_all()?;
     }
-    idx.sync_all()?;
     for d in ["alloc", "frames", "index", "submanifests"] {
         sync_dir(&g.join(d))?;
     }
@@ -487,4 +557,65 @@ pub fn create_snapshot(dir: &Path, max_quanta: u32, objects: &[(&str, &[u8])]) -
         })?;
     }
     Ok(())
+}
+
+/// Observed ordering boundaries for deterministic fault injection. A returned
+/// error after ManifestAppended leaves commit visibility indeterminate.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum AppendStage{VersionReserved,FramesDurable,ManifestAppended,ManifestDurable}
+/// Append one immutable version to a clean, quiescent single-generation
+/// STANDARD BASELINE archive. No tail repair, transaction spilling or compaction.
+/// The index is allowed to lag, and readers rebuild it from frames.
+pub fn append_snapshot(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize)->io::Result<u64>{
+    append_snapshot_observed(dir,path,length,data,buffer_budget,max_records,|_|Ok(()))
+}
+pub fn append_snapshot_observed(dir:&Path,path:&str,length:u64,data:&mut dyn Read,buffer_budget:u64,max_records:usize,mut observe:impl FnMut(AppendStage)->io::Result<()>)->io::Result<u64>{
+    validate_path(path.as_bytes()).map_err(invalid)?;
+    if max_records==0||max_records>1000000{return Err(invalid(Error::Overflow));}
+    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
+    lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
+    let mut inspected=crate::baseline::inspect_append(dir,buffer_budget/2,max_records).map_err(invalid)?;
+    let h=&inspected.header;
+    if h.max_frame_size()>64*1024*1024{return Err(invalid(Error::Overflow));}
+    // This subset never creates optional manifest/frame/group allocators. A
+    // writer using them must not be silently reopened with derived counters.
+    if fs::read_dir(inspected.generation.join("alloc"))?.next().is_some(){return Err(invalid(Error::Unsupported));}
+    for e in fs::read_dir(dir)?{let e=e?;let name=e.file_name();let n=name.to_string_lossy();if e.file_type()?.is_dir()&&n.starts_with("generation-")&&n!="generation-0000000000000000"{return Err(invalid(Error::Unsupported));}}
+    let read_alloc=|name:&str,kind:u8|->io::Result<AllocState>{
+        let mut file=File::open(dir.join("alloc").join(name))?;let mut b=[0;64];file.read_exact(&mut b)?;
+        if file.read(&mut[0;1])?!=0{return Err(invalid(Error::Invalid));}
+        let a=AllocState::decode(&b).map_err(invalid)?;
+        if a.kind!=kind||a.archive_id!=h.archive_id||a.generation_id!=0{return Err(invalid(Error::Invalid));}Ok(a)
+    };
+    let ga=read_alloc("generation.alloc",0)?;if ga.reserved_through<=h.generation_id{return Err(invalid(Error::Invalid));}
+    let mut va=read_alloc("filever.alloc",1)?;
+    if va.reserved_through==0||inspected.max_ver.is_some_and(|v|v>=va.reserved_through){return Err(invalid(Error::Invalid));}
+    let ver=va.reserved_through;
+    va.reserved_through=ver.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+    let seq=inspected.last_seq.checked_add(1).ok_or_else(||invalid(Error::Overflow))?;
+    let ap=dir.join("alloc");let tmp=ap.join("filever.alloc.tmp");
+    match fs::remove_file(&tmp){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}
+    durable_new(&tmp,&va.encode().map_err(invalid)?)?;fs::rename(&tmp,ap.join("filever.alloc"))?;sync_dir(&ap)?;
+    observe(AppendStage::VersionReserved)?;
+    let mut blobs=Vec::new();for i in 0..h.blob_count{blobs.push(OpenOptions::new().append(true).open(inspected.generation.join(format!("frames/blob-{i:02X}.stash")))?);}
+    let line=write_object(h,&mut blobs,path,ver,seq,length,data,&mut inspected.next_ordinals,&mut inspected.records,max_records)?;
+    for b in &blobs{b.sync_all()?;}observe(AppendStage::FramesDurable)?;
+    let mut manifest=OpenOptions::new().append(true).open(inspected.generation.join("manifest.jsonl"))?;
+    manifest.write_all(line.as_bytes())?;observe(AppendStage::ManifestAppended)?;
+    manifest.sync_all()?;observe(AppendStage::ManifestDurable)?;
+    drop(lock);Ok(ver)
+}
+
+/// Explicit STANDARD manifest-only repair. Refuses damaged blobs, invalid complete
+/// records, unsupported modes, and lock contention. Does not repair allocators.
+/// Requires exclusive access by cooperating writers; returns removed byte count.
+pub fn repair_manifest_tail(dir:&Path, frame_budget:u64, max_records:usize)->io::Result<u64>{
+    if max_records==0 || max_records>1000000 || frame_budget>64*1024*1024 {return Err(invalid(Error::Overflow));}
+    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
+    lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
+    let (path,end)=crate::baseline::inspect_manifest_tail(dir,frame_budget,max_records).map_err(invalid)?;
+    let f=OpenOptions::new().read(true).write(true).open(path)?;
+    let len=f.metadata()?.len();let removed=len.checked_sub(end).ok_or_else(||invalid(Error::Invalid))?;
+    if removed!=0 {f.set_len(end)?;f.sync_all()?;}
+    drop(lock);Ok(removed)
 }

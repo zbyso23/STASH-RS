@@ -1,0 +1,52 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+error[E0425]: cannot find function `append_snapshot` in this scope
+  --> tests/archive_hardening.rs:64:10
+   |
+64 |  assert!(append_snapshot(&p,"a",3,&mut &b"new"[..],16384,100).is_err());drop(f);
+   |          ^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `append_snapshot` in this scope
+  --> tests/archive_hardening.rs:65:13
+   |
+65 |  assert_eq!(append_snapshot(&p,"a",3,&mut &b"new"[..],16384,100).unwrap(),2);
+   |             ^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `append_snapshot` in this scope
+  --> tests/archive_hardening.rs:66:13
+   |
+66 |  assert_eq!(append_snapshot(&p,"b",0,&mut &b""[..],16384,100).unwrap(),3);
+   |             ^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `append_snapshot` in this scope
+  --> tests/archive_hardening.rs:69:115
+   |
+69 | ...t before=std::fs::read(&bp).unwrap();assert!(append_snapshot(&p,"c",1,&mut &b"c"[..],16384,100).is_err());assert_eq!(std::fs::rea...
+   |                                                 ^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0433]: cannot find type `AppendStage` in this scope
+  --> tests/archive_hardening.rs:76:88
+   |
+76 | ... &b"bad"[..],16384,100,|stage|if stage==AppendStage::FramesDurable{Err(io::Error::other("injected interruption"))}else{Ok(())});a...
+   |                                            ^^^^^^^^^^^ use of undeclared type `AppendStage`
+
+error[E0425]: cannot find function `append_snapshot_observed` in this scope
+  --> tests/archive_hardening.rs:76:10
+   |
+76 |  let err=append_snapshot_observed(&p,"a",3,&mut &b"bad"[..],16384,100,|stage|if stage==AppendStage::FramesDurable{Err(io::Error::oth...
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `append_snapshot` in this scope
+  --> tests/archive_hardening.rs:78:13
+   |
+78 |  assert_eq!(append_snapshot(&p,"a",3,&mut &b"new"[..],16384,100).unwrap(),3);
+   |             ^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `append_snapshot` in this scope
+  --> tests/archive_hardening.rs:86:247
+   |
+86 | ...;let old=std::fs::read(&bp).unwrap();assert!(append_snapshot(&p,"b",1,&mut &b"x"[..],16384,100).is_err());assert_eq!(std::fs::rea...
+   |                                                 ^^^^^^^^^^^^^^^ not found in this scope
+
+Some errors have detailed explanations: E0425, E0433.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "archive_hardening") due to 8 previous errors

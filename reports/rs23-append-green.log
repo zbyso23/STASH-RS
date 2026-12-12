@@ -1,0 +1,17 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.96s
+     Running tests/archive_hardening.rs (target/debug/build/stash-rs/08f5243132067a0a/out/archive_hardening-08f5243132067a0a)
+
+running 9 tests
+test committed_manifest_torn_tail_and_packed ... ok
+test append_damaged_tail_never_truncates ... ok
+test packed_golden_writer ... ok
+test fixed_frame_metadata_must_fit ... ok
+test recovery_grid_budget_and_provenance ... ok
+test clean_append_and_allocator_rollback ... ok
+test append_fault_after_durable_frames_skips_version ... ok
+test streaming_failure_unpublished ... ok
+test streaming_snapshot ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+

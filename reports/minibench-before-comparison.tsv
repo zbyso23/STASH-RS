@@ -1,0 +1,8 @@
+operation	go_ns	rust_ns	rust_over_go	checksum_match
+crc32c_4096	167.679	18403.683	109.755	true
+sha256_4096	2392.058	14910.328	6.233	true
+crc32c_65536	2780.945	291811.027	104.932	true
+sha256_65536	37477.514	233341.580	6.226	true
+header_decode	22.691	11.753	0.518	true
+prefix_decode	20.774	42.754	2.058	true
+leb128_decode	4.441	1.817	0.409	true

@@ -1,0 +1,20 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+error[E0425]: cannot find function `create_snapshot_stream_multi` in this scope
+   --> tests/archive_hardening.rs:99:2
+    |
+ 99 |  create_snapshot_stream_multi(&p,2,3,&mut[("multi",20000,&mut r)],16384,100).unwrap();
+    |  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `create_snapshot_stream` defined here
+   --> src/core.rs:453:1
+    |
+453 | pub fn create_snapshot_stream(dir: &Path, max_quanta: u32, objects: &mut [(&str,u64,&mut dyn Read)], buffer_budget:u64, max_records:usize) -> io::Result<()> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+ 99 -  create_snapshot_stream_multi(&p,2,3,&mut[("multi",20000,&mut r)],16384,100).unwrap();
+ 99 +  create_snapshot_stream(&p,2,3,&mut[("multi",20000,&mut r)],16384,100).unwrap();
+    |
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "archive_hardening") due to 1 previous error

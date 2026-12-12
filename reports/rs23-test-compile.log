@@ -1,0 +1,19 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+error[E0382]: borrow of moved value: `p`
+  --> tests/archive_hardening.rs:16:57
+   |
+14 |  let p=std::env::temp_dir().join(format!("stash-short-{}",std::process::id())); let _=std::fs::remove_dir_all(&p);
+   |      - move occurs because `p` has type `PathBuf`, which does not implement the `Copy` trait
+15 |  let mut r=&b"short"[..]; assert!(create_snapshot_stream(&p,2,&mut [("a",100,&mut r)],16384,100).is_err()); assert!(!p.join("root.current").exists()); std::fs::remove_dir_all(p).u...
+   |                                                                                                                                                                                - value moved here
+16 |  let mut r=&b"long"[..]; assert!(create_snapshot_stream(&p,2,&mut [("a",1,&mut r)],16384,100).is_err()); assert!(!p.join("root.current").exists()); std::fs::remove_dir_all(p).unwr...
+   |                                                         ^^ value borrowed here after move
+   |
+   = note: borrow occurs due to deref coercion to `Path`
+help: consider borrowing `p`
+   |
+15 |  let mut r=&b"short"[..]; assert!(create_snapshot_stream(&p,2,&mut [("a",100,&mut r)],16384,100).is_err()); assert!(!p.join("root.current").exists()); std::fs::remove_dir_all(&p).unwrap();
+   |                                                                                                                                                                                +
+
+For more information about this error, try `rustc --explain E0382`.
+error: could not compile `stash-rs` (test "archive_hardening") due to 1 previous error

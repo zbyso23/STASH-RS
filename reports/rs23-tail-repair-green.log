@@ -1,0 +1,10 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.99s
+     Running tests/archive_tail_repair.rs (target/debug/build/stash-rs/7a209f7b1ecf9509/out/archive_tail_repair-7a209f7b1ecf9509)
+
+running 2 tests
+test corruption_or_writer_lock_never_changes_manifest ... ok
+test repair_only_proven_manifest_tail_then_append ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

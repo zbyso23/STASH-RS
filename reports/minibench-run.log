@@ -1,0 +1,10 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+    Finished `release` profile [optimized] target(s) in 1.42s
+operation	go_ns	rust_ns	rust_over_go	checksum_match
+crc32c_4096	176.804	2277.574	12.882	true
+sha256_4096	2545.350	15810.281	6.211	true
+crc32c_65536	3043.480	36891.477	12.121	true
+sha256_65536	39203.350	244789.352	6.244	true
+header_decode	26.939	12.298	0.457	true
+prefix_decode	23.056	7.298	0.317	true
+leb128_decode	5.297	1.822	0.344	true

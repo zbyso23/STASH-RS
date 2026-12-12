@@ -43,3 +43,6 @@ assert_eq!(bytes, b"Hello STASH!");
 ```
 
 Fresh single-blob Linux snapshots and ADD/DEL extraction only. This is not complete BASELINE conformance; see `docs/ARCHIVE_CORE.md` for limits and test evidence.
+
+### RS.2–3 hardening
+`core::repair_manifest_tail(dir, frame_budget, max_records)` explicitly removes only a verified STANDARD manifest torn suffix. It uses the cooperating writer lock, checks all committed ADD references against intact blobs, and syncs any truncation. Complete malformed records and damaged blobs are refused. Call before clean append if necessary. No automatic blob repair or allocator repair. `tools/minibench.sh` and `reports/minibench*` contain the preceding Go/Rust benchmark laboratory. SHA-256 remains unchanged.

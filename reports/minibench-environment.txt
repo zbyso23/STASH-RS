@@ -1,0 +1,5 @@
+rustc 1.100.1 (20ddd0171 2026-11-25)
+go version go1.23.2 linux/amd64
+x86_64
+model name	: AMD EPYC 9V74 80-Core Processor
+BENCH_CPU=1

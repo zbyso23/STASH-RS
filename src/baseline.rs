@@ -1,4 +1,4 @@
-//! Bounded ADD/DEL manifest reader for the single-blob BASELINE subset.
+//! Bounded ADD/DEL manifest reader for the plaintext BASELINE subset.
 use crate::{core::*, wire::*};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -176,6 +176,7 @@ fn pop(m: &mut BTreeMap<String, J>, k: &str) -> Result<J> {
 }
 #[derive(Debug)]
 struct Loc {
+    blob:u8,
     hash: [u8; 32],
     offset: u64,
     len: u64,
@@ -198,11 +199,7 @@ fn parse_loc(v: J) -> Result<Vec<Loc>> {
             return Err(Error::Invalid);
         };
         let [blob, hash, off, len]: [J; 4] = a.try_into().map_err(|_| Error::Invalid)?;
-        match blob {
-            J::N(0) => {}
-            J::N(_) => return Err(Error::Unsupported),
-            _ => return Err(Error::Invalid),
-        }
+        let J::N(blob)=blob else{return Err(Error::Invalid);};
         let hash = string(hash)?;
         if hash.len() != 64
             || !hash
@@ -216,6 +213,7 @@ fn parse_loc(v: J) -> Result<Vec<Loc>> {
             *b = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).map_err(|_| Error::Invalid)?;
         }
         out.push(Loc {
+            blob,
             hash: bytes,
             offset: decimal(off)?,
             len: decimal(len)?,
@@ -231,12 +229,14 @@ fn parse_loc(v: J) -> Result<Vec<Loc>> {
     }
     Ok(out)
 }
-fn replay(mut reader: impl BufRead, max: usize) -> Result<BTreeMap<String, Version>> {
+struct Replay { live:BTreeMap<String,Version>, last_seq:u64, max_ver:Option<u64>, committed_bytes:u64 }
+fn replay(mut reader: impl BufRead, max: usize, allow_torn:bool, mut check:impl FnMut(&str,&Version)->Result<()>) -> Result<Replay> {
     let mut live = BTreeMap::new();
     let mut versions = BTreeSet::new();
     let mut applied_max = BTreeMap::<String, u64>::new();
     let mut seq = 0;
     let mut total = 0usize;
+    let mut committed_bytes = 0u64;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -251,9 +251,8 @@ fn replay(mut reader: impl BufRead, max: usize) -> Result<BTreeMap<String, Versi
         if n > 1048577 {
             return Err(Error::Overflow);
         }
-        if line.last() != Some(&b'\n') {
-            return Err(Error::Truncated);
-        }
+        if allow_torn && (line.contains(&0) || line.last() != Some(&b'\n')) {break;}
+        if line.last() != Some(&b'\n') { return Err(Error::Truncated); }
         line.pop();
         let mut p = Parser { b: &line, i: 0 };
         let J::O(mut m) = p.value(0)? else {
@@ -288,7 +287,8 @@ fn replay(mut reader: impl BufRead, max: usize) -> Result<BTreeMap<String, Versi
                 return Err(Error::Invalid);
             }
             applied_max.insert(path.clone(), ver);
-            live.insert(path, Version { ver, loc });
+            let v=Version{ver,loc}; check(&path,&v)?;
+            live.insert(path,v);
         } else {
             if live.get(&path).map(|v| v.ver) != Some(ver) {
                 return Err(Error::Invalid);
@@ -298,79 +298,107 @@ fn replay(mut reader: impl BufRead, max: usize) -> Result<BTreeMap<String, Versi
         if !m.is_empty() {
             return Err(Error::Invalid);
         }
+        committed_bytes = committed_bytes.checked_add(n as u64).ok_or(Error::Overflow)?;
     }
-    Ok(live)
+    Ok(Replay{live,last_seq:seq,max_ver:versions.last().copied(),committed_bytes})
 }
 /// Extract committed ADD/DEL object, rebuilding the physical index from a strict
 /// uninterrupted scan. Caller must discard output on error (it may be partial).
-/// Single blob, STANDARD, VARIABLE, SHA-256/STORE, no parity/encryption.
+/// STANDARD, VARIABLE, SHA-256/STORE, no parity/encryption; all blobs required.
 pub fn extract(
     dir: &Path,
     path: &str,
     budget: u64,
     max_records: usize,
-    mut out: impl Write,
-) -> Result<()> {
-    validate_path(path.as_bytes())?;
+    out: impl Write,
+) -> Result<()> { extract_impl(dir,path,budget,max_records,out,false) }
+/// STANDARD committed manifest reader: ignore a final non-LF line or the first
+/// NUL-bearing line and everything following it (§10.4.2). No blob repair.
+pub fn extract_committed(dir:&Path,path:&str,budget:u64,max_records:usize,out:impl Write)->Result<()> {
+    extract_impl(dir,path,budget,max_records,out,true)
+}
+fn open_blobs(dir:&Path,budget:u64)->Result<(Root,std::path::PathBuf,Vec<BlobReader<File>>)>{
     match std::fs::symlink_metadata(dir.join("policy.hardened")) {
         Ok(_) => return Err(Error::Unsupported),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(Error::Invalid),
     }
-    let mut root_file = File::open(dir.join("root.current")).map_err(|_| Error::Truncated)?;
-    let mut rb = [0; 64];
-    root_file
-        .read_exact(&mut rb)
-        .map_err(|_| Error::Truncated)?;
-    if root_file.read(&mut [0; 1]).map_err(|_| Error::Truncated)? != 0 {
-        return Err(Error::Invalid);
+    let mut root_file=File::open(dir.join("root.current")).map_err(|_|Error::Truncated)?;
+    let mut rb=[0;64]; root_file.read_exact(&mut rb).map_err(|_|Error::Truncated)?;
+    if root_file.read(&mut [0;1]).map_err(|_|Error::Truncated)?!=0{return Err(Error::Invalid);}
+    let root=Root::decode(&rb)?;
+    let g=dir.join(format!("generation-{:016X}",root.generation_id));
+    let blob=BlobReader::open(File::open(g.join("frames/blob-00.stash")).map_err(|_|Error::Truncated)?,budget)?;
+    let h=&blob.header;
+    if h.archive_id!=root.archive_id || h.generation_id!=root.generation_id{return Err(Error::Invalid);}
+    if h.mode!=0||h.hash_id!=2||h.codec_id!=0||h.parity_scheme!=0||h.encrypted(){return Err(Error::Unsupported);}
+    let h=h.clone();let mut blobs=vec![blob];
+    for i in 1..h.blob_count{let b=BlobReader::open(File::open(g.join(format!("frames/blob-{i:02X}.stash"))).map_err(|_|Error::Truncated)?,budget)?;if b.header!=h{return Err(Error::Invalid);}blobs.push(b);}
+    Ok((root,g,blobs))
+}
+fn scan_blobs(blobs:&mut [BlobReader<File>],max_records:usize)->Result<Vec<Vec<IndexRecord>>>{
+    let mut remaining=max_records;let mut indices=Vec::new();
+    for b in blobs{let idx=b.scan_index(remaining)?;remaining-=idx.len();indices.push(idx);}Ok(indices)
+}
+
+fn resolve_extent(blob:&mut BlobReader<File>,index:&[IndexRecord],path:&str,v:&Version,l:&Loc)->Result<(u64,u64,u64)> {
+    let lo=index.partition_point(|r|r.frame_hash<l.hash);
+    let hi=index.partition_point(|r|r.frame_hash<=l.hash);
+    let mut found=None;
+    for r in &index[lo..hi] {
+        let b=blob.read_at(r.physical_offset)?;
+        let p=parse_plain_frame(&b,&blob.header)?;
+        let matching=match p.trailer.block_type {
+            0=>{let e=p.entries[0];(e.path==path&&e.file_ver==v.ver&&e.offset==l.offset&&e.length==l.len).then_some((0,l.len))},
+            2 if v.loc.len()==1&&l.offset==0=>p.entries.iter().find(|e|e.path==path&&e.file_ver==v.ver&&e.length==l.len).map(|e|(e.offset,e.length)),
+            _=>None,
+        };
+        if let Some((inner,len))=matching{if found.is_some(){return Err(Error::Invalid);}found=Some((r.physical_offset,inner,len));}
     }
-    let root = Root::decode(&rb)?;
-    let g = dir.join(format!("generation-{:016X}", root.generation_id));
-    let mut blob = BlobReader::open(
-        File::open(g.join("frames/blob-00.stash")).map_err(|_| Error::Truncated)?,
-        budget,
-    )?;
-    let h = &blob.header;
-    if h.archive_id != root.archive_id || h.generation_id != root.generation_id {
-        return Err(Error::Invalid);
-    }
-    if h.blob_count != 1
-        || h.mode != 0
-        || h.hash_id != 2
-        || h.codec_id != 0
-        || h.parity_scheme != 0
-        || h.encrypted()
-    {
-        return Err(Error::Unsupported);
-    }
-    let live = replay(
-        BufReader::new(File::open(g.join("manifest.jsonl")).map_err(|_| Error::Truncated)?),
-        max_records,
-    )?;
-    let v = live.get(path).ok_or(Error::Invalid)?;
-    let index = blob.scan_index(max_records)?;
-    for l in &v.loc {
-        let lo = index.partition_point(|r| r.frame_hash < l.hash);
-        let hi = index.partition_point(|r| r.frame_hash <= l.hash);
-        let mut found = None;
-        for r in &index[lo..hi] {
-            let b = blob.read_at(r.physical_offset)?;
-            let p = verify_store(&b, &blob.header)?;
-            if p.trailer.block_type != 0 {
-                continue;
-            }
-            let e = p.entries[0];
-            if e.path == path && e.file_ver == v.ver && e.offset == l.offset && e.length == l.len {
-                if found.is_some() {
-                    return Err(Error::Invalid);
-                }
-                found = Some(r.physical_offset);
-            }
-        }
-        let b = blob.read_at(found.ok_or(Error::Invalid)?)?;
-        let p = verify_store(&b, &blob.header)?;
-        out.write_all(p.payload).map_err(|_| Error::Invalid)?;
+    found.ok_or(Error::Invalid)
+}
+fn extract_impl(dir:&Path,path:&str,budget:u64,max_records:usize,mut out:impl Write,allow_torn:bool)->Result<()> {
+    validate_path(path.as_bytes())?;
+    let (_,g,mut blobs)=open_blobs(dir,budget)?;
+    let count=blobs.len();
+    let state=replay(BufReader::new(File::open(g.join("manifest.jsonl")).map_err(|_|Error::Truncated)?),max_records,allow_torn,|_,v|if v.loc.iter().all(|l|usize::from(l.blob)<count){Ok(())}else{Err(Error::Invalid)})?;
+    let v=state.live.get(path).ok_or(Error::Invalid)?;
+    let indices=scan_blobs(&mut blobs,max_records)?;
+    for l in &v.loc{
+        let i=usize::from(l.blob);let blob=blobs.get_mut(i).ok_or(Error::Invalid)?;
+        let (off,inner,len)=resolve_extent(blob,&indices[i],path,v,l)?;
+        let b=blob.read_at(off)?; let p=parse_plain_frame(&b,&blob.header)?;
+        let start=usize::try_from(inner).map_err(|_|Error::Overflow)?;
+        let end=usize::try_from(inner.checked_add(len).ok_or(Error::Overflow)?).map_err(|_|Error::Overflow)?;
+        out.write_all(p.payload.get(start..end).ok_or(Error::Invalid)?).map_err(|_|Error::Invalid)?;
     }
     Ok(())
+}
+/// Strict validation for the clean append writer. All historical ADDs must
+/// resolve; no unsupported transactions or torn tails are silently accepted.
+pub(crate) struct AppendInspection {pub header:Header,pub generation:std::path::PathBuf,pub last_seq:u64,pub max_ver:Option<u64>,pub next_ordinals:Vec<u64>,pub records:usize}
+pub(crate) fn inspect_append(dir:&Path,budget:u64,max_records:usize)->Result<AppendInspection>{
+    let (root,g,mut blobs)=open_blobs(dir,budget)?;
+    if root.generation_id!=0{return Err(Error::Unsupported);}
+    let indices=scan_blobs(&mut blobs,max_records)?;
+    let state=replay(BufReader::new(File::open(g.join("manifest.jsonl")).map_err(|_|Error::Truncated)?),max_records,false,|path,v|{for l in &v.loc{let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())})?;
+    let mut max_ver=state.max_ver;let mut next_ordinals=Vec::new();let mut records=0;
+    for (blob,index) in blobs.iter_mut().zip(&indices){let mut next=0;records+=index.len();for r in index{
+        next=next.max(r.frame_ordinal.checked_add(1).ok_or(Error::Overflow)?);
+        let b=blob.read_at(r.physical_offset)?;let p=parse_plain_frame(&b,&blob.header)?;
+        for e in p.entries{max_ver=Some(max_ver.map_or(e.file_ver,|v|v.max(e.file_ver)));}
+    }next_ordinals.push(next);}
+    Ok(AppendInspection{header:blobs[0].header.clone(),generation:g,last_seq:state.last_seq,max_ver,next_ordinals,records})
+}
+
+/// Verify every committed ADD against intact blobs before returning the safe manifest boundary.
+pub(crate) fn inspect_manifest_tail(dir:&Path,budget:u64,max_records:usize)->Result<(std::path::PathBuf,u64)> {
+    let (_,g,mut blobs)=open_blobs(dir,budget)?;
+    let indices=scan_blobs(&mut blobs,max_records)?;
+    let path=g.join("manifest.jsonl");
+    let state=replay(BufReader::new(File::open(&path).map_err(|_|Error::Truncated)?),max_records,true,|path,v| {
+        for l in &v.loc {let i=usize::from(l.blob);resolve_extent(blobs.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}
+        Ok(())
+    })?;
+    Ok((path,state.committed_bytes))
 }

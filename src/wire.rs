@@ -16,6 +16,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 fn u32le(b: &[u8]) -> u32 {
     u32::from_le_bytes(b.try_into().expect("fixed slice"))
 }
+// Compile-time slicing-by-8 Castagnoli tables. No unsafe, runtime setup,
+// CPU feature dependency, or external crate. Reflected polynomial.
+const fn crc_tables() -> [[u32;256];8] {
+    let mut t=[[0u32;256];8];
+    let mut i=0;
+    while i<256 {let mut c=i as u32;let mut j=0;while j<8{c=(c>>1)^(0x82f63b78 & 0u32.wrapping_sub(c&1));j+=1;}t[0][i]=c;i+=1;}
+    let mut k=1;
+    while k<8 {let mut i=0;while i<256{let c=t[k-1][i];t[k][i]=(c>>8)^t[0][(c&255) as usize];i+=1;}k+=1;}
+    t
+}
+static CRC_TABLES:[[u32;256];8]=crc_tables();
 /// Incremental Castagnoli CRC, with no allocation.
 #[derive(Debug, Clone, Copy)]
 pub struct Crc32c(u32);
@@ -29,12 +40,13 @@ impl Crc32c {
         Self(!0)
     }
     pub fn update(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u32::from(b);
-            for _ in 0..8 {
-                self.0 = (self.0 >> 1) ^ (0x82f63b78 & 0u32.wrapping_sub(self.0 & 1));
-            }
+        let t=&CRC_TABLES;
+        let mut chunks=bytes.chunks_exact(8);
+        for b in &mut chunks {
+            let a=self.0 ^ u32::from_le_bytes([b[0],b[1],b[2],b[3]]);
+            self.0=t[7][(a&255) as usize]^t[6][((a>>8)&255) as usize]^t[5][((a>>16)&255) as usize]^t[4][(a>>24) as usize]^t[3][b[4] as usize]^t[2][b[5] as usize]^t[1][b[6] as usize]^t[0][b[7] as usize];
         }
+        for &b in chunks.remainder(){self.0=(self.0>>8)^t[0][((self.0^u32::from(b))&255) as usize];}
     }
     pub const fn finish(&self) -> u32 {
         !self.0

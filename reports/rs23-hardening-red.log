@@ -1,0 +1,66 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+error[E0425]: cannot find function `create_snapshot_stream` in this scope
+   --> tests/archive_hardening.rs:9:2
+    |
+  9 |  create_snapshot_stream(&p,2,&mut [("big",100_003,&mut r)], 16384,100).unwrap();
+    |  ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `create_snapshot` defined here
+   --> src/core.rs:321:1
+    |
+321 | pub fn create_snapshot(dir: &Path, max_quanta: u32, objects: &[(&str, &[u8])]) -> io::Result<()> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+  9 -  create_snapshot_stream(&p,2,&mut [("big",100_003,&mut r)], 16384,100).unwrap();
+  9 +  create_snapshot(&p,2,&mut [("big",100_003,&mut r)], 16384,100).unwrap();
+    |
+
+error[E0425]: cannot find function `create_snapshot_stream` in this scope
+   --> tests/archive_hardening.rs:15:35
+    |
+ 15 |  let mut r=&b"short"[..]; assert!(create_snapshot_stream(&p,2,&mut [("a",100,&mut r)],16384,100).is_err()); assert!(!p.join("root.c...
+    |                                   ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `create_snapshot` defined here
+   --> src/core.rs:321:1
+    |
+321 | pub fn create_snapshot(dir: &Path, max_quanta: u32, objects: &[(&str, &[u8])]) -> io::Result<()> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+ 15 -  let mut r=&b"short"[..]; assert!(create_snapshot_stream(&p,2,&mut [("a",100,&mut r)],16384,100).is_err()); assert!(!p.join("root.current").exists()); std::fs::remove_dir_all(p).unwrap();
+ 15 +  let mut r=&b"short"[..]; assert!(create_snapshot(&p,2,&mut [("a",100,&mut r)],16384,100).is_err()); assert!(!p.join("root.current").exists()); std::fs::remove_dir_all(p).unwrap();
+    |
+
+error[E0425]: cannot find function `create_snapshot_stream` in this scope
+   --> tests/archive_hardening.rs:16:34
+    |
+ 16 |  let mut r=&b"long"[..]; assert!(create_snapshot_stream(&p,2,&mut [("a",1,&mut r)],16384,100).is_err()); assert!(!p.join("root.curr...
+    |                                  ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `create_snapshot` defined here
+   --> src/core.rs:321:1
+    |
+321 | pub fn create_snapshot(dir: &Path, max_quanta: u32, objects: &[(&str, &[u8])]) -> io::Result<()> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+    |
+ 16 -  let mut r=&b"long"[..]; assert!(create_snapshot_stream(&p,2,&mut [("a",1,&mut r)],16384,100).is_err()); assert!(!p.join("root.current").exists()); std::fs::remove_dir_all(p).unwrap();
+ 16 +  let mut r=&b"long"[..]; assert!(create_snapshot(&p,2,&mut [("a",1,&mut r)],16384,100).is_err()); assert!(!p.join("root.current").exists()); std::fs::remove_dir_all(p).unwrap();
+    |
+
+error[E0425]: cannot find function `build_packed` in this scope
+  --> tests/archive_hardening.rs:22:13
+   |
+22 |  assert_eq!(build_packed(&h,p.trailer.frame_ordinal,&p.entries,p.payload,8192).unwrap(),b);
+   |             ^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `build_packed` in this scope
+  --> tests/archive_hardening.rs:23:10
+   |
+23 |  assert!(build_packed(&h,0,&p.entries,p.payload,1).is_err());
+   |          ^^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "archive_hardening") due to 5 previous errors

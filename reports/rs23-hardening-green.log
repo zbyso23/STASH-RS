@@ -1,0 +1,11 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
+     Running tests/archive_hardening.rs (target/debug/build/stash-rs/08f5243132067a0a/out/archive_hardening-08f5243132067a0a)
+
+running 3 tests
+test packed_golden_writer ... ok
+test streaming_failure_unpublished ... ok
+test streaming_snapshot ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
