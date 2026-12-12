@@ -1,0 +1,33 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0422]: cannot find struct, variant or union type `ProfileParity` in this scope
+  --> tests/rs6s_parity_writer.rs:10:122
+   |
+10 | ...fileLayout{blob_count:3,linked_manifest:true},ProfileParity{scheme:2,k:2,m:1}).unwrap();
+   |                                                  ^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `create_profile_parity_snapshot` in this scope
+   --> tests/rs6s_parity_writer.rs:10:3
+    |
+ 10 |   create_profile_parity_snapshot(&dir,profile,&key,4,&mut objects,1<<20,ProfileLayout{blob_count:3,linked_manifest:true},ProfilePar...
+    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `create_profile_packed_snapshot` defined here
+   --> src/profiles.rs:104:1
+    |
+104 | / pub fn create_profile_packed_snapshot(
+105 | |     dir: &Path,
+106 | |     profile: Profile,
+107 | |     dek: &[u8; 32],
+...   |
+110 | |     budget: usize,
+111 | | ) -> io::Result<()> {
+    | |___________________^
+help: a function with a similar name exists
+    |
+ 10 -   create_profile_parity_snapshot(&dir,profile,&key,4,&mut objects,1<<20,ProfileLayout{blob_count:3,linked_manifest:true},ProfileParity{scheme:2,k:2,m:1}).unwrap();
+ 10 +   create_profile_packed_snapshot(&dir,profile,&key,4,&mut objects,1<<20,ProfileLayout{blob_count:3,linked_manifest:true},ProfileParity{scheme:2,k:2,m:1}).unwrap();
+    |
+
+Some errors have detailed explanations: E0422, E0425.
+For more information about an error, try `rustc --explain E0422`.
+error: could not compile `stash-rs` (test "rs6s_parity_writer") due to 2 previous errors

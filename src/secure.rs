@@ -2,7 +2,7 @@
 //! never reused nonces. This is not an archive writer or nonce allocator.
 use crate::{
     core::sha256,
-    crypto::{hmac_sha256, Keys},
+    crypto::{hmac_sha256, Keys,SecretBytes},
     wire::*,
 };
 pub fn frame_nonce(generation: u64, blob: u8, ordinal: u64) -> Result<[u8; 12]> {
@@ -128,7 +128,7 @@ pub fn open_frame(h: &Header, keys: &Keys, frame: &[u8], budget: usize) -> Resul
         return Err(Error::Invalid);
     }
     let aad = frame_aad(h, &t)?;
-    let metadata = open(&keys.pretrailer, &aad, meta, budget)?;
+    let metadata = SecretBytes::new(open(&keys.pretrailer, &aad, meta, budget)?);
     let entries = decode_entries(&metadata)?;
     validate_entry_placement(&entries, &t, h)?;
     if t.block_type == 0 && object_id(keys, entries[0].path, entries[0].file_ver)? != t.object_id {
@@ -137,7 +137,7 @@ pub fn open_frame(h: &Header, keys: &Keys, frame: &[u8], budget: usize) -> Resul
     let payload = open(&keys.frame, &aad, stored, budget)?;
     Ok(OpenFrame {
         payload,
-        metadata,
+        metadata:metadata.into_vec(),
         trailer: t,
     })
 }
@@ -186,12 +186,8 @@ pub fn open_manifest(
 pub fn key_check(dek: &[u8; 32], id: &[u8; 32]) -> Result<[u8; 44]> {
     let mut b = [0; 44];
     b[..8].copy_from_slice(b"STKEYCK1");
-    b[8..40].copy_from_slice(&crate::crypto::hkdf_sha256(
-        dek,
-        id,
-        b"STASH-KEY-CHECK-R10",
-        32,
-    )?);
+    let derived=SecretBytes::new(crate::crypto::hkdf_sha256(dek,id,b"STASH-KEY-CHECK-R10",32)?);
+    b[8..40].copy_from_slice(&derived);
     let crc = crc32c(&[&b[..40]]);
     b[40..].copy_from_slice(&crc.to_le_bytes());
     Ok(b)
@@ -296,7 +292,7 @@ impl ManifestChain {
         if seq <= self.last {
             return Err(Error::Invalid);
         }
-        let plain = open_manifest(
+        let plain = SecretBytes::new(open_manifest(
             keys,
             &self.id,
             self.generation,
@@ -304,11 +300,11 @@ impl ManifestChain {
             &op,
             &b64_decode(&enc)?,
             budget,
-        )?;
+        )?);
         crate::baseline::profile_json::check_prev(&plain, &crate::core::hex(&self.prev), &op)?;
         self.prev = sha256(raw);
         self.last = seq;
-        Ok((seq, op, plain))
+        Ok((seq, op, plain.into_vec()))
     }
     /// `fields` is a JSON object without seq/op/prev. Caller reserves seq durably.
     pub fn seal_record(
@@ -323,9 +319,9 @@ impl ManifestChain {
             return Err(Error::Invalid);
         }
         let body = fields.strip_suffix('}').ok_or(Error::Invalid)?;
-        let plain = format!("{body},\"prev\":\"{}\"}}", crate::core::hex(&self.prev));
+        let plain = SecretBytes::new(format!("{body},\"prev\":\"{}\"}}", crate::core::hex(&self.prev)).into_bytes());
         crate::baseline::profile_json::check_prev(
-            plain.as_bytes(),
+            &plain,
             &crate::core::hex(&self.prev),
             op,
         )?;
@@ -337,7 +333,7 @@ impl ManifestChain {
             return Err(Error::Overflow);
         }
         self.last = seq;
-        let stored = seal(&keys.manifest, &nonce, &aad, plain.as_bytes(), budget)?;
+        let stored = seal(&keys.manifest, &nonce, &aad, &plain, budget)?;
         let line = format!(
             "{{\"seq\":\"{seq}\",\"op\":\"{op}\",\"enc\":\"{}\"}}\n",
             b64_encode(&stored)
@@ -362,12 +358,12 @@ pub(crate) fn build_secure_data(
     if !h.encrypted() || h.hash_id != 2 || h.codec_id != 0 || h.parity_scheme != 0 || blob >= h.blob_count {
         return Err(Error::Unsupported);
     }
-    let meta = encode_entries(&[Entry {
+    let meta = SecretBytes::new(encode_entries(&[Entry {
         path,
         offset,
         length: data.len() as u64,
         file_ver: ver,
-    }])?;
+    }])?);
     let total = 176u64
         .checked_add(data.len() as u64)
         .and_then(|n| n.checked_add(meta.len() as u64))

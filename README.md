@@ -97,3 +97,7 @@ The local four-configuration regression passes. Run `bash tools/rs6-regression.s
 This is not full RS.6 conformance or a production security audit. Linked manifests,
 multi-blob and parity publication, aggregate resource quotas and HARDENED anchors
 remain outstanding; see the latest ROADMAP.md entry for exact scope.
+
+### RS.6 final implementation checkpoint
+
+See [RS.6 final audit](docs/RS6_FINAL_AUDIT.md) for tested profile scope, shared resource API limits, crash consistency and remaining interoperability/security gates. Reproduce the local matrix with `bash tools/rs6-regression.sh`.

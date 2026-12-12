@@ -1,0 +1,140 @@
+go: downloading github.com/hanwen/go-fuse/v2 v2.7.2
+go: downloading golang.org/x/text v0.20.0
+go: downloading github.com/klauspost/compress v1.17.11
+go: downloading github.com/zeebo/blake3 v0.2.4
+go: downloading golang.org/x/sys v0.0.0-20220520151302-bc2c85ada10a
+# stash
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+# stash
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+# stash
+internal/compress/compress.go:14:2: module lookup disabled by GOPROXY=off
+# stash
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+FAIL	stash [setup failed]
+# stash/cmd/stash
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+# stash/cmd/stash
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+# stash/cmd/stash
+internal/compress/compress.go:14:2: module lookup disabled by GOPROXY=off
+# stash/cmd/stash
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+# stash/cmd/stash
+fusefs/fusefs.go:20:2: module lookup disabled by GOPROXY=off
+# stash/cmd/stash
+fusefs/fusefs.go:21:2: module lookup disabled by GOPROXY=off
+FAIL	stash/cmd/stash [setup failed]
+# stash/fusefs
+fusefs/fusefs.go:20:2: module lookup disabled by GOPROXY=off
+# stash/fusefs
+fusefs/fusefs.go:21:2: module lookup disabled by GOPROXY=off
+# stash/fusefs
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+# stash/fusefs
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+# stash/fusefs
+internal/compress/compress.go:14:2: module lookup disabled by GOPROXY=off
+# stash/fusefs
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+FAIL	stash/fusefs [setup failed]
+# stash/internal/alloc
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/alloc
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/alloc [setup failed]
+# stash/internal/anchor
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/anchor
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/anchor [setup failed]
+# stash/internal/archive
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/archive
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+# stash/internal/archive
+internal/compress/compress.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/archive
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/archive [setup failed]
+# stash/internal/blob
+internal/compress/compress.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/blob
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+# stash/internal/blob
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+# stash/internal/blob
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/blob [setup failed]
+# stash/internal/canonpath
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/canonpath [setup failed]
+# stash/internal/compress
+internal/compress/compress.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/compress
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/compress [setup failed]
+# stash/internal/extsort
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/extsort [setup failed]
+# stash/internal/frame
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+# stash/internal/frame
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/frame [setup failed]
+# stash/internal/ident
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+# stash/internal/ident
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/ident [setup failed]
+# stash/internal/index
+internal/compress/compress.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/index
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+# stash/internal/index
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+# stash/internal/index
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/index [setup failed]
+# stash/internal/kvtab
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+# stash/internal/kvtab
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/kvtab [setup failed]
+# stash/internal/manifest
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+# stash/internal/manifest
+internal/compress/compress.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/manifest
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+# stash/internal/manifest
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/manifest [setup failed]
+# stash/internal/parity
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/parity [setup failed]
+# stash/internal/recovery
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/recovery
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+# stash/internal/recovery
+internal/compress/compress.go:14:2: module lookup disabled by GOPROXY=off
+# stash/internal/recovery
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/recovery [setup failed]
+# stash/internal/seal
+internal/ident/ident.go:11:2: module lookup disabled by GOPROXY=off
+# stash/internal/seal
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/seal [setup failed]
+# stash/internal/vfs
+internal/vfs/os_unix.go:14:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/vfs [setup failed]
+# stash/internal/wire
+internal/canonpath/canonpath.go:18:2: module lookup disabled by GOPROXY=off
+FAIL	stash/internal/wire [setup failed]
+ok  	stash/internal/bufpool	0.003s
+ok  	stash/internal/checked	0.001s
+?   	stash/internal/membudget	[no test files]
+?   	stash/internal/memprobe	[no test files]
+FAIL

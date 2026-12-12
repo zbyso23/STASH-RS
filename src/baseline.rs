@@ -643,6 +643,7 @@ pub(crate) mod profile_json {
     pub(crate) struct ProfileReplay {
         pub objects: BTreeMap<String,(u64,Vec<(u8,[u8;32],u64,u64)>)>,
         pub metadata_used: usize,
+        pub root_committed_bytes:u64,
         pub last_seq:u64,
         pub max_ver:Option<u64>,
         pub records:usize,

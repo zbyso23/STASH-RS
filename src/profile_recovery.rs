@@ -25,21 +25,23 @@ pub fn verify_member(
     }
     if h.encrypted() {
         let o = secure::open_frame(h, keys.ok_or(Error::Invalid)?, frame, budget)?;
-        let entries = decode_entries(&o.metadata)?;
+        let metadata=crate::crypto::SecretBytes::new(o.metadata);
+        let payload=crate::crypto::SecretBytes::new(o.payload);
+        let entries = decode_entries(&metadata)?;
         let n = validate_entry_placement(&entries, &t, h)?;
         let n = usize::try_from(n).map_err(|_| Error::Overflow)?;
         if n > budget {
             return Err(Error::Overflow);
         };
         match t.codec_id {
-            0 if o.payload.len() == n => {}
+            0 if payload.len() == n => {}
             1..=3 => {
-                stash_zstd::decode(
-                    &o.payload,
+                let _decoded=crate::crypto::SecretBytes::new(stash_zstd::decode(
+                    &payload,
                     n,
                     usize::try_from(h.max_frame_size()).map_err(|_| Error::Overflow)?,
                 )
-                .ok_or(Error::Invalid)?;
+                .ok_or(Error::Invalid)?);
             }
             _ => return Err(Error::Invalid),
         };
@@ -199,12 +201,12 @@ pub fn build_profile_group(
     for (i, d) in data.iter().enumerate() {
         validate_path(d.path.as_bytes())?;
         // Conservative uncompressed bound. The parity member must leave 112 B padding.
-        let body = encode_entries(&[Entry {
+        let body = crate::crypto::SecretBytes::new(encode_entries(&[Entry {
             path: d.path,
             offset: d.offset,
             length: d.payload.len() as u64,
             file_ver: d.file_ver,
-        }])?;
+        }])?);
         let extra = if h.encrypted() { 56 } else { 0 };
         let need = 232usize
             .checked_add(extra)
@@ -255,7 +257,7 @@ pub fn build_profile_group(
                 secure::seal(&keys.pretrailer, &nonce, &aad, &body, budget)?,
             )
         } else {
-            (payload.to_vec(), body)
+            (payload.to_vec(), body.into_vec())
         };
         t.hash_payload = if h.hash_id == 1 {
             blake3(&stored)
@@ -368,4 +370,10 @@ pub fn recover_profile_discovered_staged<R: std::io::Read + std::io::Seek>(
         5,
         |h, b| verify_member(h, keys, b, budget),
     )
+}
+
+/// Shared RAM admission and scratch quota, retained by returned file handles.
+#[cfg(unix)]
+pub fn recover_profile_discovered_staged_limited<R:std::io::Read+std::io::Seek>(h:&Header,keys:Option<&Keys>,g:&crate::recovery::DiscoveredGroup,readers:&mut[(u8,crate::core::BlobReader<R>)],scratch_dir:&std::path::Path,stripe:usize,budget:usize,limits:&crate::resources::ResourceLimits)->Result<Vec<crate::recovery::LimitedStagedFrame>>{
+    crate::recovery::stage_limited(h,g,stripe,limits,true,||recover_profile_discovered_staged(h,keys,g,readers,scratch_dir,stripe,budget))
 }

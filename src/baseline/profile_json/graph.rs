@@ -28,12 +28,13 @@ struct Graph<'a> {
     budget: usize,
     max: usize,
     count: usize,
+    root_committed_bytes:u64,
     last: u64,
 }
 impl<'a> Graph<'a> {
     fn open(generation: &'a Path, header: &'a Header, keys: &'a Keys, root_chain: &'a mut ManifestChain, budget: usize, max: usize) -> Result<Self> {
         if max==0 || max>1_000_000 { return Err(Error::Overflow); }
-        let mut s=Self { generation, header, keys, root_chain, cursors:BTreeMap::new(), ready:BTreeMap::new(), links:BTreeSet::new(), #[cfg(unix)] files:BTreeSet::new(), ready_bytes:0, used:0, budget, max, count:0, last:0 };
+        let mut s=Self { generation, header, keys, root_chain, cursors:BTreeMap::new(), ready:BTreeMap::new(), links:BTreeSet::new(), #[cfg(unix)] files:BTreeSet::new(), ready_bytes:0, used:0, budget, max, count:0, root_committed_bytes:0, last:0 };
         let (file,size)=s.open_file("manifest.jsonl")?;
         s.cursors.insert(0,Cursor { reader:BufReader::with_capacity(4096,file.take(size)), chain:None, last:0 });
         s.advance(0)?;
@@ -65,17 +66,20 @@ impl<'a> Graph<'a> {
         let c=self.cursors.get_mut(&source).ok_or(Error::Invalid)?;
         let mut raw=Vec::new();
         let n=c.reader.by_ref().take((self.budget.min(1048577)+1) as u64).read_until(b'\n',&mut raw).map_err(|_|Error::Truncated)?;
-        if n==0{self.cursors.remove(&source);return Ok(());}
-        if n>self.budget||n>1048577||raw.last()!=Some(&b'\n')||raw.contains(&0){return Err(Error::Invalid);}
+        if n==0||(source==0&&raw.contains(&0)){self.cursors.remove(&source);return Ok(());}
+        if n>self.budget||n>1048577{return Err(Error::Overflow);}
+        if source==0&&raw.last()!=Some(&b'\n'){self.cursors.remove(&source);return Ok(());}
+        if raw.last()!=Some(&b'\n')||raw.contains(&0){return Err(Error::Invalid);}
         let m=if self.header.encrypted(){
             let chain=if source==0{&mut *self.root_chain}else{c.chain.as_mut().ok_or(Error::Invalid)?};
             let (seq,op,plain)=chain.open_record(self.keys,&raw,self.budget)?;
-            let mut m=fields(&plain)?;pop(&mut m,"prev")?;
+            let plain=crate::crypto::SecretBytes::new(plain);let mut m=fields(&plain)?;pop(&mut m,"prev")?;
             m.insert("seq".into(),J::S(seq.to_string()));
             m.insert("op".into(),J::S(op.strip_suffix("_ENC").ok_or(Error::Invalid)?.into()));m
         }else{fields(&raw[..n-1])?};
         let seq=match m.get("seq"){Some(J::S(v))=>decimal(J::S(v.clone()))?,_=>return Err(Error::Invalid)};
         if seq<=c.last{return Err(Error::Invalid);}c.last=seq;
+        if source==0{self.root_committed_bytes=self.root_committed_bytes.checked_add(n as u64).ok_or(Error::Overflow)?;}
         let charge=n.checked_mul(4).and_then(|v|v.checked_add(128)).ok_or(Error::Overflow)?;
         self.ready_bytes=self.ready_bytes.checked_add(charge).ok_or(Error::Overflow)?;
         self.ready.insert((seq,source),Record{fields:m,bytes:n,charge});self.check_budget()
@@ -122,7 +126,7 @@ impl<'a> Graph<'a> {
 pub(crate) fn replay_profile_graph(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize)->Result<ProfileReplay>{
     let mut source=Graph::open(generation,header,keys,chain,budget,max)?;
     let replay=replay_fields(max,||source.next(),|_,v|if v.loc.iter().any(|l|l.blob>=header.blob_count){Err(Error::Invalid)}else{Ok(())})?;
-    Ok(ProfileReplay{objects:replay.live.into_iter().map(|(p,v)|(p,(v.ver,v.loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))).collect(),metadata_used:source.used,last_seq:source.last,max_ver:replay.max_ver,records:source.count,extent_records:replay.extent_records,open:replay.open,open_linked:replay.open_linked})
+    Ok(ProfileReplay{objects:replay.live.into_iter().map(|(p,v)|(p,(v.ver,v.loc.into_iter().map(|l|(l.blob,l.hash,l.offset,l.len)).collect()))).collect(),metadata_used:source.used,root_committed_bytes:source.root_committed_bytes,last_seq:source.last,max_ver:replay.max_ver,records:source.count,extent_records:replay.extent_records,open:replay.open,open_linked:replay.open_linked})
 }
 
 /// Hash the exact stored bytes, including LF, without loading the complete file.

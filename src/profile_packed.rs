@@ -25,7 +25,7 @@ pub(crate) fn build_packed(
     if need > budget || need as u64 > h.max_frame_size() {
         return Err(Error::Overflow);
     }
-    let body = encode_entries(entries)?;
+    let body = crate::crypto::SecretBytes::new(encode_entries(entries)?);
     let compressed = if h.encrypted() {
         None
     } else {
@@ -79,7 +79,7 @@ pub(crate) fn build_packed(
             secure::seal(&keys.pretrailer, &nonce, &aad, &body, budget)?,
         )
     } else {
-        (data.to_vec(), body)
+        (data.to_vec(), body.into_vec())
     };
     t.hash_payload = if h.encrypted() {
         sha256(&stored)

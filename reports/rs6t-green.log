@@ -1,0 +1,42 @@
+   Compiling stash-zstd v0.1.0 (/tmp/stashwork/stash-rs/crates/zstd)
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+warning: use of deprecated method `std::sync::atomic::Atomic::<usize>::fetch_update`: renamed to `try_update` for consistency
+  --> src/resources.rs:15:29
+   |
+15 | ...   let old=self.0.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(bytes).filter(|v|*v<=self.0.limit)).map_e...
+   |                           ^^^^^^^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+   |
+15 -         let old=self.0.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(bytes).filter(|v|*v<=self.0.limit)).map_err(|_|Error::Overflow)?;
+15 +         let old=self.0.used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(bytes).filter(|v|*v<=self.0.limit)).map_err(|_|Error::Overflow)?;
+   |
+
+warning: `stash-rs` (lib) generated 1 warning (run `cargo fix --lib -p stash-rs` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.30s
+     Running tests/rs6_fast.rs (target/debug/build/stash-rs/cd38b05295eaf39a/out/rs6_fast-cd38b05295eaf39a)
+
+running 2 tests
+test zstd_constraints ... ok
+test fast_frames ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rs6s_parity_writer.rs (target/debug/build/stash-rs/896fa06ce9700c0c/out/rs6s_parity_writer-896fa06ce9700c0c)
+
+running 1 test
+test durable_profile_parity_snapshot_and_append ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/rs6t_resources.rs (target/debug/build/stash-rs/2002dd3f4c9a7318/out/rs6t_resources-2002dd3f4c9a7318)
+
+running 4 tests
+test shared_pool_reservations_release_and_split ... ok
+test zstd_static_workspace_limits ... ok
+test limited_profile_operations_share_ram_and_preflight ... ok
+test scratch_quota_is_held_until_returned_frame_drops ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

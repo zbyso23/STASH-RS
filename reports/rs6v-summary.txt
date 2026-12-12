@@ -1,0 +1,11 @@
+
+## Completed local matrix
+
+- full-debug: 137 passed, exit 0
+- full-release: 137 passed, exit 0
+- scalar-debug: 99 passed, exit 0
+- scalar-release: 99 passed, exit 0
+- Total: 472 successful test invocations.
+- Original QR test files: 89/89 byte-identical; no original files removed.
+- Go offline reference: failed setup due to unavailable dependencies, not an interoperability PASS.
+- Scalar compiler emits one dead_code warning for open_linked.

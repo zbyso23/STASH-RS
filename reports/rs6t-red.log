@@ -1,0 +1,121 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+error[E0432]: unresolved import `stash_rs::resources`
+ --> tests/rs6t_resources.rs:1:15
+  |
+1 | use stash_rs::resources::{ResourcePool,ResourceLimits};
+  |               ^^^^^^^^^ could not find `resources` in `stash_rs`
+
+error[E0432]: unresolved import `stash_rs::resources`
+  --> tests/rs6t_resources.rs:11:29
+   |
+11 |  use stash_rs::{profiles::*,resources::ProfileIo};use std::io::Read;
+   |                             ^^^^^^^^^ could not find `resources` in `stash_rs`
+
+error[E0425]: cannot find function `compression_workspace_bytes` in crate `stash_zstd`
+  --> tests/rs6t_resources.rs:28:44
+   |
+28 |  let data=vec![42;65536];let c=stash_zstd::compression_workspace_bytes(1).unwrap();assert!(stash_zstd::compress_bounded(&data,1,c-1)...
+   |                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in `stash_zstd`
+
+error[E0425]: cannot find function `compress_bounded` in crate `stash_zstd`
+  --> tests/rs6t_resources.rs:28:104
+   |
+28 | ...pace_bytes(1).unwrap();assert!(stash_zstd::compress_bounded(&data,1,c-1).is_none());let encoded=stash_zstd::compress_bounded(&dat...
+   |                                               ^^^^^^^^^^^^^^^^ not found in `stash_zstd`
+
+error[E0425]: cannot find function `compress_bounded` in crate `stash_zstd`
+  --> tests/rs6t_resources.rs:28:169
+   |
+28 | ...,1,c-1).is_none());let encoded=stash_zstd::compress_bounded(&data,1,c).unwrap();let d=stash_zstd::decoder_workspace_bytes().unwra...
+   |                                               ^^^^^^^^^^^^^^^^ not found in `stash_zstd`
+
+error[E0425]: cannot find function `decoder_workspace_bytes` in crate `stash_zstd`
+  --> tests/rs6t_resources.rs:28:224
+   |
+28 | ...d(&data,1,c).unwrap();let d=stash_zstd::decoder_workspace_bytes().unwrap();assert!(stash_zstd::decode_bounded(&encoded,data.len()...
+   |                                            ^^^^^^^^^^^^^^^^^^^^^^^ not found in `stash_zstd`
+
+error[E0425]: cannot find function `decode_bounded` in crate `stash_zstd`
+  --> tests/rs6t_resources.rs:28:279
+   |
+28 | ...kspace_bytes().unwrap();assert!(stash_zstd::decode_bounded(&encoded,data.len(),data.len(),d-1).is_none());assert_eq!(stash_zstd::...
+   |                                                ^^^^^^^^^^^^^^ not found in `stash_zstd`
+
+error[E0425]: cannot find function `decode_bounded` in crate `stash_zstd`
+  --> tests/rs6t_resources.rs:28:364
+   |
+28 | ...en(),d-1).is_none());assert_eq!(stash_zstd::decode_bounded(&encoded,data.len(),data.len(),d).unwrap(),data);
+   |                                                ^^^^^^^^^^^^^^ not found in `stash_zstd`
+
+error[E0425]: cannot find function `recover_profile_discovered_staged_limited` in this scope
+   --> tests/rs6t_resources.rs:22:51
+    |
+ 22 |  let low=ResourceLimits::new(1<<20,cap-1);assert!(recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut readers,&dir,...
+    |                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `recover_profile_discovered_staged` defined here
+   --> src/profile_recovery.rs:349:1
+    |
+349 | / pub fn recover_profile_discovered_staged<R: std::io::Read + std::io::Seek>(
+350 | |     h: &Header,
+351 | |     keys: Option<&Keys>,
+352 | |     g: &crate::recovery::DiscoveredGroup,
+...   |
+356 | |     budget: usize,
+357 | | ) -> Result<Vec<crate::recovery::StagedFrame>> {
+    | |______________________________________________^
+help: a function with a similar name exists
+    |
+ 22 -  let low=ResourceLimits::new(1<<20,cap-1);assert!(recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&low).is_err());assert_eq!(low.scratch.used(),0);assert_eq!(low.ram.used(),0);
+ 22 +  let low=ResourceLimits::new(1<<20,cap-1);assert!(recover_profile_discovered_staged(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&low).is_err());assert_eq!(low.scratch.used(),0);assert_eq!(low.ram.used(),0);
+    |
+
+error[E0425]: cannot find function `recover_profile_discovered_staged_limited` in this scope
+   --> tests/rs6t_resources.rs:23:59
+    |
+ 23 |  let limits=ResourceLimits::new(1<<20,cap);let mut staged=recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut reade...
+    |                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `recover_profile_discovered_staged` defined here
+   --> src/profile_recovery.rs:349:1
+    |
+349 | / pub fn recover_profile_discovered_staged<R: std::io::Read + std::io::Seek>(
+350 | |     h: &Header,
+351 | |     keys: Option<&Keys>,
+352 | |     g: &crate::recovery::DiscoveredGroup,
+...   |
+356 | |     budget: usize,
+357 | | ) -> Result<Vec<crate::recovery::StagedFrame>> {
+    | |______________________________________________^
+help: a function with a similar name exists
+    |
+ 23 -  let limits=ResourceLimits::new(1<<20,cap);let mut staged=recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&limits).unwrap();assert_eq!(staged.len(),1);assert_eq!(limits.scratch.used(),frame_size);assert_eq!(limits.scratch.peak(),cap);assert_eq!(limits.ram.used(),0);assert!(recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&limits).is_err());let mut bytes=Vec::new();staged[0].read_to_end(&mut bytes).unwrap();assert_eq!(bytes,&orig[64..64+frame_size]);drop(staged);assert_eq!(limits.scratch.used(),0);assert_eq!(fs::read_dir(&dir).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with(".stash-recovery-")).count(),0);fs::remove_dir_all(dir).unwrap();
+ 23 +  let limits=ResourceLimits::new(1<<20,cap);let mut staged=recover_profile_discovered_staged(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&limits).unwrap();assert_eq!(staged.len(),1);assert_eq!(limits.scratch.used(),frame_size);assert_eq!(limits.scratch.peak(),cap);assert_eq!(limits.ram.used(),0);assert!(recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&limits).is_err());let mut bytes=Vec::new();staged[0].read_to_end(&mut bytes).unwrap();assert_eq!(bytes,&orig[64..64+frame_size]);drop(staged);assert_eq!(limits.scratch.used(),0);assert_eq!(fs::read_dir(&dir).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with(".stash-recovery-")).count(),0);fs::remove_dir_all(dir).unwrap();
+    |
+
+error[E0425]: cannot find function `recover_profile_discovered_staged_limited` in this scope
+   --> tests/rs6t_resources.rs:23:319
+    |
+ 23 | ...!(limits.ram.used(),0);assert!(recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&limi...
+    |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named function `recover_profile_discovered_staged` defined here
+   --> src/profile_recovery.rs:349:1
+    |
+349 | / pub fn recover_profile_discovered_staged<R: std::io::Read + std::io::Seek>(
+350 | |     h: &Header,
+351 | |     keys: Option<&Keys>,
+352 | |     g: &crate::recovery::DiscoveredGroup,
+...   |
+356 | |     budget: usize,
+357 | | ) -> Result<Vec<crate::recovery::StagedFrame>> {
+    | |______________________________________________^
+help: a function with a similar name exists
+    |
+ 23 -  let limits=ResourceLimits::new(1<<20,cap);let mut staged=recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&limits).unwrap();assert_eq!(staged.len(),1);assert_eq!(limits.scratch.used(),frame_size);assert_eq!(limits.scratch.peak(),cap);assert_eq!(limits.ram.used(),0);assert!(recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&limits).is_err());let mut bytes=Vec::new();staged[0].read_to_end(&mut bytes).unwrap();assert_eq!(bytes,&orig[64..64+frame_size]);drop(staged);assert_eq!(limits.scratch.used(),0);assert_eq!(fs::read_dir(&dir).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with(".stash-recovery-")).count(),0);fs::remove_dir_all(dir).unwrap();
+ 23 +  let limits=ResourceLimits::new(1<<20,cap);let mut staged=recover_profile_discovered_staged_limited(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&limits).unwrap();assert_eq!(staged.len(),1);assert_eq!(limits.scratch.used(),frame_size);assert_eq!(limits.scratch.peak(),cap);assert_eq!(limits.ram.used(),0);assert!(recover_profile_discovered_staged(&h,Some(&keys),group,&mut readers,&dir,1024,1<<20,&limits).is_err());let mut bytes=Vec::new();staged[0].read_to_end(&mut bytes).unwrap();assert_eq!(bytes,&orig[64..64+frame_size]);drop(staged);assert_eq!(limits.scratch.used(),0);assert_eq!(fs::read_dir(&dir).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with(".stash-recovery-")).count(),0);fs::remove_dir_all(dir).unwrap();
+    |
+
+Some errors have detailed explanations: E0425, E0432.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `stash-rs` (test "rs6t_resources") due to 11 previous errors

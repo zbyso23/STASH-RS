@@ -471,3 +471,51 @@ pub(crate) fn recover_discovered_staged_with<R:Read+Seek>(h:&Header,g:&Discovere
     }
     Ok(result)
 }
+
+/// Quota-bound recovered frame. The underlying file cannot be extracted or
+/// extended; scratch charge lives exactly as long as this read-only handle.
+#[cfg(unix)]
+pub struct LimitedStagedFrame {
+    pub index:usize,
+    pub unverified_provenance:bool,
+    frame:std::fs::File,
+    _lease:crate::resources::Reservation,
+}
+#[cfg(unix)]
+impl Read for LimitedStagedFrame {fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{self.frame.read(b)}}
+#[cfg(unix)]
+impl Seek for LimitedStagedFrame {fn seek(&mut self,p:std::io::SeekFrom)->std::io::Result<u64>{self.frame.seek(p)}}
+
+/// Reserve all staged bytes and bounded working buffers before opening scratch
+/// files. Keep only the output-file charge after successful reconstruction.
+#[cfg(unix)]
+pub(crate) fn stage_limited(h:&Header,g:&DiscoveredGroup,stripe:usize,limits:&crate::resources::ResourceLimits,advanced:bool,run:impl FnOnce()->Result<Vec<StagedFrame>>)->Result<Vec<LimitedStagedFrame>>{
+    h.validate()?;h.check_quanta(g.quanta)?;
+    let n=g.k.checked_add(g.m).ok_or(Error::Overflow)?;
+    if g.id==0||g.conflict||g.k==0||g.k>h.parity_k as usize||g.m==0||g.m!=h.parity_m as usize||n!=g.members.len()||n>256||stripe==0{return Err(Error::Invalid);}
+    let size=usize::try_from(u64::from(g.quanta)*QUANTUM).map_err(|_|Error::Overflow)?;
+    let shard=usize::try_from(parity_shard_len(g.quanta)?).map_err(|_|Error::Overflow)?;
+    let present=g.members.iter().filter(|m|m.is_some()).count();
+    if present<g.k{return Err(Error::Invalid);}
+    let missing=g.members[..g.k].iter().filter(|m|m.is_none()).count();
+    // Conservative: all canonical scratch inputs, missing canonical DATA and
+    // returned physical frames. Files may be dropped sooner during reconstruction.
+    let disk=present.checked_add(missing).and_then(|v|v.checked_mul(shard)).and_then(|v|v.checked_add(missing.checked_mul(size)?)).ok_or(Error::Overflow)?;
+    let max_frame=if advanced{usize::try_from(h.max_frame_size()).map_err(|_|Error::Overflow)?}else{size};
+    let frame_ram=max_frame.checked_mul(if advanced{6}else{3}).and_then(|v|v.checked_add(shard)).ok_or(Error::Overflow)?;
+    let stripe_ram=stripe.checked_mul(g.k+1).ok_or(Error::Overflow)?;
+    let ram=frame_ram.max(stripe_ram).checked_add(n.checked_mul(n).and_then(|v|v.checked_mul(8)).ok_or(Error::Overflow)?).and_then(|v|v.checked_add(65536)).ok_or(Error::Overflow)?;
+    #[cfg(feature="zstd-system")]
+    let ram=if advanced{ram.checked_add(stash_zstd::decoder_workspace_bytes().ok_or(Error::Overflow)?).ok_or(Error::Overflow)?}else{ram};
+    let _ram=limits.ram.reserve(ram)?;let mut scratch=limits.scratch.reserve(disk)?;
+    let staged=run()?;
+    if staged.len()!=missing{return Err(Error::Invalid);}
+    let mut result=Vec::with_capacity(missing);
+    for s in staged{if s.frame.metadata().map_err(|_|Error::Invalid)?.len()!=size as u64{return Err(Error::Invalid);}
+        result.push(LimitedStagedFrame{index:s.index,unverified_provenance:s.unverified_provenance,frame:s.frame,_lease:scratch.split(size)?});}
+    Ok(result)
+}
+#[cfg(unix)]
+pub fn recover_discovered_staged_limited<R:Read+Seek>(h:&Header,g:&DiscoveredGroup,readers:&mut[(u8,BlobReader<R>)],scratch_dir:&std::path::Path,stripe:usize,budget:usize,limits:&crate::resources::ResourceLimits)->Result<Vec<LimitedStagedFrame>>{
+    stage_limited(h,g,stripe,limits,false,||recover_discovered_staged(h,g,readers,scratch_dir,stripe,budget))
+}
