@@ -519,3 +519,35 @@ pub(crate) fn stage_limited(h:&Header,g:&DiscoveredGroup,stripe:usize,limits:&cr
 pub fn recover_discovered_staged_limited<R:Read+Seek>(h:&Header,g:&DiscoveredGroup,readers:&mut[(u8,BlobReader<R>)],scratch_dir:&std::path::Path,stripe:usize,budget:usize,limits:&crate::resources::ResourceLimits)->Result<Vec<LimitedStagedFrame>>{
     stage_limited(h,g,stripe,limits,false,||recover_discovered_staged(h,g,readers,scratch_dir,stripe,budget))
 }
+
+/// Export observed BASELINE bytes into a NEW private directory. The caller must
+/// provide a trusted parent directory. A COMPLETE marker denotes export I/O
+/// completion only, never archive completeness or commit status. Caller frames
+/// are immutable; no archive path is used as a filesystem destination.
+/// Scratch reservation covers payload bytes during export, not permanent disk use.
+#[cfg(unix)]
+pub fn export_salvage(h:&Header,frames:&[(&[u8],bool)],path:&str,ver:u64,max_extents:usize,dest:&std::path::Path,limits:&crate::resources::ResourceLimits)->Result<RecoveredVersion>{
+    use std::{fs::{self,File,OpenOptions,DirBuilder},os::unix::fs::{DirBuilderExt,OpenOptionsExt},io::Write};
+    let charge=max_extents.checked_mul(1024).and_then(|n|n.checked_add(1048576)).ok_or(Error::Overflow)?;
+    let _ram=limits.ram.reserve(charge)?;
+    let observed=salvage_version(h,frames.iter().copied(),path,ver,max_extents,std::io::sink())?;
+    let _disk=limits.scratch.reserve(usize::try_from(observed.observed_end).map_err(|_|Error::Overflow)?)?;
+    DirBuilder::new().mode(0o700).create(dest).map_err(|_|Error::Invalid)?;
+    let result=(||->Result<()> {
+        let create=|name:&str|OpenOptions::new().write(true).create_new(true).mode(0o600).open(dest.join(name)).map_err(|_|Error::Invalid);
+        let mut payload=create("payload.bin")?;
+        salvage_version(h,frames.iter().copied(),path,ver,max_extents,&mut payload)?;
+        payload.sync_all().map_err(|_|Error::Invalid)?;
+        let mut meta=create("provenance.txt")?;
+        writeln!(meta,"format=STASH-OBSERVED-EXPORT-1\narchive_id={}\npath_utf8_hex={}\nfile_ver={}\nobserved_end={}\ncontiguous=true\nknown_committed=false\ncompleteness=unknown\nunverified_provenance={}",crate::core::hex(&h.archive_id),crate::core::hex(path.as_bytes()),ver,observed.observed_end,observed.unverified_provenance).map_err(|_|Error::Invalid)?;
+        meta.sync_all().map_err(|_|Error::Invalid)?;
+        File::open(dest).and_then(|f|f.sync_all()).map_err(|_|Error::Invalid)?;
+        create("COMPLETE")?.sync_all().map_err(|_|Error::Invalid)?;
+        File::open(dest).and_then(|f|f.sync_all()).map_err(|_|Error::Invalid)?;
+        let parent=dest.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        File::open(parent).and_then(|f|f.sync_all()).map_err(|_|Error::Invalid)?;
+        Ok(())
+    })();
+    if let Err(e)=result {let _=fs::remove_dir_all(dest);return Err(e);}
+    Ok(observed)
+}

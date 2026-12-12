@@ -1,0 +1,11 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.22s
+     Running tests/fix_ghi.rs (target/debug/build/stash-rs/1946cb9a7fa234b4/out/fix_ghi-1946cb9a7fa234b4)
+
+running 3 tests
+test export_rejects_gaps_and_existing_symlink ... ok
+test export_observed_not_committed ... ok
+test baseline_shared_admission ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

@@ -89,3 +89,36 @@ mod profile {
 }
 #[cfg(all(feature="crypto-system",feature="zstd-system"))]
 pub use profile::{ProfileIo,LimitedProfileSnapshot};
+
+/// Cooperative admission for BASELINE operations, including scalar-only builds.
+/// Charges are conservative estimates, not an allocator-enforced RSS ceiling.
+pub struct BaselineIo {limits:ResourceLimits,workspace:u64,max_records:usize,charge:usize}
+impl BaselineIo {
+    pub fn ram_charge(workspace:u64,max_records:usize)->Result<usize>{
+        let w=usize::try_from(workspace).map_err(|_|Error::Overflow)?;
+        w.checked_mul(12).and_then(|n|n.checked_add(w.min(1048577).checked_mul(64)?)).and_then(|n|n.checked_add(max_records.checked_mul(1024)?)).and_then(|n|n.checked_add(1048576)).ok_or(Error::Overflow)
+    }
+    pub fn new(limits:&ResourceLimits,workspace:u64,max_records:usize)->Result<Self>{
+        if workspace==0||max_records==0||max_records>1_000_000{return Err(Error::Overflow);}
+        Ok(Self{limits:limits.clone(),workspace,max_records,charge:Self::ram_charge(workspace,max_records)?})
+    }
+    fn reserve(&self)->std::io::Result<Reservation>{self.limits.ram.reserve(self.charge).map_err(|_|std::io::Error::other("STASH shared resource quota exceeded"))}
+    pub fn open(&self,dir:&std::path::Path)->std::io::Result<LimitedBaselineSnapshot>{
+        let lease=self.reserve()?;let inner=crate::baseline::VfsSnapshot::open(dir,self.workspace,self.max_records).map_err(|e|std::io::Error::other(format!("{e:?}")))?;
+        Ok(LimitedBaselineSnapshot{inner,_lease:lease})
+    }
+    pub fn create_snapshot(&self,dir:&std::path::Path,quanta:u32,blobs:u8,objects:&mut[(&str,u64,&mut dyn std::io::Read)])->std::io::Result<()>{
+        let _lease=self.reserve()?;crate::core::create_snapshot_stream_multi(dir,quanta,blobs,objects,self.workspace,self.max_records)
+    }
+    pub fn append(&self,dir:&std::path::Path,path:&str,len:u64,input:&mut dyn std::io::Read,batch:usize)->std::io::Result<u64>{
+        let _lease=self.reserve()?;crate::core::append_transaction(dir,path,len,input,self.workspace,self.max_records,batch)
+    }
+    pub fn delete(&self,dir:&std::path::Path,path:&str)->std::io::Result<()>{let _lease=self.reserve()?;crate::core::delete_object(dir,path,self.workspace,self.max_records)}
+    pub fn append_parity(&self,dir:&std::path::Path,path:&str,data:&[u8])->std::io::Result<u64>{let _lease=self.reserve()?;crate::core::append_parity_snapshot(dir,path,data,usize::try_from(self.workspace).map_err(|_|std::io::Error::other("workspace overflow"))?,self.max_records)}
+}
+pub struct LimitedBaselineSnapshot {inner:crate::baseline::VfsSnapshot,_lease:Reservation}
+impl LimitedBaselineSnapshot {
+    pub fn stat(&self,path:&str)->Option<crate::baseline::ObjectInfo>{self.inner.stat(path)}
+    pub fn list(&self)->Vec<crate::baseline::ObjectInfo>{self.inner.list()}
+    pub fn read_range(&mut self,path:&str,offset:u64,length:u64,out:impl std::io::Write)->Result<()>{self.inner.read_range(path,offset,length,out)}
+}

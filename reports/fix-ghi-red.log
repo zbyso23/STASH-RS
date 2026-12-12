@@ -1,0 +1,41 @@
+   Compiling stash-rs v0.1.0 (/tmp/stashwork/stash-rs)
+warning: field `open_linked` is never read
+   --> src/baseline.rs:239:168
+    |
+239 | ...ct Replay { live:BTreeMap<String,Version>, last_seq:u64, max_ver:Option<u64>, committed_bytes:u64, manifest_records:usize, extent_records:usize, open:Vec<String>, open_linked:bo...
+    |       ------ field in this struct                                                                                                                                     ^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `stash-rs` (lib) generated 1 warning
+error[E0432]: unresolved imports `stash_rs::resources::BaselineIo`, `stash_rs::recovery::export_salvage`
+ --> tests/fix_ghi.rs:1:48
+  |
+1 | use stash_rs::{core,resources::{ResourceLimits,BaselineIo},recovery::export_salvage,wire::Header};
+  |                                                ^^^^^^^^^^  ^^^^^^^^^^--------------
+  |                                                |                     |
+  |                                                |                     no `export_salvage` in `recovery`
+  |                                                no `BaselineIo` in `resources`
+
+error[E0308]: arguments to this function are incorrect
+   --> tests/fix_ghi.rs:15:8
+    |
+ 15 |  let f=core::build_data(&h,0,"a",1,0,b"abc",32768).unwrap();let frames=[(f.as_slice(),true)];let dir=temp("export");let _=fs::remov...
+    |        ^^^^^^^^^^^^^^^^    - --- expected `u64`, found `&'static str`
+    |                            |
+    |                            expected `&str`, found `{integer}`
+    |
+note: function defined here
+   --> src/core.rs:212:8
+    |
+212 | pub fn build_data(
+    |        ^^^^^^^^^^
+help: swap these arguments
+    |
+ 15 -  let f=core::build_data(&h,0,"a",1,0,b"abc",32768).unwrap();let frames=[(f.as_slice(),true)];let dir=temp("export");let _=fs::remove_dir_all(&dir);
+ 15 +  let f=core::build_data(&h, "a", 0, 1, 0, b"abc", 32768).unwrap();let frames=[(f.as_slice(),true)];let dir=temp("export");let _=fs::remove_dir_all(&dir);
+    |
+
+Some errors have detailed explanations: E0308, E0432.
+For more information about an error, try `rustc --explain E0308`.
+error: could not compile `stash-rs` (test "fix_ghi") due to 2 previous errors
