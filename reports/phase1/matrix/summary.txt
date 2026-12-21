@@ -1,0 +1,3 @@
+full-release exit=0 passed=237 failed=0 ignored=1
+scalar-release exit=0 passed=136 failed=0 ignored=0
+full-debug exit=0 passed=237 failed=0 ignored=1

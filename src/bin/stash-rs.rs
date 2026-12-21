@@ -750,6 +750,9 @@ fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
         }
         writeln!(w)?;
     }
+    if rep.repairs.rebuilt + rep.repairs.failed > 0 {
+        writeln!(w, "repairs   {} extents read through parity, {} failed", rep.repairs.rebuilt, rep.repairs.failed)?;
+    }
     for (p, e) in &rep.failed {
         writeln!(w, "FAILED    {p}: {e}")?;
     }

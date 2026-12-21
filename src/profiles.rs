@@ -766,11 +766,18 @@ type Location = (u8, [u8; 32], u64, u64);
 pub struct ProfileSnapshot {
     _lease:crate::leases::GenerationLease,
     objects: profile_json::ObjectMap,
-    blobs: Vec<File>,
+    /// `None`: unavailable (missing, or without this archive's header); only in a
+    /// tolerant snapshot of a parity archive (SPEC §7.4)
+    blobs: Vec<Option<File>>,
     h: Header,
     keys: crate::crypto::Keys,
-    indices: Vec<BlobIndex>,
+    indices: Vec<Option<BlobIndex>>,
     budget: usize,
+    /// reads may use parity. Off for the compactor and every other check that
+    /// must see the frames as they are on disk.
+    tolerant: bool,
+    parity: Option<crate::parity_read::ParityReader>,
+    repairs: crate::parity_read::RepairStats,
 }
 impl ProfileSnapshot {
     pub fn open(
@@ -781,7 +788,7 @@ impl ProfileSnapshot {
         max_records: usize,
     ) -> io::Result<Self> {
         let _gate=crate::leases::snapshot_gate(dir)?;
-        Self::open_under_writer_gate(dir,profile,dek,budget,max_records)
+        Self::open_current(dir,profile,dek,budget,max_records,true)
     }
     /// Anchored read-only snapshot. Refuses unanchored tails until recovery is implemented.
     pub fn open_anchored(dir:&Path,provider:&dyn crate::hardened::GenerationAnchor,id:&[u8;32],profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
@@ -793,7 +800,11 @@ impl ProfileSnapshot {
         Ok(snap)
     }
     // Caller holds the shared open gate or the exclusive mutation lock.
+    // Strict: damage is an error even where parity could stand in.
     fn open_under_writer_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
+        Self::open_current(dir,profile,dek,budget,max_records,false)
+    }
+    fn open_current(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,tolerant:bool)->io::Result<Self>{
         if max_records == 0
         {
             return Err(bad());
@@ -803,16 +814,23 @@ impl ProfileSnapshot {
             _=>return Err(bad()),
         }
         let root = Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err!())?;
-        Self::open_generation(dir,root,profile,dek,budget,max_records)
+        Self::open_with(dir,root,profile,dek,budget,max_records,tolerant)
     }
     // Private explicit-generation reader: staging never changes root.current.
     fn open_generation(dir:&Path,root:Root,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
+        Self::open_with(dir,root,profile,dek,budget,max_records,false)
+    }
+    fn open_with(dir:&Path,root:Root,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,tolerant:bool)->io::Result<Self>{
         let g = dir.join(format!("generation-{:016X}", root.generation_id));
         let lease=crate::leases::GenerationLease::try_shared(&g)?;
-        let mut blob = File::open(g.join("frames/blob-00.stash"))?;
-        let mut hb = [0; 64];
-        blob.read_exact(&mut hb)?;
-        let h = Header::decode(&hb).map_err(err!())?;
+        let h = if tolerant {
+            // every blob carries the same header (§2.2)
+            crate::archive::first_header(&g)?
+        } else {
+            let mut hb = [0; 64];
+            File::open(g.join("frames/blob-00.stash"))?.read_exact(&mut hb)?;
+            Header::decode(&hb).map_err(err!())?
+        };
         let secure = h.encrypted();
         if h.archive_id != root.archive_id
             || h.generation_id != root.generation_id
@@ -831,21 +849,26 @@ impl ProfileSnapshot {
         let objects=replay.objects;
         let metadata_used=replay.metadata_used;
         let mut blobs=Vec::new();let mut indices=Vec::new();let mut count=0usize;
-        blobs.push(blob);
         for b in 0..h.blob_count {
-            if b!=0 {
+            let open=||->io::Result<File>{
                 let mut blob=File::open(g.join(format!("frames/blob-{b:02X}.stash")))?;
                 let mut hb=[0;64];blob.read_exact(&mut hb)?;
                 if Header::decode(&hb).map_err(err!())?!=h{return Err(bad());}
-                blobs.push(blob);
+                Ok(blob)
+            };
+            match open(){
+                Ok(f)=>blobs.push(Some(f)),
+                // parity can stand in for a lost blob (§7.4)
+                Err(_) if tolerant&&h.parity_scheme!=0=>{blobs.push(None);indices.push(None);continue;}
+                Err(e)=>return Err(e),
             }
             // P3: the index stays on disk (only the lagging tail is held in memory)
             let index=load_index(&g,&h,&keys,b,max_records,budget)?;
             count=count.checked_add(usize::try_from(index.len()).map_err(|_|bad())?).ok_or_else(bad)?;
             let _=metadata_used;
-            indices.push(index);
+            indices.push(Some(index));
         }
-        Ok(Self{_lease:lease,objects,blobs,h,keys,indices,budget})
+        Ok(Self{_lease:lease,objects,blobs,h,keys,indices,budget,tolerant,parity:None,repairs:Default::default()})
     }
     /// Number of extents (`loc` entries) of the live version.
     pub fn extents(&self, path: &str) -> Option<usize> {
@@ -912,97 +935,138 @@ impl ProfileSnapshot {
             return Err(bad());
         }
         let (ver, loc) = self.objects.get(path)?.ok_or_else(bad)?;
-        let ver = ver;
-        let h = &self.h;
-        let keys = &self.keys;
-        let secure = h.encrypted();
-        let budget = self.budget;
-        for &(b, hash, off, len) in &loc {
+        for (i, l) in loc.iter().enumerate() {
+            let &(b, _, off, len) = l;
             let hi = end.min(off.checked_add(len).ok_or_else(bad)?);
             let lo = offset.max(off);
             if lo >= hi && !(size == 0 && len == 0) {
                 continue;
             }
-            let blob=self.blobs.get_mut(b as usize).ok_or_else(bad)?;
-            let index=self.indices.get(b as usize).ok_or_else(bad)?;
-            if len > budget as u64 {
+            if len > self.budget as u64 {
                 return Err(bad());
             }
             let range = (
                 usize::try_from(lo.saturating_sub(off)).map_err(|_| bad())?,
                 usize::try_from(hi.saturating_sub(off)).map_err(|_| bad())?,
             );
-            let offset = off;
-            let cands = index.candidates(&hash)?;
-            let mut found = None;
-            for r in &cands {
-                let n = u64::from(r.frame_quanta) * 4096;
-                if n > budget as u64
-                    || r.physical_offset.checked_add(n).ok_or_else(bad)? > blob.metadata()?.len()
-                {
-                    return Err(bad());
+            let data = match self.fetch(path, ver, l, loc.len() == 1) {
+                Ok((physical, data)) => {
+                    observe(b, physical);
+                    data
                 }
-                let mut f = vec![0; n as usize];
-                blob.seek(SeekFrom::Start(r.physical_offset))?;
-                blob.read_exact(&mut f)?;
-                let t = decode_frame_tail(&f).map_err(err!())?.trailer;
-                if t.hash_payload != hash
-                    || t.frame_ordinal != r.frame_ordinal
-                    || t.frame_quanta != r.frame_quanta
-                    || !matches!(t.block_type, 0 | 2)
-                    || r.block_type != t.block_type
-                {
-                    return Err(bad());
-                }
-                let inner_for = |entries: &[Entry<'_>]| -> Option<u64> {
-                    if t.block_type == 0 {
-                        let e = entries.first()?;
-                        (e.path == path
-                            && e.file_ver == ver
-                            && e.offset == offset
-                            && e.length == len)
-                            .then_some(0)
-                    } else if loc.len() == 1 && offset == 0 {
-                        entries
-                            .iter()
-                            .find(|e| e.path == path && e.file_ver == ver && e.length == len)
-                            .map(|e| e.offset)
-                    } else {
-                        None
-                    }
-                };
-                let (data, inner) = if secure {
-                    let o = open_frame(h, keys, &f, budget).map_err(err!())?;
-                    let metadata=crate::crypto::SecretBytes::new(o.metadata);
-                    let stored=crate::crypto::SecretBytes::new(o.payload);
-                    let e = decode_entries(&metadata).map_err(err!())?;
-                    // DATA: trailer logical_length; PACKED: the entries' placement (§8)
-                    let logical=if o.trailer.block_type==0{o.trailer.logical_length}else{validate_entry_placement(&e,&o.trailer,h).map_err(err!())?};
-                    let data=if o.trailer.codec_id==0{stored}else{crate::crypto::SecretBytes::new(decode_codec(o.trailer.codec_id,&stored,logical,h.max_frame_size()).map_err(err!())?)};
-                    let Some(inner) = inner_for(&e) else { continue };
-                    (data, inner)
-                } else {
-                    let p = parse_plain_frame(&f, h).map_err(err!())?;
-                    let data = decode_fast_member(h, &f, budget as u64).map_err(err!())?;
-                    let Some(inner) = inner_for(&p.entries) else {
-                        continue;
-                    };
-                    (crate::crypto::SecretBytes::new(data), inner)
-                };
-                let first = usize::try_from(inner).map_err(|_| bad())?;
-                let last =
-                    usize::try_from(inner.checked_add(len).ok_or_else(bad)?).map_err(|_| bad())?;
-                let object = data.get(first..last).ok_or_else(bad)?;
-                if (t.block_type == 0 && data.len() as u64 != len) || found.is_some() {
-                    return Err(bad());
-                }
-                found = Some((r.physical_offset,crate::crypto::SecretBytes::new(object.get(range.0..range.1).ok_or_else(bad)?.to_vec())));
-            }
-            let (physical,data) = found.ok_or_else(bad)?;
-            out.write_all(&data)?;
-            observe(b,physical);
+                // damaged, missing or unavailable: parity (SPEC §7.3)
+                Err(e) if self.tolerant && self.h.parity_scheme != 0 => match self.fetch_parity(path, ver, &loc, i)? {
+                    Some(data) => data,
+                    None => return Err(e),
+                },
+                Err(e) => return Err(e),
+            };
+            out.write_all(data.get(range.0..range.1).ok_or_else(bad)?)?;
         }
         Ok(())
+    }
+    /// The extent `l` from its own frame, fully verified, with the frame offset.
+    fn fetch(&mut self, path: &str, ver: u64, l: &Location, single: bool) -> io::Result<(u64, crate::crypto::SecretBytes)> {
+        let &(b, hash, _, _) = l;
+        let index = self.indices.get(b as usize).and_then(Option::as_ref).ok_or_else(bad)?;
+        let cands = index.candidates(&hash)?;
+        let mut found = None;
+        let mut failed = None;
+        for r in &cands {
+            match self.candidate(r, path, ver, l, single) {
+                Ok(None) => {}
+                Ok(Some(_)) if found.is_some() => return Err(bad()),
+                Ok(Some(data)) => found = Some((r.physical_offset, data)),
+                // equal payloads are legal (SPEC §6): another frame with this hash
+                // may be the damaged one, so the others are still tried
+                Err(e) if self.tolerant => failed = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        found.ok_or_else(|| failed.unwrap_or_else(bad))
+    }
+    /// The extent `l` if the frame of index record `r` holds it.
+    fn candidate(&mut self, r: &IndexRecord, path: &str, ver: u64, l: &Location, single: bool) -> io::Result<Option<crate::crypto::SecretBytes>> {
+        let blob = self.blobs.get_mut(l.0 as usize).and_then(Option::as_mut).ok_or_else(bad)?;
+        let n = u64::from(r.frame_quanta) * 4096;
+        if n > self.budget as u64 || r.physical_offset.checked_add(n).ok_or_else(bad)? > blob.metadata()?.len() {
+            return Err(bad());
+        }
+        let mut f = vec![0; n as usize];
+        blob.seek(SeekFrom::Start(r.physical_offset))?;
+        blob.read_exact(&mut f)?;
+        let t = decode_frame_tail(&f).map_err(err!())?.trailer;
+        if t.frame_ordinal != r.frame_ordinal || t.frame_quanta != r.frame_quanta || r.block_type != t.block_type {
+            return Err(bad());
+        }
+        self.extent_of(&f, path, ver, l, single)
+    }
+    /// Verify a frame completely and take the extent `l` of `(path, ver)` from it.
+    fn extent_of(&self, f: &[u8], path: &str, ver: u64, l: &Location, single: bool) -> io::Result<Option<crate::crypto::SecretBytes>> {
+        let &(_, hash, offset, len) = l;
+        let (h, keys, budget) = (&self.h, &self.keys, self.budget);
+        let t = decode_frame_tail(f).map_err(err!())?.trailer;
+        if t.hash_payload != hash || !matches!(t.block_type, 0 | 2) {
+            return Err(bad());
+        }
+        let inner_for = |entries: &[Entry<'_>]| -> Option<u64> {
+            if t.block_type == 0 {
+                let e = entries.first()?;
+                (e.path == path && e.file_ver == ver && e.offset == offset && e.length == len).then_some(0)
+            } else if single && offset == 0 {
+                entries.iter().find(|e| e.path == path && e.file_ver == ver && e.length == len).map(|e| e.offset)
+            } else {
+                None
+            }
+        };
+        let (data, inner) = if h.encrypted() {
+            let o = open_frame(h, keys, f, budget).map_err(err!())?;
+            let metadata = crate::crypto::SecretBytes::new(o.metadata);
+            let stored = crate::crypto::SecretBytes::new(o.payload);
+            let e = decode_entries(&metadata).map_err(err!())?;
+            // DATA: trailer logical_length; PACKED: the entries' placement (§8)
+            let logical = if o.trailer.block_type == 0 { o.trailer.logical_length } else { validate_entry_placement(&e, &o.trailer, h).map_err(err!())? };
+            let data = if o.trailer.codec_id == 0 { stored } else { crate::crypto::SecretBytes::new(decode_codec(o.trailer.codec_id, &stored, logical, h.max_frame_size()).map_err(err!())?) };
+            let Some(inner) = inner_for(&e) else { return Ok(None) };
+            (data, inner)
+        } else {
+            let p = parse_plain_frame(f, h).map_err(err!())?;
+            let data = decode_fast_member(h, f, budget as u64).map_err(err!())?;
+            let Some(inner) = inner_for(&p.entries) else { return Ok(None) };
+            (crate::crypto::SecretBytes::new(data), inner)
+        };
+        if t.block_type == 0 {
+            return if data.len() as u64 == len { Ok(Some(data)) } else { Err(bad()) };
+        }
+        let first = usize::try_from(inner).map_err(|_| bad())?;
+        let last = usize::try_from(inner.checked_add(len).ok_or_else(bad)?).map_err(|_| bad())?;
+        Ok(Some(crate::crypto::SecretBytes::new(data.get(first..last).ok_or_else(bad)?.to_vec())))
+    }
+    /// The extent `loc[i]` from a frame rebuilt from parity.
+    fn fetch_parity(&mut self, path: &str, ver: u64, loc: &[Location], i: usize) -> io::Result<Option<crate::crypto::SecretBytes>> {
+        if self.parity.is_none() {
+            let files = self.blobs.iter().enumerate().filter_map(|(b, f)| f.as_ref().map(|f| f.try_clone().map(|f| (b as u8, f)))).collect::<io::Result<Vec<_>>>()?;
+            self.parity = Some(crate::parity_read::ParityReader::open(&self.h, &self.keys, files.into_iter(), self.budget)?);
+        }
+        let k = self.h.parity_k as usize;
+        let mut near: Vec<usize> = (i.saturating_sub(k)..loc.len().min(i + k + 1)).filter(|j| *j != i).collect();
+        near.sort_by_key(|j| j.abs_diff(i));
+        let want = crate::parity_read::Want { hash: loc[i].1, path, file_ver: ver, offset: loc[i].2, near: near.into_iter().map(|j| loc[j].1).collect() };
+        let raw = self.parity.as_mut().ok_or_else(bad)?.find(&self.keys, &want)?;
+        let data = match raw {
+            Some(raw) => self.extent_of(&raw, path, ver, &loc[i], loc.len() == 1)?,
+            None => None,
+        };
+        if data.is_some() { self.repairs.rebuilt += 1 } else { self.repairs.failed += 1 }
+        Ok(data)
+    }
+    /// What reads of this snapshot took from parity so far.
+    pub fn repairs(&self) -> crate::parity_read::RepairStats {
+        self.repairs
+    }
+    /// Whether a read rebuilt a frame of this parity group.
+    pub(crate) fn repaired_group(&self, gid: u32) -> io::Result<bool> {
+        self.parity.as_ref().map_or(Ok(false), |p| p.used(gid))
     }
 }
 /// Compatibility wrapper: complete owned object must fit the supplied budget.
@@ -1843,7 +1907,7 @@ fn profile_mark_fast(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_rec
     for o in snap.objects.iter()?{
         let (path,ver,locs)=o?;
         for (b,hash,off,len) in &locs{
-            let cands=snap.indices[*b as usize].candidates(hash)?;
+            let cands=snap.indices[*b as usize].as_ref().ok_or_else(bad)?.candidates(hash)?;
             let mut pick=None;
             if cands.len()==1{pick=Some(cands[0].clone());}else{
                 for c in &cands{
@@ -1888,7 +1952,7 @@ fn profile_mark_fast(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_rec
                 Ok(true)
             };
             let mut ok=true;
-            snap.indices[b as usize].for_each_sorted(|r|{recs.push(r);if recs.len()>=4096&&ok{ok=flush(&mut recs,&mut readers,&mut members,&mut live,&plan,&mut in_group)?;}Ok(())})?;
+            snap.indices[b as usize].as_ref().ok_or_else(bad)?.for_each_sorted(|r|{recs.push(r);if recs.len()>=4096&&ok{ok=flush(&mut recs,&mut readers,&mut members,&mut live,&plan,&mut in_group)?;}Ok(())})?;
             if ok{ok=flush(&mut recs,&mut readers,&mut members,&mut live,&plan,&mut in_group)?;}
             if !ok{return Ok(None);}
         }
@@ -2459,7 +2523,7 @@ fn merge_profile_delta(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_r
             for (b,hash,off,len) in &locs{
                 // the frame of this location (equal hashes are legal: match the entry)
                 let mut pick=None;
-                for c in src.indices[*b as usize].candidates(hash)?{
+                for c in src.indices[*b as usize].as_ref().ok_or_else(bad)?.candidates(hash)?{
                     let raw=readers[*b as usize].read_raw_at_bounded(c.physical_offset,h.max_frame_size()).map_err(err!())?;
                     crate::profile_recovery::verify_member(&h,Some(&keys),&raw,frame_budget).map_err(err!())?;
                     let part=crate::regroup::frame_parts(&h,&keys,&raw,frame_budget)?;
@@ -2491,7 +2555,7 @@ fn merge_profile_delta(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_r
         let path=g.join(format!("frames/blob-{b:02X}.stash"));
         let mut f=OpenOptions::new().append(true).open(&path)?;let mut off=f.metadata()?.len();
         let mut idx=crate::kvtab::Table::new(scratch_cfg(budget))?;
-        dst.indices[b as usize].for_each_sorted(|r|{let mut k=r.frame_hash.to_vec();k.extend_from_slice(&r.physical_offset.to_be_bytes());idx.put(&k,&r.encode().map_err(err!())?)})?;
+        dst.indices[b as usize].as_ref().ok_or_else(bad)?.for_each_sorted(|r|{let mut k=r.frame_hash.to_vec();k.extend_from_slice(&r.physical_offset.to_be_bytes());idx.put(&k,&r.encode().map_err(err!())?)})?;
         for (raw,mut r) in new{
             crate::failpoint::write("merge.append",&mut f,&raw)?;r.physical_offset=off;off+=raw.len() as u64;staged.copied_bytes+=raw.len() as u64;
             let mut k=r.frame_hash.to_vec();k.extend_from_slice(&r.physical_offset.to_be_bytes());idx.put(&k,&r.encode().map_err(err!())?)?;

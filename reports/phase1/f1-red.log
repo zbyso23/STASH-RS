@@ -1,0 +1,67 @@
+   Compiling stash-rs v0.1.0 (/home/claude/STASH-RS)
+    Finished `release` profile [optimized] target(s) in 6.77s
+     Running tests/f1_parity_read.rs (/tmp/stash-target/release/deps/f1_parity_read-b476baaa394aeec7)
+
+running 8 tests
+test beyond_parity_fails_closed ... FAILED
+test embedded_frame_does_not_block_repair ... FAILED
+test equal_payloads_do_not_hide_each_other ... FAILED
+test every_blob_loss_is_read_through_parity_baseline ... FAILED
+test every_blob_loss_is_read_through_parity_fast ... FAILED
+test every_blob_loss_is_read_through_parity_secure ... FAILED
+test verify_counts_a_live_member_lost_whole ... FAILED
+test compaction_still_repairs ... ok
+
+failures:
+
+---- beyond_parity_fails_closed stdout ----
+
+thread 'beyond_parity_fails_closed' (578) panicked at tests/f1_parity_read.rs:198:13:
+assertion `left == right` failed: payloads: GroupCounts { total: 7, healthy: 0, degraded: 0, unrecoverable: 0, conflicting: 0, unreferenced: 7 }
+  left: 7
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- embedded_frame_does_not_block_repair stdout ----
+
+thread 'embedded_frame_does_not_block_repair' (582) panicked at tests/f1_parity_read.rs:67:74:
+forged: evil: invalid or unsupported STASH profile data
+
+---- equal_payloads_do_not_hide_each_other stdout ----
+
+thread 'equal_payloads_do_not_hide_each_other' (586) panicked at tests/f1_parity_read.rs:244:97:
+b None: invalid or unsupported STASH profile data
+
+---- every_blob_loss_is_read_through_parity_baseline stdout ----
+
+thread 'every_blob_loss_is_read_through_parity_baseline' (591) panicked at tests/f1_parity_read.rs:67:74:
+base xor fixed=false blob 0 payloads: big/0: invalid or unsupported STASH profile data
+
+---- every_blob_loss_is_read_through_parity_fast stdout ----
+
+thread 'every_blob_loss_is_read_through_parity_fast' (596) panicked at tests/f1_parity_read.rs:67:74:
+fast xor fixed=false blob 0 payloads: big/0: invalid or unsupported STASH profile data
+
+---- every_blob_loss_is_read_through_parity_secure stdout ----
+
+thread 'every_blob_loss_is_read_through_parity_secure' (602) panicked at tests/f1_parity_read.rs:67:74:
+secure xor fixed=false blob 0 payloads: big/0: invalid or unsupported STASH profile data
+
+---- verify_counts_a_live_member_lost_whole stdout ----
+
+thread 'verify_counts_a_live_member_lost_whole' (609) panicked at tests/f1_parity_read.rs:216:9:
+[("only", "invalid or unsupported STASH profile data")]
+
+
+failures:
+    beyond_parity_fails_closed
+    embedded_frame_does_not_block_repair
+    equal_payloads_do_not_hide_each_other
+    every_blob_loss_is_read_through_parity_baseline
+    every_blob_loss_is_read_through_parity_fast
+    every_blob_loss_is_read_through_parity_secure
+    verify_counts_a_live_member_lost_whole
+
+test result: FAILED. 1 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+error: test failed, to rerun pass `--test f1_parity_read`

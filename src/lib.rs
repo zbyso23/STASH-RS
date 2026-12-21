@@ -37,6 +37,8 @@ pub mod archive;
 #[cfg(all(feature="crypto-system",feature="zstd-system"))]
 pub mod rescue;
 #[cfg(all(feature="crypto-system",feature="zstd-system"))]
+pub mod parity_read;
+#[cfg(all(feature="crypto-system",feature="zstd-system"))]
 pub mod health;
 
 pub mod resources;

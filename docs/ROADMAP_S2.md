@@ -200,3 +200,13 @@ Working rule from 2026-12-05: SPEC.md is normative; what SPEC leaves open is fix
 - Bug found and fixed: the profile writer and the compactor emitted `ADD_BEGIN` keys as `path, file_ver, tx_id` (SPEC §10.1.2 canonical order: `tx_id, path, file_ver`; Go is canonical). One codec `stash_rs::manifest` (`Record`, `*_fields` builders, strict `decode_plain_line` / `decode_envelope_plaintext`) is now used by every profile/compaction writer; `writer_emits_canonical_records` decodes and re-encodes every line written by the CLI (BASELINE/SECURE/FAST, crash + ADD_ABORT, DEL, compaction).
 - Two P7 tests had been broken by P7b packing (their small objects became packed ADDs, so no ADD_BEGIN was written); they now use objects above the 64 KiB packing limit.
 
+
+### Phase 1 status (2026-12-21) — DONE: reads through parity, verify of live groups
+- Bug: a snapshot read never used parity. An object whose frame was damaged or whose blob was lost could not be read (`get`, `export`, `mount`), although `recover` and `compact` rebuilt it. The damage comparison with Go missed it because it compared `verify` exit codes only.
+- `src/parity_read.rs`: when a normal read fails, the blobs are walked by Prefix and tail (complete scan only from a damaged region on), the parity group is found and the frame rebuilt in unlinked scratch files; it is accepted only for the hash, path, version and range the manifest names. The archive is not written (SPEC §7.3.1). An unavailable blob of a parity archive no longer prevents the open (§7.4).
+- Compaction, its destination check and the online merge open the source strictly, so parity cannot hide a damaged copy.
+- A damaged frame no longer hides an intact one with the same payload hash (§6), with or without parity.
+- `verify`: SPEC_ADDON A7.1 clarification (a live member lost whole keeps its group referenced); new line `repairs   N extents read through parity, M failed`. Damage still ends with exit 3.
+- Evidence: tests/f1_parity_read.rs (3 profiles x XOR/RS x VARIABLE/FIXED x every blob x 8 kinds of damage), RED and GREEN logs and the four-configuration matrix in reports/phase1/. 3000 objects / 341 MiB, SECURE, the DATA blob lost: export 5.8 s (1.4 s without rebuilding), peak RSS 12 MiB.
+- Not done: comparison with the Go binary (its vendor archive was not available in this session).
+- Known cost: a lost small object names no group, so finding it may search every damaged group once per open snapshot.

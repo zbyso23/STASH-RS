@@ -1,0 +1,49 @@
+   Compiling memchr v2.8.3
+   Compiling serde_json v1.0.154
+   Compiling stash-rs v0.1.0 (/home/claude/STASH-RS)
+warning: function `collect_aborted` is never used
+   --> src/sweep.rs:186:15
+    |
+186 | pub(crate) fn collect_aborted(dir:&Path,id:u64)->io::Result<GcOutcome>{
+    |               ^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: enum `FrameSrc` is never used
+   --> src/sweep.rs:210:17
+    |
+210 | pub(crate) enum FrameSrc { Source{blob:u8,offset:u64}, Bytes(Vec<u8>) }
+    |                 ^^^^^^^^
+
+warning: struct `PlannedFrame` is never constructed
+   --> src/sweep.rs:211:19
+    |
+211 | pub(crate) struct PlannedFrame { pub dest_blob:u8, pub src:FrameSrc, pub record:IndexRecord }
+    |                   ^^^^^^^^^^^^
+
+warning: function `copy_frames_planned` is never used
+   --> src/sweep.rs:214:15
+    |
+214 | pub(crate) fn copy_frames_planned(h:&Header,g:&Path,source:&mut [(u8,BlobReader<File>)],plan:&[PlannedFrame],budget:u64,mut verify:...
+    |               ^^^^^^^^^^^^^^^^^^^
+
+warning: function `write` is never used
+  --> src/failpoint.rs:63:15
+   |
+63 | pub(crate) fn write(name: &str, w: &mut impl Write, b: &[u8]) -> io::Result<()> {
+   |               ^^^^^
+
+warning: function `nonce` is never used
+  --> src/failpoint.rs:76:15
+   |
+76 | pub(crate) fn nonce(key: &[u8], nonce: &[u8]) {
+   |               ^^^^^
+
+warning: function `hex` is never used
+  --> src/failpoint.rs:87:4
+   |
+87 | fn hex(b: &[u8]) -> String {
+   |    ^^^
+
+warning: `stash-rs` (lib test) generated 7 warnings (7 duplicates)
+warning: `stash-rs` (lib) generated 7 warnings

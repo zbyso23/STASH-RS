@@ -196,12 +196,12 @@ fn verify_keyless(h: &Header, frame: &[u8]) -> Result<MasterTrailer> {
     Ok(t)
 }
 
-struct Parsed {
-    t: MasterTrailer,
-    entries: Vec<(String, u64, u64, u64)>, // path, file_ver, offset, length
+pub(crate) struct Parsed {
+    pub(crate) t: MasterTrailer,
+    pub(crate) entries: Vec<(String, u64, u64, u64)>, // path, file_ver, offset, length
 }
 
-fn parse(h: &Header, keys: Option<&Keys>, frame: &[u8], budget: usize) -> Result<Parsed> {
+pub(crate) fn parse(h: &Header, keys: Option<&Keys>, frame: &[u8], budget: usize) -> Result<Parsed> {
     let t = decode_frame_tail(frame)?.trailer;
     if t.block_type == 1 {
         return Ok(Parsed { t, entries: vec![] });

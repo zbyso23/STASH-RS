@@ -344,7 +344,13 @@ UNRECOVERABLE path, contrary to SPEC §13.9).
    frames of a group, SPEC §17.6, or a dead group) protects nothing and is
    not damage: `verify` counts it separately ("incomplete but not
    referenced") and does not fail because of it; compaction drops it
-   (SPEC_ADDON A5).
+   (SPEC_ADDON A5). *Clarification (2026-12-10):* "no live extent refers
+   to" includes a live member lost whole (Prefix and tail destroyed), which
+   leaves no trace among the surviving members. A group therefore counts as
+   referenced when a surviving DATA/PACKED member holds a live extent, when
+   it rebuilt a frame that the read of a live version asked for during the
+   same verification, or when some live extent could not be read or rebuilt
+   and the group lacks a DATA/PACKED member.
 2. **GC deletion.** An implementation MAY delete a generation directory by
    first renaming it to `retired-<16 uppercase hex generation_id>` and then
    removing it. Every GC MUST remove leftover `retired-*` directories (an

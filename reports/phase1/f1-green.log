@@ -1,0 +1,16 @@
+   Compiling stash-rs v0.1.0 (/home/claude/STASH-RS)
+    Finished `release` profile [optimized] target(s) in 1.06s
+     Running tests/f1_parity_read.rs (/tmp/stash-target/release/deps/f1_parity_read-b476baaa394aeec7)
+
+running 8 tests
+test beyond_parity_fails_closed ... ok
+test embedded_frame_does_not_block_repair ... ok
+test compaction_still_repairs ... ok
+test equal_payloads_do_not_hide_each_other ... ok
+test every_blob_loss_is_read_through_parity_baseline ... ok
+test every_blob_loss_is_read_through_parity_secure ... ok
+test verify_counts_a_live_member_lost_whole ... ok
+test every_blob_loss_is_read_through_parity_fast ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.07s
+

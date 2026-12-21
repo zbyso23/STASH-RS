@@ -50,7 +50,7 @@ against the same clause (conforms / finding / not checked).
 | §18.2 / §13.1.1 | one validated generation pinned for the lifetime | snapshot (lease + reader pin) owned by the session | conforms (pin removed at unmount, tested) | conforms |
 | §18.2 | never modify blobs, manifests, indexes, generations, root | lease lock moved from the generation directory to `pins/` | conforms (fixed 2026-12-05; archive checksums equal before/after a mount, tested) | conforms |
 | §13.9 (R11-1) | an UNRECOVERABLE path fails distinct from not found | listed; `EIO` on lookup/read | conforms | **finding:** `ENOENT` (path absent from the tree) |
-| §7 | reads verified, repair from parity | library `read_range`; `EIO` on failure | conforms | conforms |
+| §7 | reads verified, repair from parity | library `read_range`; `EIO` on failure | conforms (fixed 2026-12-21: before, a read never used parity; `src/parity_read.rs`, tests/f1_parity_read.rs) | conforms |
 
 ## P7 — crash durability (SPEC §10.4.2, §17.6, SPEC_ADDON A7)
 

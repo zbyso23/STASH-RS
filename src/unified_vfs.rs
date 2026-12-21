@@ -116,6 +116,19 @@ impl UnifiedSnapshot {
             Self::Advanced(s) => s.live_locations(budget).map(Some),
         }
     }
+    /// What reads of this snapshot took from parity so far.
+    pub fn repairs(&self) -> crate::parity_read::RepairStats {
+        match self {
+            Self::Baseline(_) => Default::default(),
+            Self::Advanced(s) => s.repairs(),
+        }
+    }
+    pub(crate) fn repaired_group(&self, gid: u32) -> io::Result<bool> {
+        match self {
+            Self::Baseline(_) => Ok(false),
+            Self::Advanced(s) => s.repaired_group(gid),
+        }
+    }
     pub fn read_range(
         &mut self,
         path: &str,

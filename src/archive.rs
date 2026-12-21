@@ -371,6 +371,7 @@ impl Archive {
     pub fn verify(&self) -> io::Result<VerifyReport> {
         let mut rep = VerifyReport::default();
         let mut live = None;
+        let mut snap = None;
         match self.snapshot() {
             Err(e) => rep.open_error = Some(e.to_string()),
             Ok(mut s) => {
@@ -386,6 +387,8 @@ impl Archive {
                         Err(e) => rep.failed.push((o.path, e.to_string())),
                     }
                 }
+                rep.repairs = s.repairs();
+                snap = Some(s);
             }
         }
         let i = info(&self.dir)?;
@@ -417,9 +420,15 @@ impl Archive {
                         let missing = grp.members.iter().filter(|m| m.is_none()).count();
                         // SPEC_ADDON A7: an incomplete group no live extent refers to (never
                         // committed, e.g. a crash between DATA and PARITY frames, SPEC §17.6, or
-                        // dead) protects nothing; it is counted, not reported as damage
+                        // dead) protects nothing; it is counted, not reported as damage.
+                        // A live member lost whole leaves no trace among the survivors: the
+                        // group is also held when a live read above rebuilt a frame of it, or
+                        // when some live extent stayed unreadable and it lacks a data member.
                         let held_live = match &live {
                             None => true,
+                            Some(_) if missing == 0 => true,
+                            Some(_) if snap.as_ref().map_or(Ok(false), |s| s.repaired_group(grp.id))? => true,
+                            Some(_) if !rep.failed.is_empty() && grp.members[..grp.k].iter().any(Option::is_none) => true,
                             Some(t) => grp.members.iter().flatten().try_fold(false, |acc, m| -> io::Result<bool> {
                                 Ok(acc || hash_at.get(&(m.blob, m.offset)).map_or(Ok(false), |h| { let mut k = vec![m.blob]; k.extend_from_slice(h); t.contains(&k) })?)
                             })?,
@@ -531,6 +540,8 @@ pub struct VerifyReport {
     pub failed: Vec<(String, String)>,
     pub blobs: Vec<BlobReport>,
     pub groups: GroupCounts,
+    /// live extents read through parity (never written back, SPEC §7.3.1)
+    pub repairs: crate::parity_read::RepairStats,
     pub open_error: Option<String>,
     pub scan_error: Option<String>,
 }
