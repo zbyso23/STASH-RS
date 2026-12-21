@@ -227,7 +227,7 @@ pub(crate) fn create_profile_snapshot_impl(
     parity: Option<ProfileParity>,
     max_records: usize,
 ) -> io::Result<()> {
-    create_profile_snapshot_mode(dir,profile,dek,quanta,objects,budget,packed,layout,parity,max_records,None)
+    create_profile_snapshot_mode(dir,profile,dek,quanta,objects,budget,packed,layout,parity,max_records,None,&mut |_|Ok(()))
 }
 /// Options of an empty archive (Go `stash create`): every R11 geometry the
 /// profile writer can later append to.
@@ -238,7 +238,12 @@ pub struct EmptyArchive { pub max_frame_quanta:u32, pub fixed:bool, pub blob_cou
 /// VARIABLE parity and configurations where blob-loss-tolerant placement is
 /// impossible; `blob_loss_tolerant` reports the latter (§7.4 MUST report).
 pub fn create_profile_empty(dir:&Path,profile:Profile,dek:&[u8;32],o:EmptyArchive,budget:usize)->io::Result<()>{
-    create_profile_snapshot_mode(dir,profile,dek,o.max_frame_quanta,&mut [],budget,false,ProfileLayout{blob_count:o.blob_count,linked_manifest:false},o.parity,65536,Some(u8::from(o.fixed)))
+    create_profile_empty_with(dir,profile,dek,o,budget,&mut |_|Ok(()))
+}
+/// `before_root` runs when generation 0 is complete and durable, before the
+/// archive becomes current (§2.1.2.1: the anchor is created here).
+pub(crate) fn create_profile_empty_with(dir:&Path,profile:Profile,dek:&[u8;32],o:EmptyArchive,budget:usize,before_root:&mut dyn FnMut(&Root)->io::Result<()>)->io::Result<()>{
+    create_profile_snapshot_mode(dir,profile,dek,o.max_frame_quanta,&mut [],budget,false,ProfileLayout{blob_count:o.blob_count,linked_manifest:false},o.parity,65536,Some(u8::from(o.fixed)),before_root)
 }
 /// §7.4: false when no placement can keep every group within group_m members per blob.
 pub fn blob_loss_tolerant(blob_count:u8,parity:ProfileParity)->bool{
@@ -257,6 +262,7 @@ fn create_profile_snapshot_mode(
     parity: Option<ProfileParity>,
     max_records: usize,
     mode: Option<u8>,
+    before_root: &mut dyn FnMut(&Root)->io::Result<()>,
 ) -> io::Result<()> {
     let max = (quanta as usize).checked_mul(4096).ok_or_else(bad)?;
     if !(2..=16384).contains(&quanta) || max > budget || objects.len() > 65535 || layout.blob_count==0 {
@@ -530,6 +536,7 @@ fn create_profile_snapshot_mode(
         sync(&g.join(d))?;
     }
     sync(&g)?;
+    before_root(&Root { generation_id: 0, archive_id: id })?;
     durable(
         &dir.join("root.tmp"),
         &Root {
@@ -790,14 +797,19 @@ impl ProfileSnapshot {
         let _gate=crate::leases::snapshot_gate(dir)?;
         Self::open_current(dir,profile,dek,budget,max_records,true)
     }
-    /// Anchored read-only snapshot. Refuses unanchored tails until recovery is implemented.
+    /// Anchored read-only snapshot: the anchored generation and manifest prefix;
+    /// bytes beyond the prefix are not applied (§10.4.1).
     pub fn open_anchored(dir:&Path,provider:&dyn crate::hardened::GenerationAnchor,id:&[u8;32],profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
         let _gate=crate::leases::snapshot_gate(dir)?;
-        if max_records==0||max_records>1000000||crate::hardened::verify_under_gate(dir,provider,id)?!=crate::hardened::LocalState::Exact{return Err(bad())}
-        let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err!())?;
-        let mut snap=Self::open_generation(dir,root,profile,dek,budget,max_records)?;
+        let at=crate::hardened::resolve(dir,provider)?;
+        if max_records==0||at.root.archive_id!=*id||!at.root_current{return Err(bad())}
+        let mut snap=Self::open_prefix(dir,&at,profile,dek,budget,max_records)?;
         for o in snap.list(){snap.read_range(&o.path,0,o.length,io::sink())?;}
         Ok(snap)
+    }
+    /// The state the anchor names. The caller holds the snapshot gate since `resolve`.
+    pub(crate) fn open_prefix(dir:&Path,at:&crate::hardened::Resolved,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
+        Self::open_with(dir,at.root.clone(),profile,dek,budget,max_records,true,Some(at.manifest_length))
     }
     // Caller holds the shared open gate or the exclusive mutation lock.
     // Strict: damage is an error even where parity could stand in.
@@ -814,13 +826,13 @@ impl ProfileSnapshot {
             _=>return Err(bad()),
         }
         let root = Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err!())?;
-        Self::open_with(dir,root,profile,dek,budget,max_records,tolerant)
+        Self::open_with(dir,root,profile,dek,budget,max_records,tolerant,None)
     }
     // Private explicit-generation reader: staging never changes root.current.
     fn open_generation(dir:&Path,root:Root,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
-        Self::open_with(dir,root,profile,dek,budget,max_records,false)
+        Self::open_with(dir,root,profile,dek,budget,max_records,false,None)
     }
-    fn open_with(dir:&Path,root:Root,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,tolerant:bool)->io::Result<Self>{
+    fn open_with(dir:&Path,root:Root,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,tolerant:bool,limit:Option<u64>)->io::Result<Self>{
         let g = dir.join(format!("generation-{:016X}", root.generation_id));
         let lease=crate::leases::GenerationLease::try_shared(&g)?;
         let h = if tolerant {
@@ -845,7 +857,7 @@ impl ProfileSnapshot {
         }
         let mut chain = ManifestChain::new(&root.archive_id, root.generation_id, "manifest.jsonl")
             .map_err(err!())?;
-        let replay = profile_json::replay_profile_graph(&g,&h,&mut chain,&keys,budget,max_records).map_err(err!())?;
+        let replay = profile_json::replay_profile_prefix(&g,&h,&mut chain,&keys,budget,max_records,limit).map_err(err!())?;
         let objects=replay.objects;
         let metadata_used=replay.metadata_used;
         let mut blobs=Vec::new();let mut indices=Vec::new();let mut count=0usize;

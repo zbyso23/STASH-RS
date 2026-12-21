@@ -2,10 +2,11 @@
 //! codecs come from wire fields, BASELINE uses the same writer (with every
 //! allocator kind of §2.1.3), reads use `UnifiedSnapshot::open_detected`.
 //!
-//! Scope: STANDARD policy. A HARDENED archive (`policy.hardened`) is refused
-//! with `ErrorKind::Unsupported` before any read or write (no silent downgrade,
-//! §15A.2); HARDENED support is roadmap milestone S2.6.
+//! A HARDENED archive is opened only with its Generation Anchor, never silently
+//! as STANDARD (§15A.2). It can be created and read; writing is refused until
+//! commits advance the anchor (§10.4.1).
 use crate::{
+    hardened::{self, GenerationAnchor, Policy, PolicyError},
     core::BlobReader,
     profiles::{self, Codecs, EmptyArchive, Profile, ProfileParity},
     unified_vfs::UnifiedSnapshot,
@@ -15,6 +16,7 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 /// Resource settings for archive-scale operations (cooperative bounds, not RSS).
@@ -111,6 +113,9 @@ pub fn info(dir: &Path) -> io::Result<Info> {
     let mut rb = [0u8; 64];
     File::open(dir.join("root.current"))?.read_exact(&mut rb)?;
     let root = Root::decode(&rb).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid root.current"))?;
+    info_at(dir, root)
+}
+fn info_at(dir: &Path, root: Root) -> io::Result<Info> {
     let header = first_header(&gen_dir(dir, root.generation_id))?;
     if header.archive_id != root.archive_id || header.generation_id != root.generation_id {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "archive header does not match root.current"));
@@ -124,7 +129,17 @@ pub fn info(dir: &Path) -> io::Result<Info> {
     })
 }
 
-/// An open STANDARD archive. Every call reopens the current state (cooperative
+/// How to open an archive.
+#[derive(Clone, Default)]
+pub struct OpenOptions {
+    pub key: Option<[u8; 32]>,
+    pub limits: Limits,
+    /// the Generation Anchor of a HARDENED archive (§2.1.2)
+    pub anchor: Option<Arc<dyn GenerationAnchor>>,
+    pub policy: Policy,
+}
+
+/// An open archive (HARDENED: read-only so far). Every call reopens the current state (cooperative
 /// writer lock per mutation), like the Go CLI's one-command-per-process use.
 pub struct Archive {
     dir: PathBuf,
@@ -133,6 +148,10 @@ pub struct Archive {
     limits: Limits,
     /// opened without the key of an encrypted archive: health records only
     keyless: bool,
+    anchor: Option<Arc<dyn GenerationAnchor>>,
+    /// the anchored state last verified completely because `root.current` did
+    /// not name it
+    verified: Mutex<Option<crate::anchor::Anchor>>,
 }
 
 /// A path whose version an Emergency Pruning gave up (§13.9, R11-1): a lookup
@@ -155,6 +174,12 @@ impl Archive {
     /// Create an empty archive. Returns the archive and whether blob-loss-tolerant
     /// parity placement is possible (§7.4 requires reporting when it is not).
     pub fn create(dir: &Path, o: CreateOptions, key: Option<[u8; 32]>, limits: Limits) -> io::Result<(Self, bool)> {
+        Self::create_with(dir, o, key, limits, None)
+    }
+
+    /// `create`, HARDENED with an anchor (§2.1.2.1): generation 0 durable, the
+    /// policy marker, the anchor's first state, then `root.current`.
+    pub fn create_with(dir: &Path, o: CreateOptions, key: Option<[u8; 32]>, limits: Limits, anchor: Option<Arc<dyn GenerationAnchor>>) -> io::Result<(Self, bool)> {
         if o.codecs.encrypted != key.is_some() {
             return Err(invalid(if o.codecs.encrypted { "an encrypted archive needs a key" } else { "a key was given for an unencrypted archive" }));
         }
@@ -165,28 +190,102 @@ impl Archive {
         let tolerant = o.parity.is_none_or(|p| profiles::blob_loss_tolerant(o.blobs, p));
         let profile = Profile::of_codecs(o.codecs);
         let key = key.unwrap_or([0; 32]);
-        profiles::create_profile_empty(dir, profile, &key, EmptyArchive { max_frame_quanta: quanta, fixed: o.fixed, blob_count: o.blobs, parity: o.parity }, limits.budget)?;
-        Ok((Self { dir: dir.to_path_buf(), profile, key, limits, keyless: false }, tolerant))
+        profiles::create_profile_empty_with(dir, profile, &key, EmptyArchive { max_frame_quanta: quanta, fixed: o.fixed, blob_count: o.blobs, parity: o.parity }, limits.budget, &mut |root| {
+            if let Some(a) = &anchor {
+                hardened::write_policy(dir, &root.archive_id)?;
+                a.create(&hardened::capture(dir, root)?)?;
+            }
+            Ok(())
+        })?;
+        Ok((Self { dir: dir.to_path_buf(), profile, key, limits, keyless: false, anchor, verified: Mutex::new(None) }, tolerant))
     }
 
     /// Open an existing archive. The key is required exactly when the header
     /// says ENCRYPTED; it is checked against `key.check` by the first read.
+    /// A HARDENED archive needs `open_with` and its anchor.
     pub fn open(dir: &Path, key: Option<[u8; 32]>, limits: Limits) -> io::Result<Self> {
-        let i = info(dir)?;
-        if i.hardened {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "HARDENED archive: not supported by stash-rs yet (refusing instead of downgrading to STANDARD)"));
-        }
-        if i.header.encrypted() && key.is_none() {
-            return Err(invalid("the archive is encrypted: a key is needed (-key-file or STASH_KEY)"));
-        }
-        Ok(Self { dir: dir.to_path_buf(), profile: i.profile(), key: key.unwrap_or([0; 32]), limits, keyless: false })
+        Self::open_with(dir, OpenOptions { key, limits, ..Default::default() })
+    }
+
+    /// Open under the expected security policy. With an anchor this is the
+    /// authoritative open (§11.8); every later read checks the anchor again.
+    pub fn open_with(dir: &Path, o: OpenOptions) -> io::Result<Self> {
+        Self::open_impl(dir, o, false)
     }
 
     /// Open an encrypted archive without its key, for its health records only
     /// (sealed lines then read as "sealed"; Go `stash health` without a key).
     pub fn open_keyless_for_health(dir: &Path) -> io::Result<Self> {
-        let i = info(dir)?;
-        Ok(Self { dir: dir.to_path_buf(), profile: i.profile(), key: [0; 32], limits: Limits::default(), keyless: i.header.encrypted() })
+        Self::open_keyless_for_health_with(dir, OpenOptions::default())
+    }
+    pub fn open_keyless_for_health_with(dir: &Path, o: OpenOptions) -> io::Result<Self> {
+        Self::open_impl(dir, OpenOptions { key: None, ..o }, true)
+    }
+
+    fn open_impl(dir: &Path, o: OpenOptions, health_only: bool) -> io::Result<Self> {
+        hardened::check_policy(dir, o.anchor.as_deref(), o.policy)?;
+        let i = match &o.anchor {
+            Some(a) => {
+                let at = hardened::resolve(dir, a.as_ref())?;
+                info_at(dir, at.root).map_err(|e| hardened::rollback(format!("anchored generation {}: {e}", at.anchored.generation_id)))?
+            }
+            None => info(dir)?,
+        };
+        let keyless = i.header.encrypted() && o.key.is_none();
+        if keyless && !health_only {
+            return Err(invalid("the archive is encrypted: a key is needed (-key-file or STASH_KEY)"));
+        }
+        let ar = Self { dir: dir.to_path_buf(), profile: i.profile(), key: o.key.unwrap_or([0; 32]), limits: o.limits, keyless, anchor: o.anchor, verified: Mutex::new(None) };
+        ar.info()?; // a generation the root does not name is verified now
+        Ok(ar)
+    }
+
+    /// The anchored state. When `root.current` does not name it (a crash before
+    /// the root was written, §2.1.2.1, §13.6.1), the generation is verified
+    /// completely first; the root itself is installed by a writer, not here.
+    /// The caller holds the snapshot gate.
+    fn resolve(&self, a: &dyn GenerationAnchor) -> io::Result<hardened::Resolved> {
+        let at = hardened::resolve(&self.dir, a)?;
+        if at.root_current || self.verified.lock().map_err(|_| invalid("poisoned"))?.as_ref() == Some(&at.anchored) {
+            return Ok(at);
+        }
+        let g = at.anchored.generation_id;
+        let bad = |m: String| hardened::rollback(format!("anchored generation {g} is missing or does not verify: {m}"));
+        if self.keyless {
+            return Err(invalid(&format!("root.current does not name the anchored generation {g}, and verifying it needs the key")));
+        }
+        let snap = self.open_prefix(&at).map_err(|e| bad(e.to_string()))?;
+        let rep = self.verify_snapshot(Ok(snap), info_at(&self.dir, at.root.clone()).map_err(|e| bad(e.to_string()))?)?;
+        if !rep.ok() {
+            return Err(bad(format!("verification found damage ({} failed paths, groups {:?})", rep.failed.len(), rep.groups)));
+        }
+        *self.verified.lock().map_err(|_| invalid("poisoned"))? = Some(at.anchored.clone());
+        Ok(at)
+    }
+    fn open_prefix(&self, at: &hardened::Resolved) -> io::Result<UnifiedSnapshot> {
+        Ok(UnifiedSnapshot::Advanced(profiles::ProfileSnapshot::open_prefix(&self.dir, at, self.profile, &self.key, self.limits.budget, self.limits.max_records)?))
+    }
+
+    /// Facts about the current generation: the anchored one under HARDENED.
+    fn info(&self) -> io::Result<Info> {
+        match &self.anchor {
+            Some(a) => {
+                let _gate = crate::leases::snapshot_gate(&self.dir)?;
+                info_at(&self.dir, self.resolve(a.as_ref())?.root)
+            }
+            None => {
+                hardened::check_policy(&self.dir, None, Policy::Auto)?;
+                info(&self.dir)
+            }
+        }
+    }
+
+    /// Every commit of a HARDENED archive needs an anchor advance (§10.4.1).
+    fn writable(&self) -> io::Result<()> {
+        if self.anchor.is_some() {
+            return Err(PolicyError::ReadOnly.into());
+        }
+        hardened::check_policy(&self.dir, None, Policy::Auto)
     }
 
     fn health_keys(&self, h: &Header) -> io::Result<Option<crate::health::HealthKeys>> {
@@ -197,14 +296,14 @@ impl Archive {
     /// health metadata this implementation does not know (§13.9: their parity
     /// protection is unknown).
     pub fn prune_records(&self) -> io::Result<(Vec<crate::health::PruneRecord>, Vec<String>)> {
-        let i = info(&self.dir)?;
+        let i = self.info()?;
         let k = self.health_keys(&i.header)?;
         crate::health::records(&self.dir, &i.archive_id, k.as_ref(), i.header.encrypted())
     }
 
     /// The detail lines of a record (needs the key when encrypted).
     pub fn prune_details(&self, rec: &crate::health::PruneRecord, f: impl FnMut(crate::health::PruneDetail) -> io::Result<()>) -> io::Result<()> {
-        let i = info(&self.dir)?;
+        let i = self.info()?;
         let k = self.health_keys(&i.header)?;
         if i.header.encrypted() && k.is_none() {
             return Ok(());
@@ -214,7 +313,7 @@ impl Archive {
 
     /// The UNRECOVERABLE marker standing for `path` while it has no live version.
     pub fn lookup_unrecoverable(&self, path: &str) -> io::Result<Option<Unrecoverable>> {
-        let i = info(&self.dir)?;
+        let i = self.info()?;
         let k = self.health_keys(&i.header)?;
         let m = crate::health::Markers::open(&self.dir, i.generation, false)?;
         if !m.has_index() {
@@ -228,14 +327,14 @@ impl Archive {
 
     /// Number of standing UNRECOVERABLE markers (shadowed ones included).
     pub fn unrecoverable_count(&self) -> io::Result<u64> {
-        let i = info(&self.dir)?;
+        let i = self.info()?;
         Ok(crate::health::Markers::open(&self.dir, i.generation, false)?.count())
     }
 
     /// Paths whose version a committed prune gave up and that were neither
     /// written nor deleted since (Go `Unrecoverable`).
     pub fn unrecoverable(&self, mut f: impl FnMut(Unrecoverable) -> bool) -> io::Result<()> {
-        let i = info(&self.dir)?;
+        let i = self.info()?;
         let k = self.health_keys(&i.header)?;
         let m = crate::health::Markers::open(&self.dir, i.generation, false)?;
         if m.count() == 0 {
@@ -272,28 +371,35 @@ impl Archive {
 
     /// A read-only snapshot of the current generation.
     pub fn snapshot(&self) -> io::Result<UnifiedSnapshot> {
+        if let Some(a) = &self.anchor {
+            let _gate = crate::leases::snapshot_gate(&self.dir)?;
+            return self.open_prefix(&self.resolve(a.as_ref())?);
+        }
         UnifiedSnapshot::open_detected(&self.dir, &self.key, self.limits.budget, self.limits.max_records)
     }
 
     /// Store one object of exactly `length` bytes; returns its `file_ver`.
     /// Store one object of exactly `length` bytes; returns its `file_ver`.
     pub fn put(&self, path: &str, length: u64, reader: &mut dyn Read) -> io::Result<u64> {
+        self.writable()?;
         profiles::append_profile_transaction(&self.dir, self.profile, &self.key, path, length, reader, self.limits.budget, self.limits.max_records, self.limits.batch)
     }
 
     /// Store one object from a stream of unknown length (Go `PutReader`).
     pub fn put_stream(&self, path: &str, reader: &mut dyn Read) -> io::Result<u64> {
+        self.writable()?;
         profiles::append_profile_stream(&self.dir, self.profile, &self.key, path, reader, self.limits.budget, self.limits.max_records, self.limits.batch)
     }
 
     /// A writer session for many operations with one cold start (Go `OpenWriter`).
     /// The open settles prepared health records by the root.
     pub fn writer(&self) -> io::Result<ArchiveWriter> {
+        self.writable()?;
         if self.keyless {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
         }
         let w = profiles::ProfileWriter::open(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, self.limits.batch)?;
-        let i = info(&self.dir)?;
+        let i = self.info()?;
         crate::health::settle(&self.dir, i.generation)?;
         let markers = crate::health::Markers::open(&self.dir, i.generation, true)?;
         let hk = self.health_keys(&i.header)?;
@@ -301,6 +407,7 @@ impl Archive {
     }
 
     pub fn delete(&self, path: &str) -> io::Result<()> {
+        self.writable()?;
         profiles::delete_profile(&self.dir, self.profile, &self.key, path, self.limits.budget, self.limits.max_records)
     }
 
@@ -314,10 +421,11 @@ impl Archive {
     /// Compaction, optionally an Emergency Pruning (§13.9) that gives up the
     /// committed data that can be neither found nor rebuilt.
     pub fn compact_with(&self, keep_old: bool, prune: Option<&profiles::PruneAuth>) -> io::Result<(crate::sweep::StagedGeneration, Option<crate::health::PruneReport>, Vec<u64>)> {
+        self.writable()?;
         if self.keyless {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
         }
-        crate::health::settle(&self.dir, info(&self.dir)?.generation)?;
+        crate::health::settle(&self.dir, self.info()?.generation)?;
         let (staged, report) = profiles::compact_profile_prune(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, prune)?;
         let removed = if keep_old { vec![] } else { self.gc()? };
         Ok((staged, report, removed))
@@ -327,10 +435,11 @@ impl Archive {
     /// gate, `during` may write; writes after the Mark are merged at the
     /// freeze. Returns the staged generation and the number of delta paths.
     pub fn compact_online(&self, keep_old: bool, during: impl FnMut() -> io::Result<()>) -> io::Result<(crate::sweep::StagedGeneration, usize, Vec<u64>)> {
+        self.writable()?;
         if self.keyless {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
         }
-        crate::health::settle(&self.dir, info(&self.dir)?.generation)?;
+        crate::health::settle(&self.dir, self.info()?.generation)?;
         let r = profiles::compact_profile_online(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, during)?;
         crate::health::settle(&self.dir, r.staged.generation_id)?;
         let removed = if keep_old { vec![] } else { self.gc()? };
@@ -340,12 +449,14 @@ impl Archive {
     /// Conservative re-initialization of missing or corrupt Allocator State
     /// files (SPEC §2.1.3.4); returns the log lines (empty: nothing to do).
     pub fn reinit_allocators(&self) -> io::Result<Vec<String>> {
+        self.writable()?;
         profiles::reinit_allocators(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records)
     }
 
     /// Remove every older generation that GC may collect; returns removed ids.
     pub fn gc(&self) -> io::Result<Vec<u64>> {
-        let cur = info(&self.dir)?.generation;
+        self.writable()?;
+        let cur = self.info()?.generation;
         let mut removed = crate::sweep::collect_retired(&self.dir)?;
         for g in generations(&self.dir)? {
             let out = if g < cur {
@@ -369,10 +480,22 @@ impl Archive {
 
     /// Read every live object and raw-scan every blob of the current generation.
     pub fn verify(&self) -> io::Result<VerifyReport> {
+        // a policy violation is an error, not damage of the archive
+        let (snap, i) = match &self.anchor {
+            Some(a) => {
+                let _gate = crate::leases::snapshot_gate(&self.dir)?;
+                let at = self.resolve(a.as_ref())?;
+                (self.open_prefix(&at), info_at(&self.dir, at.root)?)
+            }
+            None => (self.snapshot(), self.info()?),
+        };
+        self.verify_snapshot(snap, i)
+    }
+    fn verify_snapshot(&self, snapshot: io::Result<UnifiedSnapshot>, i: Info) -> io::Result<VerifyReport> {
         let mut rep = VerifyReport::default();
         let mut live = None;
         let mut snap = None;
-        match self.snapshot() {
+        match snapshot {
             Err(e) => rep.open_error = Some(e.to_string()),
             Ok(mut s) => {
                 live = s.live_locations(self.limits.budget)?;
@@ -391,7 +514,6 @@ impl Archive {
                 snap = Some(s);
             }
         }
-        let i = info(&self.dir)?;
         let g = gen_dir(&self.dir, i.generation);
         let keys = i.header.encrypted().then(|| crate::crypto::derive_keys(&self.key, &i.archive_id));
         let mut readers = vec![];

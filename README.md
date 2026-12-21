@@ -38,7 +38,7 @@ The implementation prioritizes explicit resource limits, predictable I/O, minima
 | 🖥️ CLI | Go-compatible command names, key files, environment variable, flags and exit codes |
 | 🦀 Library | Unified Rust API via `stash_rs::archive::Archive` |
 
-HARDENED archives are not supported yet. See [Project status](#-project-status).
+HARDENED archives can be created and read, not written yet. See [Project status](#-project-status).
 
 ## 🎛️ Archive profiles
 
@@ -52,7 +52,7 @@ HARDENED archives are not supported yet. See [Project status](#-project-status).
 
 The profiles are presets, not a restriction on custom hash, compression and encryption combinations. Archives are interchangeable with the Go implementation for all STANDARD profiles and custom combinations. See the [roadmap and interoperability evidence](docs/ROADMAP_S2.md).
 
-**STANDARD and HARDENED are security modes, distinct from the BASELINE, FAST and SECURE profiles.** HARDENED archives are currently refused by the unified API/CLI; experimental anchor components do not constitute full HARDENED support.
+**STANDARD and HARDENED are security modes, distinct from the BASELINE, FAST and SECURE profiles.** HARDENED protects against rollback with an external generation anchor; see [Project status](#-project-status) for what is supported.
 
 ## 🧱 Architecture
 
@@ -318,7 +318,7 @@ No universal performance advantage is claimed. Run the benchmarks on your own ha
 **STANDARD archives are implemented end to end; HARDENED is next.**
 
 - Done: writing, reading, recovery, compaction, garbage collection, Emergency Pruning, the FUSE mount and crash tests for STANDARD archives, checked against the Go implementation.
-- HARDENED archives are refused by the CLI and the API.
+- HARDENED: `-anchor DIR` creates an archive and reads it (`get`, `ls`, `export`, `verify`, `mount`, …), also one written by Go. Writing is refused until commits advance the anchor. The anchor directory must lie on storage that cannot be rolled back together with the archive.
 - Open work is listed in [TODO.md](TODO.md), test coverage of the specification in [SPEC §17 coverage](docs/SPEC17_COVERAGE.md).
 - Cross-platform validation and an independent production security audit are not established by this README.
 

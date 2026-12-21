@@ -99,6 +99,8 @@ pub struct RecoverOptions {
     pub key: Option<[u8; 32]>,
     pub generation: Option<u64>,
     pub no_manifest: bool,
+    /// generation the Generation Anchor names (a HARDENED archive)
+    pub anchored: Option<u64>,
     /// directory for scratch files (rebuilt frames); default: system temp
     pub work_dir: Option<PathBuf>,
 }
@@ -106,7 +108,8 @@ pub struct RecoverOptions {
 /// Raw-recovery state (P3: in kvtab tables and a scratch spool, bounded memory).
 pub struct Recovery {
     pub generation: u64,
-    /// the generation is the one `root.current` names
+    /// the generation is the one `root.current` names; of a HARDENED archive, the
+    /// one its anchor names (§11.8: anything else is non-authoritative)
     pub authoritative: bool,
     pub keyless: bool,
     pub header: Header,
@@ -248,10 +251,14 @@ fn read_frame(f: &mut File, offset: u64, h: &Header) -> io::Result<Vec<u8>> {
 pub fn recover(dir: &Path, o: &RecoverOptions, limits: Limits) -> io::Result<Recovery> {
     // generation: explicit, else root.current, else the newest on disk
     let root = archive::info(dir).ok();
-    let (generation, authoritative) = match (o.generation, &root) {
+    let (generation, authoritative) = match (o.generation.or(o.anchored), &root) {
         (Some(g), r) => (g, r.as_ref().is_some_and(|r| r.generation == g)),
         (None, Some(r)) => (r.generation, true),
         (None, None) => (*archive::generations(dir)?.last().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no generation directory"))?, false),
+    };
+    let authoritative = match o.anchored {
+        Some(a) => a == generation,
+        None => authoritative && !crate::hardened::is_hardened(dir)?,
     };
     let gen_dir = archive::gen_dir(dir, generation);
     let budget = limits.budget.max(64 << 20);

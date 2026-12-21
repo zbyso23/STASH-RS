@@ -2,12 +2,12 @@
 //! (cmd/stash/main.go) for the commands implemented so far. Same key file
 //! format, `STASH_KEY`, flag syntax (Go `flag`: `-name value`, `-name=value`,
 //! flags before arguments) and exit codes: 0 ok, 1 error, 2 usage, 3 damage.
-use stash_rs::{
-    archive::{self, Archive, CreateOptions, Limits},
+use stash_rs::{hardened::{self, FileAnchor, GenerationAnchor, Policy}, 
+    archive::{self, Archive, CreateOptions, Limits, OpenOptions},
     rescue::{self, RecoverOptions},
     profiles::{Codecs, Profile, ProfileParity, PruneAuth},
 };
-use std::{
+use std::{sync::Arc, 
     collections::BTreeMap,
     fs,
     io::{self, Read, Write},
@@ -39,7 +39,8 @@ const RECOVER_FLAGS: &[(&str, bool, &str)] = &[
 const COMMON: &[(&str, bool, &str)] = &[
     ("key-file", false, "archive key file (or $STASH_KEY, 64 hex digits)"),
     ("memory-mib", false, "working budget for archive-scale operations in MiB (default 256)"),
-    ("policy", false, "expected security policy: standard (hardened is not supported yet)"),
+    ("anchor", false, "directory of the file Generation Anchor (HARDENED)"),
+    ("policy", false, "expected security policy: standard or hardened (or $STASH_POLICY); with -anchor hardened is implied"),
 ];
 
 fn commands() -> Vec<Cmd> {
@@ -219,13 +220,7 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     };
     let result = parse(c, &args[1..]).and_then(|(f, rest)| {
-        if let Some(p) = f.get("policy").map(str::to_string).or_else(|| std::env::var("STASH_POLICY").ok().filter(|s| !s.is_empty())) {
-            match p.to_ascii_lowercase().as_str() {
-                "standard" => {}
-                "hardened" => return fail("policy hardened: HARDENED is not supported by stash-rs yet"),
-                _ => return fail(format!("invalid: policy {p:?} (standard or hardened)")),
-            }
-        }
+        policy(&f)?; // a misspelt policy never runs a command
         (c.run)(&f, &rest)
     });
     match result {
@@ -257,6 +252,9 @@ fn warn_sealed(sealed: &[u8]) {
 
 /// Hints an operator can act on (Go `explain`).
 fn explain(m: String) -> String {
+    if m.starts_with("generation anchor policy mismatch") {
+        return format!("{m} (pass -anchor for a HARDENED archive, none for a STANDARD one)");
+    }
     const BLOCKED: &str = "; the generation is GC-blocked (§13.8)";
     if m.ends_with(BLOCKED) {
         if let Some(n) = m.split(": ").nth(1).and_then(|t| t.split(' ').next()).and_then(|n| n.parse::<u64>().ok()) {
@@ -290,6 +288,27 @@ fn read_key(f: &Flags) -> Result<Option<[u8; 32]>, Failure> {
     Ok(Some(k))
 }
 
+/// The expected policy comes from the command line or the environment, never
+/// from the archive's storage (SPEC §15A.2).
+fn policy(f: &Flags) -> Result<Policy, Failure> {
+    let p = f.get("policy").map(str::to_string).or_else(|| std::env::var("STASH_POLICY").ok()).unwrap_or_default();
+    match p.to_ascii_lowercase().as_str() {
+        "" => Ok(Policy::Auto),
+        "standard" => Ok(Policy::Standard),
+        "hardened" => Ok(Policy::Hardened),
+        _ => fail(format!("invalid: policy {p:?} (standard or hardened)")),
+    }
+}
+fn anchor(f: &Flags) -> Result<Option<Arc<dyn GenerationAnchor>>, Failure> {
+    match f.get("anchor").filter(|d| !d.is_empty()) {
+        None => Ok(None),
+        Some(d) => Ok(Some(Arc::new(FileAnchor::open(Path::new(d)).map_err(|e| Failure::Error(e.to_string()))?))),
+    }
+}
+fn options(f: &Flags) -> Result<OpenOptions, Failure> {
+    Ok(OpenOptions { key: read_key(f)?, limits: limits(f)?, anchor: anchor(f)?, policy: policy(f)? })
+}
+
 fn limits(f: &Flags) -> Result<Limits, Failure> {
     let mut l = Limits::default();
     if let Some(m) = f.get("memory-mib") {
@@ -303,7 +322,7 @@ fn limits(f: &Flags) -> Result<Limits, Failure> {
 }
 
 fn open(f: &Flags, dir: &str) -> Result<Archive, Failure> {
-    Ok(Archive::open(Path::new(dir), read_key(f)?, limits(f)?)?)
+    Ok(Archive::open_with(Path::new(dir), options(f)?)?)
 }
 
 fn size(n: u64) -> String {
@@ -402,7 +421,13 @@ fn cmd_create(f: &Flags, a: &[String]) -> Result<(), Failure> {
         Some(s) => parse_size(s)?,
         None => 4 << 20,
     };
-    let (_, tolerant) = Archive::create(Path::new(&a[0]), CreateOptions { codecs: c, fixed, blobs, max_frame_size, parity }, key, limits(f)?)
+    let anchor = anchor(f)?;
+    match (policy(f)?, &anchor) {
+        (Policy::Hardened, None) => return fail("policy HARDENED needs a generation anchor (-anchor)"),
+        (Policy::Standard, Some(_)) => return fail("an anchor was given with policy STANDARD"),
+        _ => {}
+    }
+    let (_, tolerant) = Archive::create_with(Path::new(&a[0]), CreateOptions { codecs: c, fixed, blobs, max_frame_size, parity }, key, limits(f)?, anchor)
         .map_err(|e| Failure::Error(e.to_string()))?;
     if !tolerant {
         let p = parity.unwrap();
@@ -821,11 +846,11 @@ fn rfc3339_seconds(t: &str) -> String {
 }
 
 fn cmd_health(f: &Flags, a: &[String]) -> Result<(), Failure> {
-    let key = read_key(f)?;
-    let ar = if key.is_none() && stash_rs::archive::info(Path::new(&a[0]))?.header.encrypted() {
-        Archive::open_keyless_for_health(Path::new(&a[0]))?
+    let o = options(f)?;
+    let ar = if o.key.is_none() && stash_rs::archive::info(Path::new(&a[0]))?.header.encrypted() {
+        Archive::open_keyless_for_health_with(Path::new(&a[0]), o)?
     } else {
-        Archive::open(Path::new(&a[0]), key, limits(f)?)?
+        Archive::open_with(Path::new(&a[0]), o)?
     };
     let (recs, foreign) = ar.prune_records()?;
     let mut w = io::BufWriter::new(io::stdout().lock());
@@ -905,7 +930,11 @@ fn scan(f: &Flags, dir: &str) -> Result<rescue::Recovery, Failure> {
         Some(g) => Some(if let Some(h) = g.strip_prefix("0x").or_else(|| g.strip_prefix("0X")) { u64::from_str_radix(h, 16) } else { g.parse() }
             .map_err(|_| Failure::Error(format!("invalid: generation {g:?}")))?),
     };
-    let o = RecoverOptions { key: read_key(f)?, generation, no_manifest: f.bool("no-manifest"), work_dir: f.get("work-dir").map(PathBuf::from) };
+    let anchored = match anchor(f)? {
+        Some(p) => Some(hardened::anchored_generation(Path::new(dir), p.as_ref())?),
+        None => None,
+    };
+    let o = RecoverOptions { key: read_key(f)?, anchored, generation, no_manifest: f.bool("no-manifest"), work_dir: f.get("work-dir").map(PathBuf::from) };
     Ok(rescue::recover(Path::new(dir), &o, limits(f)?)?)
 }
 
@@ -936,7 +965,8 @@ fn tab_block(out: &mut dyn Write, rows: &[Vec<String>]) -> io::Result<()> {
 fn cmd_recover(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let rc = scan(f, &a[0])?;
     let mut w = io::stdout().lock();
-    let auth = if rc.authoritative { "root.current" } else { "newest on disk (root.current unusable)" };
+    let hard = hardened::is_hardened(Path::new(&a[0]))?;
+    let auth = if rc.authoritative && hard { "generation anchor" } else if hard && f.get("anchor").is_some() { "NOT the anchored generation" } else if hard { "HARDENED archive, not checked against the generation anchor (pass -anchor)" } else if rc.authoritative { "root.current" } else { "newest on disk (root.current unusable)" };
     writeln!(w, "generation {} ({auth})", rc.generation)?;
     if rc.keyless {
         writeln!(w, "manifest   not read: encrypted archive scanned without the key (structure only)")?;
@@ -1009,6 +1039,9 @@ fn cmd_recover(f: &Flags, a: &[String]) -> Result<(), Failure> {
 fn cmd_salvage(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let rc = scan(f, &a[0])?;
     let res = rc.salvage_default(Path::new(&a[1]), limits(f)?)?;
+    if hardened::is_hardened(Path::new(&a[0]))? {
+        eprintln!("warning: {} is a STANDARD archive: it has no generation anchor", a[1]);
+    }
     println!("salvaged {} versions, {}, into {}", res.written, size(res.bytes), a[1]);
     for (p, e) in &res.failed {
         println!("FAILED {p}: {e}");

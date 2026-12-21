@@ -35,11 +35,13 @@ struct Graph<'a> {
     deferred: Option<Error>,
 }
 impl<'a> Graph<'a> {
-    fn open(generation: &'a Path, header: &'a Header, keys: &'a Keys, root_chain: &'a mut ManifestChain, budget: usize, max: usize) -> Result<Self> {
+    fn open(generation: &'a Path, header: &'a Header, keys: &'a Keys, root_chain: &'a mut ManifestChain, budget: usize, max: usize, limit: Option<u64>) -> Result<Self> {
         // P3: no fixed record ceiling; replay state lives in kvtab (bounded memory)
         if max==0 { return Err(Error::Overflow); }
         let mut s=Self { generation, header, keys, root_chain, cursors:BTreeMap::new(), ready:BTreeMap::new(), links:BTreeSet::new(), #[cfg(unix)] files:BTreeSet::new(), ready_bytes:0, used:0, budget, max, count:0, root_committed_bytes:0, last:0, deferred:None };
-        let (file,size)=s.open_file("manifest.jsonl")?;
+        let (file,mut size)=s.open_file("manifest.jsonl")?;
+        // HARDENED snapshot: only the anchored prefix exists (§10.4.1)
+        if let Some(l)=limit { if l>size { return Err(Error::Truncated); } size=l; }
         s.cursors.insert(0,Cursor { reader:BufReader::with_capacity(4096,file.take(size)), chain:None, last:0 });
         s.advance(0)?;
         Ok(s)
@@ -130,13 +132,17 @@ impl<'a> Graph<'a> {
 }
 
 pub(crate) fn replay_profile_graph(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize)->Result<ProfileReplay>{
-    replay_profile_graph_impl(generation,header,chain,keys,budget,max,false,|_,_,_,_,_,_,_|Ok(()))
+    replay_profile_graph_impl(generation,header,chain,keys,budget,max,false,None,|_,_,_,_,_,_,_|Ok(()))
+}
+/// Replay of `manifest.jsonl[0..limit]` (§10.4.1); the whole file without a limit.
+pub(crate) fn replay_profile_prefix(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize,limit:Option<u64>)->Result<ProfileReplay>{
+    replay_profile_graph_impl(generation,header,chain,keys,budget,max,false,limit,|_,_,_,_,_,_,_|Ok(()))
 }
 pub(crate) fn replay_profile_history(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize,verify:impl FnMut(&str,u64,u8,[u8;32],u64,u64,bool)->Result<()>)->Result<ProfileReplay>{
-    replay_profile_graph_impl(generation,header,chain,keys,budget,max,true,verify)
+    replay_profile_graph_impl(generation,header,chain,keys,budget,max,true,None,verify)
 }
-fn replay_profile_graph_impl(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize,all_extents:bool,mut verify:impl FnMut(&str,u64,u8,[u8;32],u64,u64,bool)->Result<()>)->Result<ProfileReplay>{
-    let mut source=Graph::open(generation,header,keys,chain,budget,max)?;
+fn replay_profile_graph_impl(generation:&Path,header:&Header,chain:&mut ManifestChain,keys:&Keys,budget:usize,max:usize,all_extents:bool,limit:Option<u64>,mut verify:impl FnMut(&str,u64,u8,[u8;32],u64,u64,bool)->Result<()>)->Result<ProfileReplay>{
+    let mut source=Graph::open(generation,header,keys,chain,budget,max,limit)?;
     let mut st=DiskStore::new(budget)?;
     let replay=replay_fields_with(&mut st,max,||source.next(),|path,v|{for l in &v.loc {if l.blob>=header.blob_count{return Err(Error::Invalid);}verify(path,v.ver,l.blob,l.hash,l.offset,l.len,v.loc.len()==1)?;}Ok(())},all_extents)?;
     Ok(ProfileReplay{applied_max:st.applied,objects:st.objects,metadata_used:source.used,root_committed_bytes:source.root_committed_bytes,last_seq:source.last,max_ver:replay.max_ver,records:source.count,extent_records:replay.extent_records,open:replay.open,open_linked:replay.open_linked})
@@ -181,7 +187,7 @@ pub(crate) fn manifest_labels(generation: &Path, header: &Header, keys: &Keys, b
     };
     let mut st = match DiskStore::new(budget) { Ok(s) => s, Err(e) => return fail(e, committed) };
     let r = (|| {
-        let mut source = Graph::open(generation, header, keys, &mut chain, budget, max)?;
+        let mut source = Graph::open(generation, header, keys, &mut chain, budget, max, None)?;
         replay_fields_with(
             &mut st,
             max,

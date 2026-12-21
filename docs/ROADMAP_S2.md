@@ -224,3 +224,12 @@ Working rule from 2026-12-05: SPEC.md is normative; what SPEC leaves open is fix
 - Evidence: tests/f3a_anchor.rs with vectors written by Go, and live interchange (`STASH_GO`): the state Go stores after put, rm and compact equals the one Rust computes; Go verifies and writes with an anchor Rust created, and refuses one that is ahead of the archive.
 - The Go CLI is now built from public Git repositories (`tools/interop/build-go-git.sh`); the vendor archive is not needed. CI compares with it.
 - Phase 1 against Go (`tools/interop/parity-read.sh`, 96 damaged archives from both writers): exit codes and contents of `get` are equal for every non-empty object. An empty object whose frame is lost beyond parity is served by Go and reported as lost by Rust. `verify` differs in counts (TODO.md), never in its result.
+
+### Phase 3b status (2026-12-22) — DONE: HARDENED creation and authoritative open
+- `Archive::create_with` / `create -anchor`: generation 0 durable, policy marker, the anchor's first state, then `root.current` (SPEC §2.1.2.1).
+- `Archive::open_with(OpenOptions { anchor, policy, .. })` / `-anchor`, `-policy`, `STASH_POLICY`: the checks of §11.8 (root digest, manifest prefix, older, newer, missing or damaged root). They run again for every snapshot, so an open archive follows the anchor and stops when it is unavailable. Errors carry `hardened::PolicyError`.
+- A reader applies only `manifest.jsonl[0..manifest_length]`; what follows is neither applied nor validated.
+- When the root does not name the anchored generation, that generation is verified completely (once per state and open archive) and read. The root is not installed by a reader (3d).
+- Writes, compaction, GC and allocator re-initialization are refused for HARDENED archives until 3c/3d.
+- Raw recovery calls a generation of a HARDENED archive authoritative only when `-anchor` names it (§11.8); Go labels it by `root.current`. `salvage` warns that its output is STANDARD.
+- Evidence: tests/f3b_hardened_open.rs, tests/f3b_cli.rs (with `STASH_GO`: archives created by either side, written by Go, read identically after put, rm, compact).

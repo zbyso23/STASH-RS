@@ -57,5 +57,5 @@ jobs:
         run: |
           export STASH_GO="$RUNNER_TEMP/go/stash"
           cargo build --offline --locked --release --features crypto-system,zstd-system --bin stash-rs
-          cargo test --offline --locked --release --features crypto-system,zstd-system --test f3a_anchor
+          cargo test --offline --locked --release --features crypto-system,zstd-system --test f3a_anchor --test f3b_cli
           tools/interop/parity-read.sh "$RUNNER_TEMP/parity-read"

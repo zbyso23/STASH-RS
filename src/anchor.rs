@@ -155,7 +155,7 @@ impl Anchor {
 
 /// A provider (§2.1.2). It must be safe for concurrent use and durable before
 /// it reports success, and it must reside outside the archive's rollback domain.
-pub trait GenerationAnchor {
+pub trait GenerationAnchor: Send + Sync {
     /// Store the first state of an archive; `Exists` when there is one.
     fn create(&self, initial: &Anchor) -> Result<()>;
     fn load(&self, archive_id: &[u8; 32]) -> Result<Anchor>;

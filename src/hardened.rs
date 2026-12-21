@@ -1,5 +1,5 @@
 //! HARDENED policy: the local marker and freshness checks against the
-//! Generation Anchor (`crate::anchor`). Not yet a HARDENED archive writer.
+//! Generation Anchor (`crate::anchor`). Reading only; no HARDENED writer yet.
 pub use crate::anchor::*;
 use crate::{core::{sha256,Sha256},wire::{crc32c,Root,Header},sweep};
 use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf}};
@@ -38,6 +38,173 @@ pub fn write_policy(dir: &Path, archive_id: &[u8; 32]) -> io::Result<()> {
     if done.is_err() { let _ = fs::remove_file(&tmp); }
     done?;
     sweep::sync(dir)
+}
+
+/// The security policy an opener expects, from configuration the archive's
+/// storage cannot change (§15A.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Policy {
+    /// Follow the local marker when no anchor is configured. This does not
+    /// protect against an adversary who controls the storage and deletes it.
+    #[default]
+    Auto,
+    Standard,
+    /// An anchor is required, whatever the storage says.
+    Hardened,
+}
+
+/// Why a HARDENED open or operation was refused (inside an `io::Error`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyError {
+    /// a security incident; nothing falls back
+    Rollback(String),
+    /// no anchor for a HARDENED archive, or one for a STANDARD archive
+    AnchorRequired(String),
+    Unavailable(String),
+    /// creation crashed before the anchor existed
+    Incomplete,
+    /// HARDENED archives cannot be written yet
+    ReadOnly,
+}
+impl std::fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rollback(m) => write!(f, "rollback or tampering detected against the generation anchor: {m}"),
+            Self::AnchorRequired(m) => write!(f, "generation anchor policy mismatch: {m}"),
+            Self::Unavailable(m) => f.write_str(m),
+            Self::Incomplete => f.write_str("incomplete archive: its creation was interrupted before the generation anchor existed"),
+            Self::ReadOnly => f.write_str("HARDENED archives are read-only in stash-rs for now"),
+        }
+    }
+}
+impl std::error::Error for PolicyError {}
+impl From<PolicyError> for io::Error {
+    fn from(e: PolicyError) -> Self {
+        let kind = match e {
+            PolicyError::Rollback(_) | PolicyError::Incomplete => io::ErrorKind::InvalidData,
+            PolicyError::AnchorRequired(_) => io::ErrorKind::PermissionDenied,
+            PolicyError::Unavailable(_) => io::ErrorKind::ConnectionRefused,
+            PolicyError::ReadOnly => io::ErrorKind::Unsupported,
+        };
+        io::Error::new(kind, e)
+    }
+}
+pub(crate) fn rollback(m: impl Into<String>) -> io::Error {
+    PolicyError::Rollback(m.into()).into()
+}
+
+/// `root.current`: its bytes and content, `None` when missing or not a root.
+fn local_root(dir: &Path) -> io::Result<Option<(Vec<u8>, Root)>> {
+    let mut b = Vec::new();
+    match File::open(dir.join("root.current")) {
+        Ok(f) => f.take(65).read_to_end(&mut b)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Root::decode(&b).ok().map(|r| (b, r)))
+}
+/// The archive_id from the root, else from the newest generation.
+fn archive_id(dir: &Path) -> io::Result<[u8; 32]> {
+    if let Some((_, r)) = local_root(dir)? {
+        return Ok(r.archive_id);
+    }
+    let mut newest = None;
+    for e in fs::read_dir(dir)? {
+        let name = e?.file_name();
+        let id = name.to_str().and_then(|n| n.strip_prefix("generation-")).filter(|h| h.len() == 16).and_then(|h| u64::from_str_radix(h, 16).ok());
+        newest = newest.max(id);
+    }
+    let id = newest.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no archive found"))?;
+    Ok(any_header(&dir.join(format!("generation-{id:016X}")))?.archive_id)
+}
+/// Every blob carries the same header (§2.2).
+fn any_header(g: &Path) -> io::Result<Header> {
+    for b in 0..=254u8 {
+        let mut hb = [0u8; 64];
+        if File::open(g.join(format!("frames/blob-{b:02X}.stash"))).and_then(|mut f| f.read_exact(&mut hb)).is_ok() {
+            if let Ok(h) = Header::decode(&hb) {
+                return Ok(h);
+            }
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::NotFound, "no blob with a readable archive header"))
+}
+
+/// "Never silently downgrade" and "no anti-rollback without an anchor"
+/// (§15A.2). A configured anchor is trusted configuration: it makes the opener
+/// expect HARDENED whatever the storage says.
+pub fn check_policy(dir: &Path, anchor: Option<&dyn GenerationAnchor>, policy: Policy) -> io::Result<()> {
+    let required = |m: &str| -> io::Result<()> { Err(PolicyError::AnchorRequired(m.into()).into()) };
+    match (policy, anchor) {
+        (Policy::Standard, Some(_)) => return required("an anchor was given with policy STANDARD"),
+        (Policy::Hardened, None) => return required("policy HARDENED needs the archive's generation anchor (SPEC §15A.2)"),
+        _ => {}
+    }
+    match (is_hardened(dir)?, anchor) {
+        (true, None) => required("the archive is HARDENED; open it with its generation anchor (leaving HARDENED is an explicit operator action)"),
+        (false, Some(a)) => {
+            let id = archive_id(dir).map_err(|e| rollback(format!("a generation anchor is configured but the policy marker is missing and the archive cannot be identified: {e}")))?;
+            match a.load(&id) {
+                Err(AnchorError::NotFound) => required("the archive is STANDARD; enroll it first"),
+                Err(e) => Err(PolicyError::Unavailable(e.to_string()).into()),
+                Ok(_) => Err(rollback(format!("the anchor holds state for this archive but the policy marker {POLICY_NAME} is missing: removed by tampering, an interrupted enrollment, or HARDENED was left (then open without the anchor)"))),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The state the anchor names, checked against the local storage.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub root: Root,
+    pub manifest_length: u64,
+    pub anchored: Anchor,
+    /// false: `root.current` is missing, damaged or older. The anchored generation
+    /// counts only after complete verification (§2.1.2.1, §13.6.1).
+    pub root_current: bool,
+}
+/// The generation the anchor names, without checking the local storage: raw
+/// recovery labels what it scans with it (§11.8).
+pub fn anchored_generation(dir: &Path, anchor: &dyn GenerationAnchor) -> io::Result<u64> {
+    Ok(anchor.load(&archive_id(dir)?)?.generation_id)
+}
+/// Steps 1-7 of the authoritative open (§11.8) except that verification.
+pub fn resolve(dir: &Path, anchor: &dyn GenerationAnchor) -> io::Result<Resolved> {
+    let id = archive_id(dir)?;
+    let local = local_root(dir)?;
+    let a = match anchor.load(&id) {
+        Ok(a) if a.archive_id == id => a,
+        Ok(_) => return Err(rollback("the anchor names another archive")),
+        Err(AnchorError::NotFound) if local.is_none() => return Err(PolicyError::Incomplete.into()),
+        Err(AnchorError::NotFound) => return Err(rollback("no anchor for a HARDENED archive (deleted, or the wrong provider)")),
+        Err(e) => return Err(PolicyError::Unavailable(e.to_string()).into()),
+    };
+    let root = Root { generation_id: a.generation_id, archive_id: id };
+    if sha256(&root.encode()) != a.root_digest {
+        return Err(rollback("the anchored root_digest is not that of the anchored generation"));
+    }
+    let root_current = match &local {
+        Some((_, l)) if l.generation_id > a.generation_id => {
+            return Err(rollback(format!("root.current names generation {}, the anchor {}; local storage may not advance trust (SPEC §13.6.1)", l.generation_id, a.generation_id)));
+        }
+        Some((b, l)) if l.generation_id == a.generation_id => {
+            if sha256(b) != a.root_digest {
+                return Err(rollback("root.current digest differs from the anchored root_digest"));
+            }
+            true
+        }
+        _ => false,
+    };
+    let man = generation(dir, &root).join("manifest.jsonl");
+    let size = fs::metadata(&man).map_err(|e| rollback(format!("manifest of the anchored generation {}: {e}", a.generation_id)))?.len();
+    if size < a.manifest_length {
+        return Err(rollback(format!("manifest is {size} bytes, the anchor covers {}", a.manifest_length)));
+    }
+    if prefix(&man, a.manifest_length).map_err(|e| rollback(format!("manifest: {e}")))? != a.manifest_digest {
+        return Err(rollback("manifest prefix digest differs from the anchor"));
+    }
+    Ok(Resolved { root, manifest_length: a.manifest_length, anchored: a, root_current })
 }
 fn generation(dir:&Path,root:&Root)->PathBuf{dir.join(format!("generation-{:016X}",root.generation_id))}
 fn header(g:&Path,root:&Root)->io::Result<Header>{let mut b=[0;64];File::open(g.join("frames/blob-00.stash"))?.read_exact(&mut b)?;let h=Header::decode(&b).map_err(sweep::err)?;if h.archive_id!=root.archive_id||h.generation_id!=root.generation_id{return Err(bad())}Ok(h)}
