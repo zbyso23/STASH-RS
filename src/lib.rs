@@ -57,3 +57,7 @@ mod regroup;
 pub mod mount;
 
 pub mod hardened;
+/// Compiles the Rust examples of the README.
+#[cfg(all(doctest,feature="crypto-system",feature="zstd-system"))]
+#[doc=include_str!("../README.md")]
+mod readme {}

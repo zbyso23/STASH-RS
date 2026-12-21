@@ -2,6 +2,7 @@
 
 **A native Rust implementation of STASH 2.0 — a resilient, transactional archive format built for integrity, recoverability and long-term storage.**
 
+[![CI](https://github.com/zbyso23/STASH-RS/actions/workflows/ci.yml/badge.svg)](https://github.com/zbyso23/STASH-RS/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/Rust-2021-CE422B?logo=rust&logoColor=white)
 ![Specification](https://img.shields.io/badge/STASH-R11-blue)
 ![Wire](https://img.shields.io/badge/wire-0x0006-blue)
@@ -30,14 +31,14 @@ The implementation prioritizes explicit resource limits, predictable I/O, minima
 | ⚡ Compression | STORE and Zstandard (ZSTD) |
 | 🔍 Integrity | CRC32C, SHA-256, BLAKE3, structural and payload validation |
 | 🔐 Encryption | AES-256-GCM, HMAC-SHA256, HKDF-SHA256 and durable identifier reservations |
-| 🛡️ Recovery | XOR and systematic Reed–Solomon parity, shard reconstruction and recovery discovery |
-| 🧭 Virtual filesystem | Logical snapshots, listing, metadata, directory navigation and range reads |
-| ♻️ Maintenance | Generation-based compaction, opaque frame relocation and garbage collection |
+| 🛡️ Recovery | XOR and systematic Reed–Solomon parity; damaged or lost frames are rebuilt while reading, by compaction, and by raw recovery without a manifest |
+| 🧭 Virtual filesystem | Logical snapshots, listing, metadata, directory navigation, range reads and a read-only FUSE mount |
+| ♻️ Maintenance | Online and repairing compaction, garbage collection, Emergency Pruning with health records |
 | 🧠 Resource management | Bounded working buffers and shared resource controls in supported APIs |
 | 🖥️ CLI | Go-compatible command names, key files, environment variable, flags and exit codes |
 | 🦀 Library | Unified Rust API via `stash_rs::archive::Archive` |
 
-Some advanced maintenance and recovery paths remain under development. See [Project status](#-project-status) and the project audits for exact coverage.
+HARDENED archives are not supported yet. See [Project status](#-project-status).
 
 ## 🎛️ Archive profiles
 
@@ -49,7 +50,7 @@ Some advanced maintenance and recovery paths remain under development. See [Proj
 | Default encryption | None | None | AES-256-GCM |
 | STANDARD archives | Supported | Supported | Supported |
 
-The profiles are presets, not a restriction on custom hash, compression and encryption combinations. The S2.4 implementation reports Go/Rust archive interchange for all STANDARD profiles and custom combinations. See [S2 roadmap and interoperability evidence](docs/ROADMAP_S2.md).
+The profiles are presets, not a restriction on custom hash, compression and encryption combinations. Archives are interchangeable with the Go implementation for all STANDARD profiles and custom combinations. See the [roadmap and interoperability evidence](docs/ROADMAP_S2.md).
 
 **STANDARD and HARDENED are security modes, distinct from the BASELINE, FAST and SECURE profiles.** HARDENED archives are currently refused by the unified API/CLI; experimental anchor components do not constitute full HARDENED support.
 
@@ -81,7 +82,7 @@ The profiles are presets, not a restriction on custom hash, compression and encr
 
 | Platform | Status |
 | --- | --- |
-| Linux x86-64 | Validated development target; Rust 1.100.1 used for historical regression runs |
+| Linux x86-64 | Validated development target; CI runs the full and scalar test suites with Rust 1.97.0 |
 | Linux ARM64 | Candidate for scalar builds; current full build and archive test matrix not confirmed |
 | macOS | Not yet verified |
 | Windows | Not yet verified; filesystem locking, durability and native-library integration require validation |
@@ -92,16 +93,17 @@ Linux is the recommended environment for building and testing. Scalar Rust code 
 
 ### Prerequisites
 
-- Rust and Cargo (Rust 1.100.1 is the documented tested toolchain, not a declared minimum supported version).
+- Rust and Cargo (CI uses Rust 1.97.0; no minimum supported version is declared).
 - A native linker / C development toolchain.
 - OpenSSL development libraries (`libcrypto`) and Zstandard development libraries (`libzstd`) for the full CLI.
+- `fuse3` (`fusermount3`) at run time for `stash-rs mount`.
 - Bash for the supplied test and benchmark scripts.
 
 On Debian / Ubuntu, install the native build dependencies:
 
 ```bash
 sudo apt update
-sudo apt install build-essential libssl-dev libzstd-dev
+sudo apt install build-essential libssl-dev libzstd-dev fuse3
 ```
 
 Run the following commands from the STASH-RS crate root (the directory containing `Cargo.toml`).
@@ -130,7 +132,7 @@ cargo build --release --no-default-features --lib
 
 | Configuration | Description |
 | --- | --- |
-| Default | Core archive implementation with optional CPU-detected SHA-NI acceleration enabled by default |
+| Default | Core archive implementation with CPU-detected SHA-NI acceleration (`hw-accel`) and the FUSE mount (`fuse`) |
 | `--no-default-features` | Scalar-only core |
 | `zstd-system` | System ZSTD backend |
 | `crypto-system` | System OpenSSL cryptographic backend |
@@ -138,7 +140,7 @@ cargo build --release --no-default-features --lib
 
 ### Offline builds
 
-Once the toolchain, required native libraries and any necessary Cargo inputs are available locally, add `--offline`:
+All crates are vendored in `vendor/`, so a build needs only the toolchain and the native libraries:
 
 ```bash
 cargo build --offline --release --features crypto-system,zstd-system --bin stash-rs
@@ -164,40 +166,62 @@ The `stash-rs` CLI mirrors the original Go reference interface, including key fi
 | --- | --- |
 | `keygen` | Generate an archive encryption key |
 | `create` | Create an archive |
-| `info` | Display archive information |
-| `put` | Store an object / new object version |
-| `get` | Retrieve an object |
-| `export` | Export archive contents |
-| `ls` | List objects |
-| `stat` | Inspect object metadata |
-| `rm` | Logically delete an object |
-| `verify` | Verify archive integrity |
-| `compact` | Compact the archive into a new generation |
-| `gc` | Collect eligible obsolete generations |
+| `info` | Display archive parameters (no key needed) |
+| `put` | Store files, directories or stdin (`-`) |
+| `get` | Write one object to stdout or a file |
+| `export` | Export every live object |
+| `ls` | List objects (`-pruned`: paths an emergency prune gave up) |
+| `stat` | Show object versions |
+| `rm` | Logically delete objects |
+| `verify` | Read and check everything |
+| `compact` | Copy live data into a new generation, repairing damage from parity |
+| `gc` | Remove unused old generations |
+| `health` | Show emergency prunes and UNRECOVERABLE data |
+| `mount` | Mount a read-only snapshot (FUSE) |
+| `reinit-alloc` | Re-initialize missing or corrupt allocator files |
+| `recover` | Raw recovery scan from the blob files, read-only |
+| `salvage` | Recover the current versions into a new archive |
+
+Exit codes: 0 ok, 1 error, 2 usage, 3 damage found.
+
+```bash
+stash-rs keygen archive.key
+stash-rs create -profile secure -key-file archive.key -blobs 3 -parity xor -k 2 photos.stash
+stash-rs put -key-file archive.key photos.stash ~/Photos
+stash-rs verify -key-file archive.key photos.stash
+```
+
+If a blob is damaged or lost, reads go through parity and `verify` reports the
+damage. `compact` makes the repair permanent.
 
 Consult the CLI help for the exact argument order, flags and key-file options before operating on an archive. Do not infer destructive command syntax from another archiver.
 
 ## 🦀 Use as a Rust library
 
-The unified entry point for application integration is:
+The entry point is `stash_rs::archive::Archive` (features `crypto-system,zstd-system`):
 
-```rust
-use stash_rs::archive::Archive;
-```
-
-For a minimal BASELINE example using the documented core API:
-
-```rust
-use stash_rs::{baseline::extract, core::create_snapshot};
+```rust,no_run
+use stash_rs::archive::{Archive, CreateOptions, Limits};
+use stash_rs::profiles::{Profile, ProfileParity};
 use std::path::Path;
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let dir = Path::new("demo.stash");
-    create_snapshot(dir, 1024, &[("hello.txt", b"Hello STASH!")]).unwrap();
+    let options = CreateOptions {
+        codecs: Profile::Fast.codecs(),
+        blobs: 3,
+        parity: Some(ProfileParity { scheme: 1, k: 2, m: 1 }), // XOR 2+1
+        ..Default::default()
+    };
+    let (archive, _loss_tolerant) = Archive::create(dir, options, None, Limits::default())?;
+
+    let data = b"Hello STASH!";
+    archive.put("hello.txt", data.len() as u64, &mut &data[..])?;
 
     let mut bytes = Vec::new();
-    extract(dir, "hello.txt", 4 * 1024 * 1024, 1000, &mut bytes).unwrap();
-    assert_eq!(bytes, b"Hello STASH!");
+    archive.snapshot()?.read_range("hello.txt", 0, data.len() as u64, &mut bytes)?;
+    assert_eq!(bytes, data);
+    Ok(())
 }
 ```
 
@@ -223,7 +247,9 @@ cargo test --offline --no-default-features
 cargo test --offline --release --no-default-features
 ```
 
-The supplied regression helper can also be used:
+The same matrix runs in CI. Set `STASH_FUSE_TEST=1` to include the real FUSE mount
+(needs `/dev/fuse` and `fusermount3`; otherwise that test does nothing). The supplied
+regression helper can also be used:
 
 ```bash
 bash tools/rs6-regression.sh
@@ -281,11 +307,11 @@ No universal performance advantage is claimed. Run the benchmarks on your own ha
 
 ## 🚧 Project status
 
-**Current documented checkpoint: Session 2, S2.1–S2.4 — interoperable STANDARD writer, unified API and CLI.**
+**STANDARD archives are implemented end to end; HARDENED is next.**
 
-- STANDARD archive interchange with the original Go implementation is reported in the S2 documentation.
-- HARDENED archives are not supported by the current unified CLI/API.
-- Advanced compaction, GC, recovery, resource accounting and crash-consistency guarantees must be evaluated against the current roadmap and audit reports.
+- Done: writing, reading, recovery, compaction, garbage collection, Emergency Pruning, the FUSE mount and crash tests for STANDARD archives, checked against the Go implementation. Reads through parity (2026-12-21) are tested in Rust only so far.
+- HARDENED archives are refused by the CLI and the API.
+- Open work is listed in [TODO.md](TODO.md), test coverage of the specification in [SPEC §17 coverage](docs/SPEC17_COVERAGE.md).
 - Cross-platform validation and an independent production security audit are not established by this README.
 
 This is an actively developed archive engine. Keep independent backups and verify recovery on representative data before relying on it for irreplaceable files.
@@ -294,8 +320,12 @@ This is an actively developed archive engine. Keep independent backups and verif
 
 | Document | Contents |
 | --- | --- |
-| [S2 roadmap](docs/ROADMAP_S2.md) | Current unified API, CLI and Go interoperability status |
-| [Development roadmap](docs/ROADMAP.md) | Implementation history and remaining work |
+| [TODO](TODO.md) | Open work |
+| [Roadmap](docs/ROADMAP_S2.md) | Milestones, evidence and known limits |
+| [SPEC_ADDON](SPEC_ADDON.md) | Rules for what the specification leaves open |
+| [SPEC §17 coverage](docs/SPEC17_COVERAGE.md) | Conformance requirements and their tests |
+| [Dependencies](docs/DEPENDENCIES.md) | Every crate and why it is used |
+| [Early roadmap](docs/ROADMAP.md) | History up to RS.7 |
 | [Archive core](docs/ARCHIVE_CORE.md) | Core storage and durability design |
 | [Wire laboratory](docs/RS1B-F.md) | Wire validation and test methodology |
 | [Unicode](docs/UNICODE.md) | Canonical paths and normalization compatibility |
@@ -303,7 +333,7 @@ This is an actively developed archive engine. Keep independent backups and verif
 | [RS.6 audit](docs/RS6_FINAL_AUDIT.md) | Historical profile, resource and security audit |
 | `reports/` | Regression logs and benchmark evidence |
 
-Historical checkpoint documents describe the scope at the time they were written. Use the S2 roadmap for the latest documented interoperability and CLI status.
+Historical checkpoint documents describe the scope at the time they were written. The roadmap and TODO are current.
 
 ## 🤝 Original project
 

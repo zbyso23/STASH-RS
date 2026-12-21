@@ -1,3 +1,13 @@
+> **UZAVŘENO 2026-12-21, pouze historie.** Zaškrtávací pole níže zachycují stav
+> z 2026-12-04 a dále se neaktualizují. Aktuální otevřené úkoly jsou v
+> [`TODO.md`](../TODO.md), průběh prací v [`ROADMAP_S2.md`](ROADMAP_S2.md).
+>
+> Kam se úkoly přesunuly: §2 → S2.0 (hotovo); §3 → P5, P5b (hotovo);
+> §4 → P2, P5, P7 (hotovo); §5 HARDENED → **otevřené**, fáze 3;
+> §6 → P2, P7, P8 (hotovo, zbytek §17 ve fázi 4); §7 → S2.1–S2.3 a P2–P7,
+> neauditované zbytky ve fázích 4–6; §8 → S2.4, P5, P6 (hotovo),
+> benchmark a release audit ve fázích 5–6.
+
 # STASH-RS — předávací TODO a akceptační brány
 
 ## 0. Stav předání

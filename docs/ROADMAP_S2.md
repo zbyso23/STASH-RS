@@ -1,6 +1,6 @@
 # STASH-RS — Session 2 roadmap (2026-12-05)
 
-This document supersedes the *ordering* in `TODO_HANDOFF.md` §2–§8. The open
+This document supersedes the *ordering* in `docs/TODO_HANDOFF.md` §2–§8. The open
 items listed there remain valid and are mapped into the milestones below;
 nothing is dropped. Historical audits are unchanged.
 
@@ -210,3 +210,9 @@ Working rule from 2026-12-05: SPEC.md is normative; what SPEC leaves open is fix
 - Evidence: tests/f1_parity_read.rs (3 profiles x XOR/RS x VARIABLE/FIXED x every blob x 8 kinds of damage), RED and GREEN logs and the four-configuration matrix in reports/phase1/. 3000 objects / 341 MiB, SECURE, the DATA blob lost: export 5.8 s (1.4 s without rebuilding), peak RSS 12 MiB.
 - Not done: comparison with the Go binary (its vendor archive was not available in this session).
 - Known cost: a lost small object names no group, so finding it may search every damaged group once per open snapshot.
+
+### Phase 2 status (2026-12-21) — DONE: repository cleanup
+- 21 crates were vendored twice (byte-identical `name` and `name-version` directories); only `name-version` is kept.
+- The Python generators, replaced in P8 but still present, are removed. `.gitignore` and CI (`.github/workflows/ci.yml`, full and scalar, debug and release, with the real FUSE mount) added.
+- `TODO_HANDOFF.md` closed and moved to `docs/`; open work is in `TODO.md`. README describes the current commands; its Rust example is a doctest.
+- `SPEC_ADDON.md` is identical to the copy in the Go repository. `patches/go/` is history: both patches are merged there.

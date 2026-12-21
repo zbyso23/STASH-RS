@@ -1,0 +1,4 @@
+# build output (anchored: vendored crates must stay complete)
+/target/
+/crates/*/target/
+/tools/golden-gen/target/

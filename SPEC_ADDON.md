@@ -14,6 +14,12 @@ patch to the Go reference exists: patches/go/0001-prune-dropped-groups.patch);
 **A4** fixed by SPEC §13.1.1 (one mechanism for all implementations); **A5**
 fixed by decision of 2026-12-05.
 
+**Go reference (2026-12-10):** conforms to A1–A9 with patches 0001–0005
+from STASH-RS and the follow-ups recorded in IMPLEMENTATION.md ("Findings
+from STASH-RS"): the A6.3 and A7.1/A7.2 findings below are fixed, the mount
+options of A6.4 (`nosuid, nodev, noexec`) and the SEALED warning of A7.3
+were added.
+
 ---
 
 ## A1. Health metadata (SPEC §13.9: storage format)
@@ -64,7 +70,7 @@ A record is UTF-8 text, one JSON object per line, each line terminated by
 `\n`, at most 1,048,576 bytes per line including `\n`. Line 0 is the header,
 line 1 the event, then the details (A1.4), then the trailer. Numbers are
 JSON integers; strings use JSON escaping as produced by Go `encoding/json`
-(`<`, `>`, `&` escaped as `<`, `>`, `&`).
+(`<`, `>`, `&` escaped as `\u003c`, `\u003e`, `\u0026`).
 
 Header (always plaintext), keys in this order, `superseded_versions` and
 `unavailable_blobs` omitted when zero / empty:

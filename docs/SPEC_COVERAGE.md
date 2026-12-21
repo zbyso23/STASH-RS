@@ -1,3 +1,7 @@
+> **Historical (RS.1 wire laboratory).** Limits marked "later" or "deferred" here
+> were implemented afterwards. Current: [SPEC17_COVERAGE.md](SPEC17_COVERAGE.md),
+> [SPEC_TRACE_P5.md](SPEC_TRACE_P5.md).
+
 # Wire scope vs R11 SPEC
 
 | Section | Current implementation / limits |

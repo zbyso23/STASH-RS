@@ -4,7 +4,7 @@
 //! call runs in a child process under `timeout`, and the session is always
 //! unmounted, so a fault cannot hang the test host.
 use stash_rs::{archive::*, mount::{Mount, MountOptions}};
-use std::{fs, io::Cursor, path::Path, process::Command};
+use std::{fs, io::Cursor, process::Command};
 
 fn sh(cmd: &str) -> (i32, String) {
     let o = Command::new("timeout").args(["10", "sh", "-c", cmd]).output().unwrap();
