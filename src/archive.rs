@@ -120,7 +120,7 @@ pub fn info(dir: &Path) -> io::Result<Info> {
         generation: root.generation_id,
         generations: generations(dir)?,
         header,
-        hardened: dir.join("policy.hardened").exists(),
+        hardened: crate::hardened::is_hardened(dir)?,
     })
 }
 

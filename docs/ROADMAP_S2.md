@@ -216,3 +216,11 @@ Working rule from 2026-12-05: SPEC.md is normative; what SPEC leaves open is fix
 - The Python generators, replaced in P8 but still present, are removed. `.gitignore` and CI (`.github/workflows/ci.yml`, full and scalar, debug and release, with the real FUSE mount) added.
 - `TODO_HANDOFF.md` closed and moved to `docs/`; open work is in `TODO.md`. README describes the current commands; its Rust example is a doctest.
 - `SPEC_ADDON.md` is identical to the copy in the Go repository. `patches/go/` is history: both patches are merged there.
+
+### Phase 3a status (2026-12-22) — DONE: Generation Anchor in the Go format
+- `src/anchor.rs`: state, encoding, advance rules, `FileAnchor` (`<hex id>.anchor`, `flock` on `.anchor.lock`, exclusive temporary file, fsync, rename, directory fsync) and `MemoryAnchor` for tests. Byte-identical to the Go files; both implementations can use one directory. The private `STANCH01` format is gone (it was never used by a released writer).
+- An outage, a damaged file, a link or another archive's state is `Unavailable`, never "no anchor". Stricter than Go: a commit advance must not lower a reservation, and a state must carry the digest of the root it names.
+- `policy.hardened` marker as in Go. A dangling link under that name no longer makes `Archive::open` treat the archive as STANDARD.
+- Evidence: tests/f3a_anchor.rs with vectors written by Go, and live interchange (`STASH_GO`): the state Go stores after put, rm and compact equals the one Rust computes; Go verifies and writes with an anchor Rust created, and refuses one that is ahead of the archive.
+- The Go CLI is now built from public Git repositories (`tools/interop/build-go-git.sh`); the vendor archive is not needed. CI compares with it.
+- Phase 1 against Go (`tools/interop/parity-read.sh`, 96 damaged archives from both writers): exit codes and contents of `get` are equal for every non-empty object. An empty object whose frame is lost beyond parity is served by Go and reported as lost by Rust. `verify` differs in counts (TODO.md), never in its result.

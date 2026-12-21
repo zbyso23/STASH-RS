@@ -4,7 +4,7 @@ Open work only. What is done is recorded in [docs/ROADMAP_S2.md](docs/ROADMAP_S2
 
 ## Phase 3 — HARDENED (SPEC §2.1.3.5, §10.4.1, §13.6.1, §15A.2, §16.7)
 
-- [ ] 3a. Anchor provider: the Go file format and advance rules (`STANCHOR`, CRC32C), `policy.hardened` marker. Replaces the private `STANCH01` format.
+- [x] 3a. Anchor provider: the Go file format and advance rules (`STANCHOR`, CRC32C), `policy.hardened` marker. Replaces the private `STANCH01` format.
 - [ ] 3b. `create -anchor`; authoritative open (root digest, manifest prefix); a reader ignores unanchored bytes; no open without the anchor.
 - [ ] 3c. Writer: reservation advance before the first use of a block, commit advance before success is reported, adopt or truncate an unanchored tail.
 - [ ] 3d. Anchored switch, completion after a crash between anchor and root, GC.
@@ -14,7 +14,8 @@ Open work only. What is done is recorded in [docs/ROADMAP_S2.md](docs/ROADMAP_S2
 
 - [ ] SPEC §17.4 arithmetic boundaries (partial today).
 - [ ] SPEC §17.5 and §17.10 compared clause by clause.
-- [ ] Compare the parity reads of phase 1 with the Go binary, including output (needs the Go vendor archive).
+- [ ] `verify` text against Go (tools/interop/parity-read.sh): Go counts unreadable versions in `versions`; a group whose members are all damaged with intact tails is not counted by Rust.
+- [ ] Decide with the Go reference what an empty object with a lost frame means: Go serves it from the manifest and calls its group unreferenced, Rust reports the loss.
 - [ ] Copied and native PARITY ordinals cannot be told apart at the cold start (SPEC is silent; see docs/SPEC_TRACE_P5.md).
 
 ## Phase 5 — performance and memory

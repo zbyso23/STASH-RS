@@ -269,7 +269,15 @@ Use `-- write` only when intentionally regenerating fixtures. The generator is a
 
 ### Go reference interoperability
 
-The S2 interoperability harness is located in `tools/interop/`. To build the Go oracle using the reference source and vendored Go dependencies:
+The S2 interoperability harness is located in `tools/interop/`. To build the Go CLI from public Git repositories, and compare with it:
+
+```bash
+tools/interop/build-go-git.sh /tmp/go
+export STASH_GO=/tmp/go/stash
+tools/interop/parity-read.sh /tmp/parity-read
+```
+
+Offline, from the reference source and vendored Go dependencies:
 
 ```bash
 bash tools/interop/build-go.sh \
@@ -309,7 +317,7 @@ No universal performance advantage is claimed. Run the benchmarks on your own ha
 
 **STANDARD archives are implemented end to end; HARDENED is next.**
 
-- Done: writing, reading, recovery, compaction, garbage collection, Emergency Pruning, the FUSE mount and crash tests for STANDARD archives, checked against the Go implementation. Reads through parity (2026-12-21) are tested in Rust only so far.
+- Done: writing, reading, recovery, compaction, garbage collection, Emergency Pruning, the FUSE mount and crash tests for STANDARD archives, checked against the Go implementation.
 - HARDENED archives are refused by the CLI and the API.
 - Open work is listed in [TODO.md](TODO.md), test coverage of the specification in [SPEC §17 coverage](docs/SPEC17_COVERAGE.md).
 - Cross-platform validation and an independent production security audit are not established by this README.

@@ -1,0 +1,1 @@
+Written by the Go reference CLI (0eb1087): `stash create -profile secure -blobs 2 -parity xor -k 1 -anchor` (create.anchor), then `stash put` (commit.anchor); the archive's policy marker and root.current.

@@ -1,21 +1,44 @@
-//! External freshness primitives. This is not yet a HARDENED archive writer.
-use crate::{core::{sha256,Sha256,hex},wire::{Root,Header},sweep};
-use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read},path::{Path,PathBuf}};
+//! HARDENED policy: the local marker and freshness checks against the
+//! Generation Anchor (`crate::anchor`). Not yet a HARDENED archive writer.
+pub use crate::anchor::*;
+use crate::{core::{sha256,Sha256},wire::{crc32c,Root,Header},sweep};
+use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf}};
 fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"anchor mismatch or invalid state")}
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Anchor {pub archive_id:[u8;32],pub generation_id:u64,pub root_digest:[u8;32],pub manifest_length:u64,pub manifest_digest:[u8;32],pub reservations:BTreeMap<(u8,u8),u64>}
-impl Anchor {
- fn valid(&self)->io::Result<()> {if self.root_digest!=sha256(&Root{archive_id:self.archive_id,generation_id:self.generation_id}.encode())||self.reservations.len()>258||self.reservations.keys().any(|&(k,b)|!matches!(k,0|2|3|4)||k!=3&&b!=0||b==255){return Err(bad())}Ok(())}
- pub fn validate_advance(&self,next:&Self)->io::Result<()> {self.valid()?;next.valid()?;if self.archive_id!=next.archive_id||next.generation_id<self.generation_id{return Err(bad())}if next.generation_id==self.generation_id {if next.manifest_length<self.manifest_length||self.reservations.keys().ne(next.reservations.keys())||self.reservations.iter().any(|(k,v)|next.reservations[k]<*v)||next.manifest_length==self.manifest_length&&(next.manifest_digest!=self.manifest_digest||next.reservations==self.reservations){return Err(bad())}}else if self.reservations.keys().ne(next.reservations.keys())||self.reservations.get(&(0,0)).is_some_and(|v|next.reservations[&(0,0)]<*v){return Err(bad())}Ok(())}
- fn encode(&self)->io::Result<Vec<u8>>{self.valid()?;let mut v=b"STANCH01".to_vec();v.extend(self.archive_id);v.extend(self.generation_id.to_le_bytes());v.extend(self.root_digest);v.extend(self.manifest_length.to_le_bytes());v.extend(self.manifest_digest);v.extend((self.reservations.len() as u16).to_le_bytes());for (&(k,b),&n) in &self.reservations{v.extend([k,b]);v.extend(n.to_le_bytes())}Ok(v)}
- fn decode(b:&[u8])->io::Result<Self>{if b.len()<122||&b[..8]!=b"STANCH01"{return Err(bad())}let n=u16::from_le_bytes(b[120..122].try_into().unwrap()) as usize;if n>258||b.len()!=122+10*n{return Err(bad())}let mut reservations=BTreeMap::new();for c in b[122..].chunks_exact(10){if reservations.insert((c[0],c[1]),u64::from_le_bytes(c[2..].try_into().unwrap())).is_some(){return Err(bad())}}let a=Self{archive_id:b[8..40].try_into().unwrap(),generation_id:u64::from_le_bytes(b[40..48].try_into().unwrap()),root_digest:b[48..80].try_into().unwrap(),manifest_length:u64::from_le_bytes(b[80..88].try_into().unwrap()),manifest_digest:b[88..120].try_into().unwrap(),reservations};a.valid()?;Ok(a)}
+
+/// Local marker of a HARDENED archive (that of the Go reference): an opener
+/// without an anchor fails instead of silently downgrading to STANDARD. It lies
+/// on the archive's storage, so it guards against mistakes, not adversaries.
+pub const POLICY_NAME: &str = "policy.hardened";
+
+/// The marker's bytes: `STPOLICY`, archive_id, CRC32C.
+pub fn encode_policy(archive_id: &[u8; 32]) -> [u8; 44] {
+    let mut b = [0u8; 44];
+    b[..8].copy_from_slice(b"STPOLICY");
+    b[8..40].copy_from_slice(archive_id);
+    let crc = crc32c(&[&b[..40]]);
+    b[40..].copy_from_slice(&crc.to_le_bytes());
+    b
 }
-/// Provider must reside outside the archive's rollback domain.
-pub trait GenerationAnchor {fn create(&self,initial:&Anchor)->io::Result<()>;fn load(&self,id:&[u8;32])->io::Result<Anchor>;fn advance(&self,previous:&Anchor,next:&Anchor)->io::Result<()>;}
-/// Local reference provider for a separately trusted filesystem. Not a remote service.
-pub struct FileAnchor{dir:PathBuf}
-impl FileAnchor{pub fn open(dir:&Path)->io::Result<Self>{if !dir.exists(){fs::create_dir(dir)?;sweep::sync(dir.parent().ok_or_else(bad)?)?;}if !fs::symlink_metadata(dir)?.is_dir(){return Err(bad())}Ok(Self{dir:dir.canonicalize()?})}fn path(&self,id:&[u8;32])->PathBuf{self.dir.join(hex(id))}fn lock(&self,id:&[u8;32])->io::Result<File>{let f=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(self.path(id).with_extension("lock"))?;f.lock()?;Ok(f)}fn read(&self,id:&[u8;32])->io::Result<Anchor>{let mut b=Vec::new();File::open(self.path(id))?.take(2703).read_to_end(&mut b)?;let a=Anchor::decode(&b)?;if &a.archive_id!=id{return Err(bad())}Ok(a)}fn write(&self,a:&Anchor)->io::Result<()>{let p=self.path(&a.archive_id);let tmp=p.with_extension("tmp");match fs::remove_file(&tmp){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}sweep::durable(&tmp,&a.encode()?)?;fs::rename(tmp,p)?;sweep::sync(&self.dir)}}
-impl GenerationAnchor for FileAnchor{fn create(&self,a:&Anchor)->io::Result<()>{let _l=self.lock(&a.archive_id)?;match fs::symlink_metadata(self.path(&a.archive_id)){Err(e) if e.kind()==io::ErrorKind::NotFound=>self.write(a),_=>Err(bad())}}fn load(&self,id:&[u8;32])->io::Result<Anchor>{let _l=self.lock(id)?;self.read(id)}fn advance(&self,p:&Anchor,n:&Anchor)->io::Result<()>{let _l=self.lock(&p.archive_id)?;if self.read(&p.archive_id)?!=*p{return Err(bad())}p.validate_advance(n)?;self.write(n)}}
+/// Whether the marker exists. Anything under its name counts, damaged content
+/// and dangling links included: the opener then needs the anchor, which decides.
+pub fn is_hardened(dir: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(dir.join(POLICY_NAME)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+/// Write the marker by atomic durable replacement.
+pub fn write_policy(dir: &Path, archive_id: &[u8; 32]) -> io::Result<()> {
+    let mut r = [0u8; 8];
+    File::open("/dev/urandom")?.read_exact(&mut r)?;
+    let tmp = dir.join(format!("{POLICY_NAME}.tmp-{}", crate::core::hex(&r)));
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let done = f.write_all(&encode_policy(archive_id)).and_then(|()| f.sync_all()).and_then(|()| fs::rename(&tmp, dir.join(POLICY_NAME)));
+    if done.is_err() { let _ = fs::remove_file(&tmp); }
+    done?;
+    sweep::sync(dir)
+}
 fn generation(dir:&Path,root:&Root)->PathBuf{dir.join(format!("generation-{:016X}",root.generation_id))}
 fn header(g:&Path,root:&Root)->io::Result<Header>{let mut b=[0;64];File::open(g.join("frames/blob-00.stash"))?.read_exact(&mut b)?;let h=Header::decode(&b).map_err(sweep::err)?;if h.archive_id!=root.archive_id||h.generation_id!=root.generation_id{return Err(bad())}Ok(h)}
 fn reservations(dir:&Path,g:&Path,h:&Header)->io::Result<BTreeMap<(u8,u8),u64>>{let mut r=BTreeMap::new();if h.encrypted(){for (k,b,p) in [(0,0,dir.join("alloc/generation.alloc")),(2,0,g.join("alloc/manifest.alloc"))]{r.insert((k,b),sweep::alloc(&p,h,k,b)?.reserved_through);}if h.parity_scheme!=0{r.insert((4,0),sweep::alloc(&g.join("alloc/groups.alloc"),h,4,0)?.reserved_through);}for b in 0..h.blob_count{r.insert((3,b),sweep::alloc(&g.join(format!("alloc/blob-{b:02X}.alloc")),h,3,b)?.reserved_through);}}Ok(r)}
@@ -25,4 +48,4 @@ pub fn capture(dir:&Path,root:&Root)->io::Result<Anchor>{let g=generation(dir,ro
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]pub enum LocalState{Exact,UnanchoredTail}
 /// Freshness check only, not a full archive open. Never reads unanchored records.
 pub fn verify_local(dir:&Path,provider:&dyn GenerationAnchor,id:&[u8;32])->io::Result<LocalState>{let _gate=crate::leases::snapshot_gate(dir)?;verify_under_gate(dir,provider,id)}
-pub(crate) fn verify_under_gate(dir:&Path,provider:&dyn GenerationAnchor,id:&[u8;32])->io::Result<LocalState>{let a=provider.load(id)?;a.valid()?;if a.archive_id!=*id{return Err(bad())}let mut raw=Vec::new();File::open(dir.join("root.current"))?.take(65).read_to_end(&mut raw)?;let root=Root::decode(&raw).map_err(sweep::err)?;if root.archive_id!=*id||root.generation_id!=a.generation_id||sha256(&raw)!=a.root_digest{return Err(bad())}let g=generation(dir,&root);let h=header(&g,&root)?;let p=g.join("manifest.jsonl");if prefix(&p,a.manifest_length)?!=a.manifest_digest{return Err(bad())}let r=reservations(dir,&g,&h)?;if r.keys().ne(a.reservations.keys())||a.reservations.iter().any(|(k,v)|r[k]<*v){return Err(bad())}Ok(if fs::metadata(p)?.len()==a.manifest_length{LocalState::Exact}else{LocalState::UnanchoredTail})}
+pub(crate) fn verify_under_gate(dir:&Path,provider:&dyn GenerationAnchor,id:&[u8;32])->io::Result<LocalState>{let a=provider.load(id)?;if a.archive_id!=*id{return Err(bad())}let mut raw=Vec::new();File::open(dir.join("root.current"))?.take(65).read_to_end(&mut raw)?;let root=Root::decode(&raw).map_err(sweep::err)?;if root.archive_id!=*id||root.generation_id!=a.generation_id||sha256(&raw)!=a.root_digest{return Err(bad())}let g=generation(dir,&root);let h=header(&g,&root)?;let p=g.join("manifest.jsonl");if prefix(&p,a.manifest_length)?!=a.manifest_digest{return Err(bad())}let r=reservations(dir,&g,&h)?;if r.keys().ne(a.reservations.keys())||a.reservations.iter().any(|(k,v)|r[k]<*v){return Err(bad())}Ok(if fs::metadata(p)?.len()==a.manifest_length{LocalState::Exact}else{LocalState::UnanchoredTail})}

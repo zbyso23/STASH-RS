@@ -37,3 +37,25 @@ jobs:
         run: cargo test --offline --locked --no-fail-fast $MODE $FEATURES
       - name: The tests left the tree unchanged
         run: test -z "$(git status --porcelain)" || { git status --porcelain; exit 1; }
+  go-interop:
+    name: Go interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Install native libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Build the Go reference
+        run: tools/interop/build-go-git.sh "$RUNNER_TEMP/go"
+      - name: Compare with Go
+        run: |
+          export STASH_GO="$RUNNER_TEMP/go/stash"
+          cargo build --offline --locked --release --features crypto-system,zstd-system --bin stash-rs
+          cargo test --offline --locked --release --features crypto-system,zstd-system --test f3a_anchor
+          tools/interop/parity-read.sh "$RUNNER_TEMP/parity-read"
