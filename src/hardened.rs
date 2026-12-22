@@ -40,6 +40,13 @@ pub fn write_policy(dir: &Path, archive_id: &[u8; 32]) -> io::Result<()> {
     done?;
     sweep::sync(dir)
 }
+/// Remove the marker durably (leaving HARDENED).
+#[cfg_attr(not(all(feature = "crypto-system", feature = "zstd-system")), allow(dead_code))]
+pub(crate) fn remove_policy(dir: &Path) -> io::Result<()> {
+    crate::failpoint::hit("policy.remove");
+    fs::remove_file(dir.join(POLICY_NAME))?;
+    sweep::sync(dir)
+}
 
 /// The security policy an opener expects, from configuration the archive's
 /// storage cannot change (§15A.2).
@@ -152,6 +159,15 @@ pub fn check_policy(dir: &Path, anchor: Option<&dyn GenerationAnchor>, policy: P
         }
         _ => Ok(()),
     }
+}
+
+/// The generation `root.current` names, without any check against an anchor: only
+/// for operator actions that decide about the anchor. The caller holds the lock.
+#[cfg_attr(not(all(feature = "crypto-system", feature = "zstd-system")), allow(dead_code))]
+pub(crate) fn local_state(dir: &Path) -> io::Result<Resolved> {
+    let (_, root) = local_root(dir)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "root.current is missing or damaged"))?;
+    let anchored = capture(dir, &root)?;
+    Ok(Resolved { root, manifest_length: anchored.manifest_length, anchored, root_current: true })
 }
 
 /// The state the anchor names, checked against the local storage.

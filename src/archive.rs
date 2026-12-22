@@ -5,7 +5,7 @@
 //! A HARDENED archive is opened only with its Generation Anchor, never silently
 //! as STANDARD (§15A.2); every change to it goes through the anchor.
 use crate::{
-    hardened::{self, GenerationAnchor, Policy},
+    hardened::{self, GenerationAnchor, Policy, PolicyError},
     core::BlobReader,
     profiles::{self, Codecs, EmptyArchive, Profile, ProfileParity},
     unified_vfs::UnifiedSnapshot,
@@ -199,8 +199,11 @@ impl Archive {
         let key = key.unwrap_or([0; 32]);
         profiles::create_profile_empty_with(dir, profile, &key, EmptyArchive { max_frame_quanta: quanta, fixed: o.fixed, blob_count: o.blobs, parity: o.parity }, limits.budget, &mut |root| {
             if let Some(a) = &anchor {
+                crate::failpoint::hit("create.policy");
                 hardened::write_policy(dir, &root.archive_id)?;
+                crate::failpoint::hit("create.anchor");
                 a.create(&hardened::capture(dir, root)?)?;
+                crate::failpoint::hit("create.root");
             }
             Ok(())
         })?;
@@ -729,4 +732,138 @@ impl VerifyReport {
             && self.blobs.iter().all(|b| b.error.is_none() && b.damaged.is_empty() && b.unscanned_from.is_none())
             && self.groups.total == self.groups.healthy + self.groups.unreferenced
     }
+}
+
+// ---- operator actions on the security policy (SPEC §2.1.2.1, §13.6.1)
+
+/// What an operator action changed. Record it outside the archive (§2.1.2.1);
+/// `Display` gives one line with the time and the operator.
+#[must_use = "SPEC §2.1.2.1: record the action outside the archive"]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyAction {
+    pub action: PolicyChange,
+    pub archive_id: [u8; 32],
+    pub operator: String,
+    /// RFC 3339, UTC
+    pub time: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyChange {
+    /// `resumed`: the anchor already held exactly this state (an interrupted enrollment)
+    Enrolled { state: crate::anchor::Anchor, resumed: bool },
+    /// `checked`: the archive was compared with its anchor first
+    Left { checked: bool },
+    Authorized { from: u64, state: crate::anchor::Anchor },
+}
+impl std::fmt::Display for PolicyAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hex = crate::core::hex;
+        write!(f, "{} stash: archive {} by {:?}: ", self.time, hex(&self.archive_id), self.operator)?;
+        match &self.action {
+            PolicyChange::Enrolled { state: s, resumed } => write!(f, "HARDENED enrollment{}: generation {}, manifest {} bytes, digest {}", if *resumed { " (resumed)" } else { "" }, s.generation_id, s.manifest_length, hex(&s.manifest_digest)),
+            PolicyChange::Left { checked } => write!(f, "left HARDENED policy{}", if *checked { "" } else { ", not checked against the generation anchor" }),
+            PolicyChange::Authorized { from, state: s } => write!(f, "anchor advanced from generation {from} to local generation {}, manifest {} bytes, digest {}", s.generation_id, s.manifest_length, hex(&s.manifest_digest)),
+        }
+    }
+}
+fn operator_action(action: PolicyChange, archive_id: [u8; 32], operator: &str) -> PolicyAction {
+    PolicyAction { action, archive_id, operator: operator.to_string(), time: crate::health::now_rfc3339() }
+}
+fn need_operator(operator: &str) -> io::Result<()> {
+    if operator.trim().is_empty() { Err(invalid("an operator name is required")) } else { Ok(()) }
+}
+
+/// The archive that `root.current` names, whatever its policy: only to verify
+/// its local state for an operator action. The caller holds the writer lock.
+fn verify_local_state(dir: &Path, key: Option<[u8; 32]>, limits: Limits) -> io::Result<(hardened::Resolved, VerifyReport)> {
+    let at = hardened::local_state(dir)?;
+    let i = info_at(dir, at.root.clone())?;
+    if i.header.encrypted() != key.is_some() {
+        return Err(invalid(if key.is_none() { "the archive is encrypted: a key is needed (-key-file or STASH_KEY)" } else { "a key was given for an unencrypted archive" }));
+    }
+    let ar = Archive { dir: dir.to_path_buf(), profile: i.profile(), key: key.unwrap_or([0; 32]), limits, keyless: false, anchor: None, adopt_unanchored: false, acknowledge_allocator_rollback: false, verified: Mutex::new(None) };
+    let snap = ar.open_prefix(&at)?;
+    let rep = ar.verify_snapshot(Ok(snap), i)?;
+    Ok((at, rep))
+}
+
+/// Make a STANDARD archive HARDENED (§2.1.2.1): trust on first use of the
+/// current generation after its complete verification, then the anchor's first
+/// state, then the policy marker. No archive byte changes. An anchor that holds
+/// exactly the verified state is an interrupted enrollment and is completed; any
+/// other existing state is refused.
+pub fn enroll(dir: &Path, key: Option<[u8; 32]>, limits: Limits, anchor: &dyn GenerationAnchor, operator: &str) -> io::Result<PolicyAction> {
+    need_operator(operator)?;
+    if hardened::is_hardened(dir)? {
+        return Err(invalid("the archive is HARDENED already"));
+    }
+    // a writer's cold start: allocators valid, torn tails and open transactions settled
+    let mut w = Archive::open(dir, key, limits)?.writer()?;
+    w.w.settle()?;
+    w.close()?;
+    let _lock = crate::sweep::gate(dir)?;
+    hardened::check_policy(dir, None, Policy::Auto)?;
+    let (at, rep) = verify_local_state(dir, key, limits)?;
+    if !rep.ok() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the archive does not verify; repair it (compact) before enrolling"));
+    }
+    let state = at.anchored;
+    crate::failpoint::hit("enroll.anchor");
+    let resumed = match anchor.create(&state) {
+        Ok(()) => false,
+        Err(crate::anchor::AnchorError::Exists) if anchor.load(&state.archive_id)? == state => true,
+        Err(crate::anchor::AnchorError::Exists) => {
+            return Err(PolicyError::AnchorRequired("the anchor already holds another state of this archive: it was HARDENED before, or it was changed since an interrupted enrollment. Review it, then remove that state or, if root.current names a newer generation, authorize it first".into()).into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    crate::failpoint::hit("enroll.policy");
+    hardened::write_policy(dir, &state.archive_id)?;
+    Ok(operator_action(PolicyChange::Enrolled { state: state.clone(), resumed }, state.archive_id, operator))
+}
+
+/// Make a HARDENED archive STANDARD again (§2.1.2.1). The anchor's state stays:
+/// removing it is up to the operator. With `o.anchor` the archive is opened
+/// against it first (an interrupted switch is completed, unanchored records are
+/// dropped or adopted, rolled back allocators are refused). Without it nothing
+/// is checked: for an anchor that is lost for good.
+pub fn leave_hardened(dir: &Path, o: OpenOptions, operator: &str) -> io::Result<PolicyAction> {
+    need_operator(operator)?;
+    if !hardened::is_hardened(dir)? {
+        return Err(invalid("the archive is not HARDENED"));
+    }
+    let checked = o.anchor.is_some();
+    if checked {
+        let ar = Archive::open_with(dir, o)?;
+        let b = ar.settled_binding()?;
+        let _lock = crate::sweep::gate(dir)?;
+        hardened::under_gate(dir, b.as_ref())?;
+        let id = info(dir)?.archive_id;
+        hardened::remove_policy(dir)?;
+        return Ok(operator_action(PolicyChange::Left { checked }, id, operator));
+    }
+    let _lock = crate::sweep::gate(dir)?;
+    let id = info(dir)?.archive_id;
+    hardened::remove_policy(dir)?;
+    Ok(operator_action(PolicyChange::Left { checked }, id, operator))
+}
+
+/// The authorized recovery flow of §13.6.1 for a `root.current` that names a
+/// generation beyond the anchor: verify that generation completely, then advance
+/// the anchor to it. Only an operator who knows why the anchor lags may decide it.
+pub fn authorize_transition(dir: &Path, key: Option<[u8; 32]>, limits: Limits, anchor: &dyn GenerationAnchor, operator: &str) -> io::Result<PolicyAction> {
+    need_operator(operator)?;
+    let _lock = crate::sweep::gate(dir)?;
+    let id = info(dir)?;
+    let previous = anchor.load(&id.archive_id)?;
+    if id.generation <= previous.generation_id {
+        return Err(invalid("root.current does not lead the generation anchor: there is nothing to authorize"));
+    }
+    let (at, rep) = verify_local_state(dir, key, limits)?;
+    if !rep.ok() {
+        return Err(hardened::rollback(format!("local generation {} does not verify", id.generation)));
+    }
+    crate::failpoint::hit("authorize.anchor");
+    anchor.advance(&previous, &at.anchored)?;
+    Ok(operator_action(PolicyChange::Authorized { from: previous.generation_id, state: at.anchored.clone() }, id.archive_id, operator))
 }

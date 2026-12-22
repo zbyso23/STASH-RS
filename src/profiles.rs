@@ -1495,6 +1495,8 @@ impl ProfileWriter{
     pub fn unanchored(&self)->(u64,u64){self.m.hard.as_ref().map_or((0,0),|h|(h.truncated,h.adopted))}
     pub(crate) fn header(&self)->&Header{&self.m.h}
     fn next_seq(&mut self)->io::Result<u64>{let (p,a)=(&self.m.mp,&mut self.m.ma);self.seq.take(p,a,&mut self.m.hard)}
+    /// Leave the manifest without a torn tail or open transactions.
+    pub(crate) fn settle(&mut self)->io::Result<()>{self.start()}
     /// First mutation of the session: drop a torn manifest tail, abort open transactions.
     fn start(&mut self)->io::Result<()>{
         self.check()?;

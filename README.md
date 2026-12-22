@@ -38,7 +38,7 @@ The implementation prioritizes explicit resource limits, predictable I/O, minima
 | 🖥️ CLI | Go-compatible command names, key files, environment variable, flags and exit codes |
 | 🦀 Library | Unified Rust API via `stash_rs::archive::Archive` |
 
-HARDENED archives support every operation except `enroll`, `leave-hardened` and `authorize`. See [Project status](#-project-status).
+HARDENED archives detect rollback with an external generation anchor. See [Project status](#-project-status).
 
 ## 🎛️ Archive profiles
 
@@ -179,6 +179,9 @@ The `stash-rs` CLI mirrors the original Go reference interface, including key fi
 | `health` | Show emergency prunes and UNRECOVERABLE data |
 | `mount` | Mount a read-only snapshot (FUSE) |
 | `reinit-alloc` | Re-initialize missing or corrupt allocator files |
+| `enroll` | Make an archive HARDENED (`-anchor DIR -operator NAME`) |
+| `leave-hardened` | Make a HARDENED archive STANDARD again |
+| `authorize` | Accept a verified local generation that leads the anchor |
 | `recover` | Raw recovery scan from the blob files, read-only |
 | `salvage` | Recover the current versions into a new archive |
 
@@ -315,10 +318,10 @@ No universal performance advantage is claimed. Run the benchmarks on your own ha
 
 ## 🚧 Project status
 
-**STANDARD archives are implemented end to end; HARDENED is next.**
+**STANDARD and HARDENED archives are implemented end to end.**
 
 - Done: writing, reading, recovery, compaction, garbage collection, Emergency Pruning, the FUSE mount and crash tests for STANDARD archives, checked against the Go implementation.
-- HARDENED: `-anchor DIR` creates, reads and writes an archive, interchangeably with Go. Writes (`put`, `rm`) advance the anchor before they are reported. A compaction switches the anchor first, then `root.current`. Turning an existing archive HARDENED (`enroll`) or back is not implemented yet. The anchor directory must lie on storage that cannot be rolled back together with the archive.
+- HARDENED: `-anchor DIR` creates, reads and writes an archive, interchangeably with Go. Writes (`put`, `rm`) advance the anchor before they are reported. A compaction switches the anchor first, then `root.current`. `enroll` makes an existing archive HARDENED after verifying it completely, `leave-hardened` reverts that, and `authorize` accepts a verified newer generation when the anchor was restored from a backup. The anchor directory must lie on storage that cannot be rolled back together with the archive.
 - Open work is listed in [TODO.md](TODO.md), test coverage of the specification in [SPEC §17 coverage](docs/SPEC17_COVERAGE.md).
 - Cross-platform validation and an independent production security audit are not established by this README.
 

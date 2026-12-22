@@ -1,6 +1,6 @@
 # SPEC §17 (R11 conformance harness) — coverage by the Rust test suite
 
-Status of 2026-12-05 (P8 complete). Legend: **✓** covered (test named);
+Status of 2026-12-05 (P8 complete), §17.11 of 2026-12-22. Legend: **✓** covered (test named);
 **partial** — some of the required cases; **gap** — not yet covered;
 **→ P8** / **→ HARDENED** — planned there. "Unverified" means a test with a
 matching name exists but its full scope against the clause was not audited
@@ -26,9 +26,10 @@ line by line yet; the audit is part of P8.
 | 17.8 | parity golden vectors, reconstruction, NONE/XOR/RS, reserved IDs, spread, short groups, regrouping, 112-byte padding, group_id conflicts, repair incl. lost PARITY, Emergency Pruning parity health and UNRECOVERABLE | ✓ / partial | rs5_parity.rs, rs6s_parity_writer.rs, rs6_gap_packed_parity.rs, s2_recover.rs, p5_prune_rs.rs, p5_prune_go.rs, p5b_delta.rs, prune interop matrix (reports/session2/p5) |
 | 17.9 | HKDF vectors, keyed object_id, nonce layouts and uniqueness, numeric limits, tag/AAD/nonce tampering, encrypted compaction byte identity, recovery by stored nonce, KEK rewrap, DEK change rejected, manifest nonce mismatch, chain deletion/insertion/reordering/cross-file, plaintext record rejected | ✓ / → P8 | rs6_primitives.rs, rs6_secure.rs, rs6o_nonce.rs, rs6_finalize.rs, rs6q_graph.rs. KEK rewrap: outside the format (SPEC §15.1, §15.9.1, SPEC_ADDON A7.4) — no archive byte depends on a KEK. Golden HKDF / keyed object_id vectors from the independent generator: P8 |
 | 17.10 | BLAKE3 and SHA-256, reserved hash IDs, detection does not imply repair | ✓ (unverified in full) | rs6_primitives.rs, rs6q_blake3_stream.rs, s2_codecs.rs |
-| 17.11 | Generation Anchor (HARDENED) | → HARDENED | next roadmap |
+| 17.11 | Generation Anchor (HARDENED) | ✓ (phase 3) | every clause below |
 
-Status after P8: every row is covered except §17.11 (HARDENED, next roadmap).
+Status of 2026-12-22: every row is covered; 17.4 only partially, 17.5 and 17.10 are
+not compared clause by clause yet (TODO.md, phase 4).
 P8 found one SPEC deviation through the golden vectors: the profile writer
 emitted `ADD_BEGIN` keys as `path, file_ver, tx_id` instead of the §10.1.2
 order `tx_id, path, file_ver` (the P7 canonical-writer test had recorded the
@@ -36,3 +37,31 @@ wrong order); fixed with one codec (`stash_rs::manifest`) used by every
 profile/compaction writer. Rows marked "unverified in full"
 have matching tests whose scope was not compared clause by clause; the P8
 golden generator re-checks the structures they rely on.
+
+## §17.11 clause by clause (2026-12-22)
+
+"crash lab" is tests/f3c_crash.rs: the process aborts at the named point and the
+archive is reopened by a reader, by the Rust writer and, with `STASH_GO`, by the Go writer.
+
+| # | Clause | Test |
+|---|---|---|
+| 1 | anchor creation for generation 0; refusal when one exists | f3b_hardened_open `create_is_anchored_from_generation_0`; f3a_anchor `providers_compare_and_advance` |
+| 2 | enrollment after full verification | f3e_policy_actions `enroll_and_leave_change_no_archive_byte`, `enrollment_is_refused_without_verification_or_operator`, `an_interrupted_enrollment_is_resumed` |
+| 3 | monotonic advance, non-consecutive generation ids | f3a_anchor `only_newer_states_advance`, `providers_compare_and_advance` |
+| 4 | commit advance per group commit; manifest shorter than anchored is a rollback | f3c_hardened_write `every_commit_is_anchored`; f3b_hardened_open `rollback_and_tampering_fail_closed` |
+| 5 | unanchored bytes after a crash before the commit advance: adopted or truncated | crash lab `anchor.commit`; f3c_hardened_write `unanchored_records_are_dropped_or_adopted`, `invalid_unanchored_records_are_never_adopted` |
+| 6 | stale or replayed update rejected | f3a_anchor `providers_compare_and_advance`, `concurrent_advances_have_one_winner`; f3c_hardened_write `a_second_writer_is_detected` |
+| 7 | root == anchor opens | every HARDENED test |
+| 8 | root < anchor is a rollback | f3b_hardened_open `rollback_and_tampering_fail_closed` (older copy of the archive), `an_older_or_missing_root_needs_a_verified_anchored_generation` |
+| 9 | root > anchor fails closed | f3b_hardened_open `rollback_and_tampering_fail_closed`; f3e_policy_actions `authorize_advances_only_to_a_verified_newer_generation` |
+| 10 | crash after destination durability, before the anchor advance | crash lab `anchor.switch`; f3d_hardened_switch `an_outage_during_the_switch_is_recovered` |
+| 11 | crash after the anchor advance, before the root switch | crash lab `anchor.switched`, `root.switch` |
+| 12 | reopen completes the switch | the same; f3c_hardened_write `a_writer_installs_the_anchored_root` |
+| 13 | anchored generation missing or corrupt: no fallback | f3b_hardened_open `an_older_or_missing_root_needs_a_verified_anchored_generation` |
+| 14 | anchor unavailable: no downgrade for open or write | f3b_hardened_open `rollback_and_tampering_fail_closed`, `policy_never_downgrades`; f3c_hardened_write `an_outage_at_every_advance_is_recovered`; f3a_anchor `outage_and_damage_are_not_absence` |
+| 15 | root_digest mismatch | f3b_hardened_open `a_root_digest_mismatch_fails_closed` |
+| 16 | root reconstruction after a crash between Create and the first root write | f3e_crash `create.root`; f3c_hardened_write `a_writer_installs_the_anchored_root` |
+| 17 | allocator rollback detected, no nonce reused | f3c_hardened_write `allocator_rollback_needs_an_operator_and_reuses_nothing`; f3d_hardened_switch `a_burned_generation_id_is_never_reused`; nonce log of the crash lab |
+| 18 | reservation advance before first use | f3c_hardened_write `reservations_precede_their_use`; f3d_hardened_switch `an_outage_during_the_switch_is_recovered` |
+| 19 | a reader ignores unanchored manifest bytes | f3b_hardened_open `anchored_open_reads_and_ignores_unanchored_bytes` |
+| 20 | enabling or disabling changes no archive bytes | f3e_policy_actions `enroll_and_leave_change_no_archive_byte` |

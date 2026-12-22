@@ -84,6 +84,9 @@ fn commands() -> Vec<Cmd> {
             ("allow-other", true, "let other users access the mount (needs user_allow_other in /etc/fuse.conf)"),
         ], run: cmd_mount },
         Cmd { name: "reinit-alloc", args: "<archive>", help: "re-initialize missing or corrupt allocator files conservatively (SPEC §2.1.3.4)", min: 1, max: Some(1), flags: &[], run: cmd_reinit_alloc },
+        Cmd { name: "enroll", args: "<archive>", help: "make an archive HARDENED with -anchor (after full verification)", min: 1, max: Some(1), flags: OPERATOR, run: cmd_enroll },
+        Cmd { name: "leave-hardened", args: "<archive>", help: "make a HARDENED archive STANDARD again (with -anchor: checked against it first)", min: 1, max: Some(1), flags: OPERATOR, run: cmd_leave },
+        Cmd { name: "authorize", args: "<archive>", help: "authorize a verified local generation that leads the anchor", min: 1, max: Some(1), flags: OPERATOR, run: cmd_authorize },
         Cmd { name: "recover", args: "<archive>", help: "raw recovery scan from the blob files (read-only; exit 3 on damage)", min: 1, max: Some(1), flags: RECOVER_FLAGS, run: cmd_recover },
         Cmd { name: "salvage", args: "<archive> <new-archive>", help: "recover the current versions into a new archive", min: 2, max: Some(2), flags: RECOVER_FLAGS, run: cmd_salvage },
     ]
@@ -936,6 +939,45 @@ fn cmd_reinit_alloc(f: &Flags, a: &[String]) -> Result<(), Failure> {
     for l in lines {
         println!("{l}");
     }
+    Ok(())
+}
+
+// ---- security policy
+
+const OPERATOR: &[(&str, bool, &str)] = &[("operator", false, "operator name recorded with the action (required)")];
+fn operator(f: &Flags) -> Result<&str, Failure> {
+    f.get("operator").filter(|o| !o.trim().is_empty()).map_or_else(|| fail("-operator is required"), Ok)
+}
+fn need_anchor(f: &Flags) -> Result<Arc<dyn GenerationAnchor>, Failure> {
+    anchor(f)?.map_or_else(|| fail("-anchor is required"), Ok)
+}
+
+fn cmd_enroll(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let (op, anchor) = (operator(f)?, need_anchor(f)?);
+    let r = archive::enroll(Path::new(&a[0]), read_key(f)?, limits(f)?, anchor.as_ref(), op)?;
+    eprintln!("{r}");
+    if let archive::PolicyChange::Enrolled { state, .. } = &r.action {
+        println!("HARDENED: anchored generation {}, manifest length {}", state.generation_id, state.manifest_length);
+    }
+    Ok(())
+}
+
+fn cmd_leave(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let op = operator(f)?;
+    if f.get("anchor").is_none() {
+        eprintln!("warning: leaving without -anchor: the archive is not checked for a rollback");
+    }
+    // without the anchor no key is needed either
+    let o = if f.get("anchor").is_some() { options(f)? } else { OpenOptions::default() };
+    eprintln!("{}", archive::leave_hardened(Path::new(&a[0]), o, op)?);
+    println!("STANDARD: the archive no longer needs its anchor");
+    Ok(())
+}
+
+fn cmd_authorize(f: &Flags, a: &[String]) -> Result<(), Failure> {
+    let (op, anchor) = (operator(f)?, need_anchor(f)?);
+    eprintln!("{}", archive::authorize_transition(Path::new(&a[0]), read_key(f)?, limits(f)?, anchor.as_ref(), op)?);
+    println!("anchor advanced to the verified local state");
     Ok(())
 }
 

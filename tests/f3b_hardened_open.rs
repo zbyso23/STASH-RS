@@ -180,6 +180,33 @@ fn rollback_and_tampering_fail_closed() {
     }
 }
 
+/// The root and the anchored digest must belong together (§11.8, §13.6.1).
+#[test]
+fn a_root_digest_mismatch_fails_closed() {
+    for p in PROFILES {
+        let t = Temp::new(&format!("digest-{p:?}"));
+        let d = t.0.join("a");
+        let (a, m) = hardened(&d, p, None);
+        let good = m.load(&root(&d).archive_id).unwrap();
+        let mut bad = good.clone();
+        bad.root_digest[7] ^= 1;
+        m.set(bad);
+        let ar = Archive::open_with(&d, OpenOptions { key: key(p), anchor: Some(a.clone()), ..Default::default() });
+        rollback(ar, "anchored digest of another root");
+        m.set(good);
+        let ar = open(&d, p, &a).unwrap();
+        // the root of another archive, same generation
+        let mut r = root(&d);
+        let own = r.encode();
+        r.archive_id[0] ^= 1;
+        fs::write(d.join("root.current"), r.encode()).unwrap();
+        rollback(ar.snapshot(), "foreign root, reader");
+        rollback(ar.put("x", 1, &mut &b"x"[..]), "foreign root, writer");
+        fs::write(d.join("root.current"), own).unwrap();
+        assert_eq!(read(&ar, "a").unwrap(), b"one");
+    }
+}
+
 /// A crash between the anchor's switch advance and the root replacement
 /// (§13.6.1), and between Create and the first root write (§2.1.2.1).
 #[test]
