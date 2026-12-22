@@ -15,7 +15,7 @@ Open work only. What is done is recorded in [docs/ROADMAP_S2.md](docs/ROADMAP_S2
 - [x] SPEC §17.4, §17.5 and §17.10 compared clause by clause (docs/SPEC17_COVERAGE.md).
 - [x] `verify` counts and text as in Go; inconsistent parity groups.
 - [x] Empty objects with a lost frame, PARITY ordinals at the cold start, STANDARD GC without a deletion history.
-- [ ] Go reference: patches/go/0003 (`verify` checks the frame of an empty object), and `recover` silently picks one of two different frames for the same place of a version (SPEC §17.5 wants a conflict).
+- [ ] Go reference: `recover` silently picks one of two different frames for the same place of a version (SPEC §17.5 wants a conflict).
 
 ## Phase 5 — performance and memory
 
