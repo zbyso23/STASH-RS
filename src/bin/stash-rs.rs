@@ -39,6 +39,8 @@ const RECOVER_FLAGS: &[(&str, bool, &str)] = &[
 const COMMON: &[(&str, bool, &str)] = &[
     ("key-file", false, "archive key file (or $STASH_KEY, 64 hex digits)"),
     ("memory-mib", false, "working budget for archive-scale operations in MiB (default 256)"),
+    ("adopt-unanchored", true, "keep manifest records written after the last anchor advance (operator decision)"),
+    ("acknowledge-allocator-rollback", true, "continue after a reviewed allocator rollback (operator decision)"),
     ("anchor", false, "directory of the file Generation Anchor (HARDENED)"),
     ("policy", false, "expected security policy: standard or hardened (or $STASH_POLICY); with -anchor hardened is implied"),
 ];
@@ -250,10 +252,23 @@ fn warn_sealed(sealed: &[u8]) {
     }
 }
 
+/// SPEC §10.4.1: records after the last anchor advance were never reported durable.
+fn warn_unanchored((truncated, adopted): (u64, u64)) {
+    if truncated > 0 {
+        eprintln!("warning: dropped {truncated} manifest bytes that the generation anchor does not cover (a write that was never reported durable)");
+    }
+    if adopted > 0 {
+        eprintln!("warning: adopted {adopted} manifest bytes that the generation anchor did not cover");
+    }
+}
+
 /// Hints an operator can act on (Go `explain`).
 fn explain(m: String) -> String {
     if m.starts_with("generation anchor policy mismatch") {
         return format!("{m} (pass -anchor for a HARDENED archive, none for a STANDARD one)");
+    }
+    if m.starts_with("allocator state below") {
+        return format!("{m} (after review: -acknowledge-allocator-rollback)");
     }
     const BLOCKED: &str = "; the generation is GC-blocked (§13.8)";
     if m.ends_with(BLOCKED) {
@@ -306,7 +321,7 @@ fn anchor(f: &Flags) -> Result<Option<Arc<dyn GenerationAnchor>>, Failure> {
     }
 }
 fn options(f: &Flags) -> Result<OpenOptions, Failure> {
-    Ok(OpenOptions { key: read_key(f)?, limits: limits(f)?, anchor: anchor(f)?, policy: policy(f)? })
+    Ok(OpenOptions { key: read_key(f)?, limits: limits(f)?, anchor: anchor(f)?, policy: policy(f)?, adopt_unanchored: f.bool("adopt-unanchored"), acknowledge_allocator_rollback: f.bool("acknowledge-allocator-rollback") })
 }
 
 fn limits(f: &Flags) -> Result<Limits, Failure> {
@@ -498,6 +513,7 @@ fn cmd_put(f: &Flags, a: &[String]) -> Result<(), Failure> {
     }
     let mut ar = open(f, &a[0])?.writer()?;
     warn_sealed(&ar.sealed());
+    warn_unanchored(ar.unanchored());
     let (mut files, mut bytes) = (0u64, 0u64);
     // len None: a stream of unknown length (stdin), written like Go PutReader
     let store = |ar: &mut stash_rs::archive::ArchiveWriter, files: &mut u64, bytes: &mut u64, name: String, len: Option<u64>, r: &mut dyn Read| -> Result<(), Failure> {
@@ -739,6 +755,7 @@ fn cmd_stat(f: &Flags, a: &[String]) -> Result<(), Failure> {
 fn cmd_rm(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let mut ar = open(f, &a[0])?.writer()?;
     warn_sealed(&ar.sealed());
+    warn_unanchored(ar.unanchored());
     for p in &a[1..] {
         ar.delete(p).map_err(|e| Failure::Error(format!("{p}: {e}")))?;
     }

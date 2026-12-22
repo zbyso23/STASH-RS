@@ -1140,9 +1140,15 @@ struct Mutation {
     /// SPEC §10.4.2: SEALED blobs (no append, no truncation in this generation)
     /// and the blobs new frames go to
     sealed:BTreeSet<u8>, writable:Vec<u8>,
+    /// HARDENED: reservations and commits go through the Generation Anchor
+    hard:Option<crate::hardened::Writer>,
+    /// a write to a blob or the manifest failed half-way: what the files hold is
+    /// decided by the next open, nothing more may be appended
+    broken:bool,
 }
 impl Mutation {
- fn open(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max:usize)->io::Result<Self>{
+ fn open(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max:usize)->io::Result<Self>{Self::open_bound(dir,profile,dek,budget,max,None)}
+ fn open_bound(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max:usize,binding:Option<&crate::hardened::Binding>)->io::Result<Self>{
     // P3 cold start (§2.1.3.1, §10.5.1): manifest graph, allocator checks against the
     // manifest fold and against frame ordinals/group ids found through the index
     // (rebuilt or completed by a verified scan when it is missing, damaged or
@@ -1150,7 +1156,10 @@ impl Mutation {
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
     lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
     if max==0{return Err(bad());}
-    match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
+    let hard=match binding{
+        Some(b)=>Some(crate::hardened::Writer::open(dir,b)?),
+        None=>{crate::hardened::check_policy(dir,None,crate::hardened::Policy::Auto)?;None}
+    };
     let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err!())?;
     let g=dir.join(format!("generation-{:016X}",root.generation_id));
     let h=crate::sweep::first_header(&g)?;
@@ -1259,7 +1268,7 @@ impl Mutation {
     // series of crashed sessions does not re-verify the same frames every time
     let ends:Vec<(u64,u64,[u8;32])>=blobs.iter().enumerate().map(|(b,st)|match st.last{Some((o,hh)) if !sealed.contains(&(b as u8))=>(st.physical,o,hh),_=>(0,0,[0;32])}).collect();
     if checkpoints.as_deref()!=Some(&ends[..]){crate::sweep::write_checkpoints(&g,&h,&ends)?;}
-    Ok(Self{_lock:lock,g,h,keys,chain,replay,blobs,va,ma,vp,mp,groups,budget,max,sealed,writable})
+    Ok(Self{_lock:lock,g,h,keys,chain,replay,blobs,va,ma,vp,mp,groups,budget,max,sealed,writable,hard,broken:false})
  }
  fn preflight(&self,lines:usize,extents:usize,path:&str)->io::Result<()> {
     let records=lines.checked_add(self.replay.open.len()).ok_or_else(bad)?;
@@ -1411,11 +1420,14 @@ fn read_full(r:&mut dyn Read,buf:&mut [u8])->io::Result<usize>{
 struct Reserved{next:u64,limit:u64,block:u64,ceiling:u64}
 impl Reserved{
     fn new(a:&AllocState,block:u64,ceiling:u64)->Self{Self{next:a.reserved_through,limit:a.reserved_through,block,ceiling}}
-    fn take(&mut self,path:&Path,a:&mut AllocState)->io::Result<u64>{
+    fn take(&mut self,path:&Path,a:&mut AllocState,hard:&mut Option<crate::hardened::Writer>)->io::Result<u64>{
         if self.next==self.limit{
             let count=self.block.min(self.ceiling.saturating_sub(a.reserved_through));
             if count==0{return Err(bad());}
-            let start=extend_allocator(path,a,count)?;self.next=start;self.limit=a.reserved_through;
+            let start=extend_allocator(path,a,count)?;
+            // HARDENED: usable only once the anchor covers the block (§2.1.3.5)
+            if let Some(h)=hard{h.reserve(a.kind,a.blob_ordinal,a.reserved_through)?;}
+            self.next=start;self.limit=a.reserved_through;
         }
         let v=self.next;self.next+=1;Ok(v)
     }
@@ -1438,22 +1450,65 @@ pub fn append_profile_stream(dir:&Path,profile:Profile,dek:&[u8;32],path:&str,re
 pub struct ProfileWriter{m:Mutation,ver:Reserved,seq:Reserved,ords:Vec<Reserved>,gids:Option<Reserved>,journal:File,batch:usize,started:bool}
 impl ProfileWriter{
     pub fn open(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,batch_size:usize)->io::Result<Self>{
-        if !(1..=4096).contains(&batch_size){return Err(bad())}
-        let m=Mutation::open(dir,profile,dek,budget,max_records)?;
-        let ord_ceiling=if m.h.encrypted(){1u64<<56}else{u64::MAX};
-        let ords=m.blobs.iter().map(|b|Reserved::new(&b.alloc,1024,ord_ceiling)).collect();
-        let gids=m.groups.as_ref().map(|(_,a)|Reserved::new(a,64,1u64<<32));
-        let ver=Reserved::new(&m.va,1024,u64::MAX);let seq=Reserved::new(&m.ma,4096,u64::MAX);
-        let journal=OpenOptions::new().append(true).open(m.g.join("manifest.jsonl"))?;
-        Ok(Self{m,ver,seq,ords,gids,journal,batch:batch_size,started:false})
+        Self::open_bound(dir,profile,dek,budget,max_records,batch_size,None)
     }
-    fn next_seq(&mut self)->io::Result<u64>{let (p,a)=(&self.m.mp,&mut self.m.ma);self.seq.take(p,a)}
+    /// A session on a HARDENED archive whose `root.current` names the anchored
+    /// generation: blocks are anchored before use, commits before they are reported.
+    pub(crate) fn open_bound(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,batch_size:usize,binding:Option<&crate::hardened::Binding>)->io::Result<Self>{
+        if !(1..=4096).contains(&batch_size){return Err(bad())}
+        let m=Mutation::open_bound(dir,profile,dek,budget,max_records,binding)?;
+        // an anchor round trip per block: the largest blocks §2.1.3.1 allows
+        let bound=m.hard.as_ref().is_some_and(|h|h.bound());
+        let block=|n:u64,max:u64|if bound{max}else{n};
+        let ord_ceiling=if m.h.encrypted(){1u64<<56}else{u64::MAX};
+        let ords=m.blobs.iter().map(|b|Reserved::new(&b.alloc,block(1024,65536),ord_ceiling)).collect();
+        let gids=m.groups.as_ref().map(|(_,a)|Reserved::new(a,block(64,256),1u64<<32));
+        let ver=Reserved::new(&m.va,1024,u64::MAX);let seq=Reserved::new(&m.ma,block(4096,65536),u64::MAX);
+        let journal=OpenOptions::new().append(true).open(m.g.join("manifest.jsonl"))?;
+        let mut w=Self{m,ver,seq,ords,gids,journal,batch:batch_size,started:false};
+        if w.m.hard.as_ref().is_some_and(|h|h.adopted>0){
+            w.check_adopted(dir,profile,dek)?;
+            w.start()?; // open transactions are aborted and everything is anchored now
+        }
+        Ok(w)
+    }
+    /// Records beyond the anchored length count only after complete validation
+    /// (§10.4.1): the replay accepted them, and every version they made live reads.
+    fn check_adopted(&self,dir:&Path,profile:Profile,dek:&[u8;32])->io::Result<()>{
+        let Some(h)=&self.m.hard else{return Ok(())};
+        let root=||Root{generation_id:self.m.h.generation_id,archive_id:self.m.h.archive_id};
+        let open=|limit|ProfileSnapshot::open_with(dir,root(),profile,dek,self.m.budget,self.m.max,true,limit);
+        let before=open(Some(h.anchored_length()))?;let mut now=open(None)?;
+        let mut new=Vec::new();
+        now.walk("",|o|{if before.stat(&o.path).is_none_or(|b|b.file_ver!=o.file_ver){new.push(o);}Ok(true)})?;
+        for o in new{now.read_range(&o.path,0,o.length,io::sink()).map_err(|e|crate::hardened::rollback(format!("unanchored records do not validate: {}: {e}; open without adopting them to discard them",o.path)))?;}
+        Ok(())
+    }
+    /// Refuse to go on after a failed write or anchor advance.
+    pub(crate) fn check(&self)->io::Result<()>{
+        if let Some(h)=&self.m.hard{h.check()?;}
+        if self.m.broken{return Err(io::Error::other("an earlier write of this session failed; open a new one"));}
+        Ok(())
+    }
+    /// The records of a commit are appended: flush them, then advance the
+    /// anchor (§10.4.1). The commit is durable when this returns.
+    fn commit(&mut self)->io::Result<()>{
+        crate::failpoint::hit("manifest.sync");self.journal.sync_all()?;
+        if let Some(h)=self.m.hard.as_mut(){h.commit()?;}
+        self.m.broken=false;Ok(())
+    }
+    /// Manifest bytes beyond the anchored length found at the open: (truncated, adopted).
+    pub fn unanchored(&self)->(u64,u64){self.m.hard.as_ref().map_or((0,0),|h|(h.truncated,h.adopted))}
+    pub(crate) fn header(&self)->&Header{&self.m.h}
+    fn next_seq(&mut self)->io::Result<u64>{let (p,a)=(&self.m.mp,&mut self.m.ma);self.seq.take(p,a,&mut self.m.hard)}
     /// First mutation of the session: drop a torn manifest tail, abort open transactions.
     fn start(&mut self)->io::Result<()>{
+        self.check()?;
         if self.started{return Ok(());}
+        self.m.broken=true;
         self.m.trim_root_tail()?;
         for tx in std::mem::take(&mut self.m.replay.open){let s=self.next_seq()?;self.m.record(&mut self.journal,s,"ADD_ABORT",&crate::manifest::abort_fields(&tx))?;}
-        {crate::failpoint::hit("manifest.sync");self.journal.sync_all()?};self.started=true;Ok(())
+        self.commit()?;self.started=true;Ok(())
     }
     /// Store `length` bytes exactly.
     pub fn put(&mut self,path:&str,length:u64,reader:&mut dyn Read)->io::Result<u64>{
@@ -1468,7 +1523,7 @@ impl ProfileWriter{
         if worst.checked_mul(2).ok_or_else(bad)?>budget.min(1048576){return Err(bad())}
         self.m.preflight(3,1,path)?;
         self.start()?;
-        let ver={let (p,a)=(&self.m.vp,&mut self.m.va);self.ver.take(p,a)?};
+        let ver={let (p,a)=(&self.m.vp,&mut self.m.va);self.ver.take(p,a,&mut self.m.hard)?};
         let m=&mut self.m;
         let mut files=Vec::new();for b in 0..m.h.blob_count{files.push(OpenOptions::new().append(true).open(m.g.join(format!("frames/blob-{b:02X}.stash")))?);}
         let mut locs:Vec<String>=Vec::new();let mut locv:Vec<Location>=Vec::new();
@@ -1490,14 +1545,14 @@ impl ProfileWriter{
                 if locs.len()+actual>max_extents{return Err(bad());}
                 m.preflight(locs.len().div_ceil(batch_size)+3,locs.len()+actual+pm,path)?;
                 let mut ord=Vec::new();
-                for j in 0..actual+pm{let b=m.writable[j%m.writable.len()] as usize;let st=&mut m.blobs[b];ord.push(self.ords[b].take(&st.alloc_path,&mut st.alloc)?);}
-                let (gp,ga)=m.groups.as_mut().unwrap();let gid=g.take(gp,ga)?;
+                for j in 0..actual+pm{let b=m.writable[j%m.writable.len()] as usize;let st=&mut m.blobs[b];ord.push(self.ords[b].take(&st.alloc_path,&mut st.alloc,&mut m.hard)?);}
+                let (gp,ga)=m.groups.as_mut().unwrap();let gid=g.take(gp,ga,&mut m.hard)?;
                 let data:Vec<_>=inputs.iter().enumerate().map(|(i,b)|crate::recovery::DataMember{path,file_ver:ver,offset:logical[i].0,ordinal:ord[i],payload:b}).collect();
                 let q=group_quanta(&m.h,path,logical.iter().map(|l|l.1).max().unwrap_or(0))?;
                 let built=crate::profile_recovery::build_profile_group_on(&m.h,Some(&m.keys),u32::try_from(gid).map_err(|_|bad())?,q,&data,&ord[actual..],budget,&m.writable).map_err(err!())?;
                 if !built.blob_loss_tolerant&&(m.h.parity_k as usize+m.h.parity_m as usize).div_ceil(m.writable.len())<=m.h.parity_m as usize{return Err(bad());}
                 for (j,(f,&b)) in built.frames.iter().zip(&built.blobs).enumerate(){
-                    let b=b as usize;let t=decode_frame_tail(f).map_err(err!())?.trailer;crate::failpoint::write("frame.write",&mut files[b],f)?;
+                    let b=b as usize;let t=decode_frame_tail(f).map_err(err!())?.trailer;crate::failpoint::write("frame.write",&mut files[b],f).inspect_err(|_|m.broken=true)?;
                     let state=&mut m.blobs[b];state.index.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:state.physical,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal});
                     state.physical=state.physical.checked_add(f.len() as u64).ok_or_else(bad)?;
                     if let Some((o,l))=logical.get(j){locs.push(crate::manifest::loc_element(b as u8,&t.hash_payload,*o as u64,*l as u64));locv.push((b as u8,t.hash_payload,*o,*l as u64));}
@@ -1510,9 +1565,9 @@ impl ProfileWriter{
                 if locs.len()+1>max_extents{return Err(bad());}
                 m.preflight(locs.len().div_ceil(batch_size)+3,locs.len()+1,path)?;
                 let j=locs.len();let b=m.writable[j%m.writable.len()] as usize;
-                let st=&mut m.blobs[b];let ordinal=self.ords[b].take(&st.alloc_path,&mut st.alloc)?;
+                let st=&mut m.blobs[b];let ordinal=self.ords[b].take(&st.alloc_path,&mut st.alloc,&mut m.hard)?;
                 let frame=if m.h.encrypted(){build_secure_data(&m.h,&m.keys,b as u8,path,ver,off,ordinal,&buf,budget).map_err(err!())?}else{build_fast_data(&m.h,path,ver,off,ordinal,&buf,budget as u64).map_err(err!())?};
-                let t=decode_frame_tail(&frame).map_err(err!())?.trailer;crate::failpoint::write("frame.write",&mut files[b],&frame)?;
+                let t=decode_frame_tail(&frame).map_err(err!())?.trailer;crate::failpoint::write("frame.write",&mut files[b],&frame).inspect_err(|_|m.broken=true)?;
                 let state=&mut m.blobs[b];state.index.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:state.physical,frame_quanta:t.frame_quanta,block_type:0,frame_ordinal:ordinal});
                 state.physical=state.physical.checked_add(frame.len() as u64).ok_or_else(bad)?;
                 locs.push(crate::manifest::loc_element(b as u8,&t.hash_payload,off as u64,n as u64));locv.push((b as u8,t.hash_payload,off,n as u64));
@@ -1522,11 +1577,12 @@ impl ProfileWriter{
         let n=locs.len();let batches=n.div_ceil(batch_size);
         crate::failpoint::hit("blob.sync");for f in &files{f.sync_all()?;}
         let mut random=[0;16];File::open("/dev/urandom")?.read_exact(&mut random)?;let tx=hex(&random);
+        self.m.broken=true;
         let s=self.next_seq()?;self.m.record(&mut self.journal,s,"ADD_BEGIN",&crate::manifest::begin_fields(&tx,path,ver))?;
         for (i,batch) in locs.chunks(batch_size).enumerate(){let s=self.next_seq()?;self.m.record(&mut self.journal,s,"ADD_EXTENT",&crate::manifest::extent_fields(&tx,i,&batch.join(",")))?;}
         {crate::failpoint::hit("manifest.sync");self.journal.sync_all()?};
         let s=self.next_seq()?;self.m.record(&mut self.journal,s,"ADD_COMMIT",&crate::manifest::commit_fields(&tx,batches,n))?;
-        {crate::failpoint::hit("manifest.sync");self.journal.sync_all()?};
+        self.commit()?;
         // the session's view of the committed state
         let r=&mut self.m.replay;
         r.records=r.records.saturating_add(batches+2);r.extent_records=r.extent_records.saturating_add(n);r.last_seq=s;
@@ -1573,7 +1629,7 @@ impl ProfileWriter{
         frames.push(cur);
         // versions, then the members (trailer, stored payload in the clear, entries)
         let mut vers=vec![0u64;items.len()];
-        for &i in &order{vers[i]={let (p,a)=(&self.m.vp,&mut self.m.va);self.ver.take(p,a)?};}
+        for &i in &order{vers[i]={let (p,a)=(&self.m.vp,&mut self.m.va);self.ver.take(p,a,&mut self.m.hard)?};}
         let h=self.m.h.clone();
         let mut members=Vec::new();
         for fr in &frames{
@@ -1593,14 +1649,14 @@ impl ProfileWriter{
         let mut files=Vec::new();for b in 0..h.blob_count{files.push(OpenOptions::new().append(true).open(self.m.g.join(format!("frames/blob-{b:02X}.stash")))?);}
         let mut placed:Vec<(u8,[u8;32])>=Vec::new();
         let mut write=|m:&mut Mutation,b:u8,f:&[u8]|->io::Result<[u8;32]>{
-            let t=decode_frame_tail(f).map_err(err!())?.trailer;crate::failpoint::write("frame.write",&mut files[b as usize],f)?;
+            let t=decode_frame_tail(f).map_err(err!())?.trailer;crate::failpoint::write("frame.write",&mut files[b as usize],f).inspect_err(|_|m.broken=true)?;
             let st=&mut m.blobs[b as usize];st.index.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:st.physical,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal});
             st.physical=st.physical.checked_add(f.len() as u64).ok_or_else(bad)?;Ok(t.hash_payload)
         };
         if !parity{
             for (j,mut mb) in members.into_iter().enumerate(){
                 let b=self.m.writable[j%self.m.writable.len()];
-                let st=&mut self.m.blobs[b as usize];mb.trailer.frame_ordinal=self.ords[b as usize].take(&st.alloc_path,&mut st.alloc)?;
+                let st=&mut self.m.blobs[b as usize];mb.trailer.frame_ordinal=self.ords[b as usize].take(&st.alloc_path,&mut st.alloc,&mut self.m.hard)?;
                 let f=seal_member(&h,Some(&self.m.keys),b,mb.trailer,&mb.plain,&mb.body,budget).map_err(err!())?;
                 let hh=write(&mut self.m,b,&f)?;placed.push((b,hh));
             }
@@ -1611,15 +1667,16 @@ impl ProfileWriter{
                 let mut batch:Vec<RegroupMember>=all.by_ref().take(k).collect();if batch.is_empty(){break;}
                 let q=batch.iter().map(|m|m.trailer.frame_quanta).max().unwrap_or(1);
                 let mut ord=Vec::new();
-                for j in 0..batch.len()+pm{let b=self.m.writable[j%self.m.writable.len()] as usize;let st=&mut self.m.blobs[b];ord.push(self.ords[b].take(&st.alloc_path,&mut st.alloc)?);}
+                for j in 0..batch.len()+pm{let b=self.m.writable[j%self.m.writable.len()] as usize;let st=&mut self.m.blobs[b];ord.push(self.ords[b].take(&st.alloc_path,&mut st.alloc,&mut self.m.hard)?);}
                 for (i,m) in batch.iter_mut().enumerate(){m.trailer.frame_quanta=q;m.ordinal=ord[i];}
-                let gid={let g=self.gids.as_mut().ok_or_else(bad)?;let (gp,ga)=self.m.groups.as_mut().ok_or_else(bad)?;g.take(gp,ga)?};
+                let gid={let g=self.gids.as_mut().ok_or_else(bad)?;let (gp,ga)=self.m.groups.as_mut().ok_or_else(bad)?;g.take(gp,ga,&mut self.m.hard)?};
                 let built=build_regroup_on(&h,Some(&self.m.keys),u32::try_from(gid).map_err(|_|bad())?,q,&batch,&ord[batch.len()..],budget,&self.m.writable).map_err(err!())?;
                 for (j,(f,&b)) in built.frames.iter().zip(&built.blobs).enumerate(){let hh=write(&mut self.m,b,f)?;if j<batch.len(){placed.push((b,hh));}}
             }
         }
         crate::failpoint::hit("blob.sync");for f in &files{f.sync_all()?;}
         // one group commit: an ADD per object, one flush
+        self.m.broken=true;
         for (fi,fr) in frames.iter().enumerate(){
             let (b,hh)=placed[fi];
             for &i in fr{
@@ -1633,7 +1690,7 @@ impl ProfileWriter{
                 r.objects.insert(p,vers[i],&[(b,hh,0,data.len() as u64)])?;
             }
         }
-        {crate::failpoint::hit("manifest.sync");self.journal.sync_all()?}
+        self.commit()?;
         self.bound_index()?;
         Ok(vers)
     }
@@ -1642,7 +1699,8 @@ impl ProfileWriter{
         validate_path(path.as_bytes()).map_err(err!())?;
         let ver=self.m.replay.objects.version(path)?.ok_or_else(||io::Error::new(io::ErrorKind::NotFound,format!("{path}: not found")))?;
         self.m.preflight(1,0,path)?;self.start()?;
-        let s=self.next_seq()?;self.m.record(&mut self.journal,s,"DEL",&crate::manifest::del_fields(path,ver))?;{crate::failpoint::hit("manifest.sync");self.journal.sync_all()?};
+        self.m.broken=true;
+        let s=self.next_seq()?;self.m.record(&mut self.journal,s,"DEL",&crate::manifest::del_fields(path,ver))?;self.commit()?;
         let r=&mut self.m.replay;r.records=r.records.saturating_add(1);r.last_seq=s;r.objects.remove(path)?;Ok(())
     }
     /// P3: the session's new index records are merged into the index files

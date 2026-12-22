@@ -109,6 +109,7 @@ fn scalar(state: &mut [u32;8], blocks: &[u8]) {
 }
 
 /// Incremental SHA-256 with a fixed 64-byte input buffer.
+#[derive(Clone)]
 pub struct Sha256 {
     backend: ShaBackend,
     state: [u32; 8],

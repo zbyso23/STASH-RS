@@ -1,5 +1,6 @@
 //! HARDENED policy: the local marker and freshness checks against the
-//! Generation Anchor (`crate::anchor`). Reading only; no HARDENED writer yet.
+//! Generation Anchor (`crate::anchor`), and the anchor side of a writer:
+//! reservations (§2.1.3.5) and commits (§10.4.1).
 pub use crate::anchor::*;
 use crate::{core::{sha256,Sha256},wire::{crc32c,Root,Header},sweep};
 use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf}};
@@ -63,8 +64,10 @@ pub enum PolicyError {
     Unavailable(String),
     /// creation crashed before the anchor existed
     Incomplete,
-    /// HARDENED archives cannot be written yet
-    ReadOnly,
+    /// local Allocator State below the anchored reservations (§2.1.3.5)
+    AllocatorRollback(String),
+    /// an operation HARDENED archives do not support yet
+    Unsupported(&'static str),
 }
 impl std::fmt::Display for PolicyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,7 +76,8 @@ impl std::fmt::Display for PolicyError {
             Self::AnchorRequired(m) => write!(f, "generation anchor policy mismatch: {m}"),
             Self::Unavailable(m) => f.write_str(m),
             Self::Incomplete => f.write_str("incomplete archive: its creation was interrupted before the generation anchor existed"),
-            Self::ReadOnly => f.write_str("HARDENED archives are read-only in stash-rs for now"),
+            Self::AllocatorRollback(m) => write!(f, "allocator state below the anchored reservation (security incident): {m}"),
+            Self::Unsupported(op) => write!(f, "{op}: not supported on HARDENED archives by stash-rs yet"),
         }
     }
 }
@@ -81,10 +85,10 @@ impl std::error::Error for PolicyError {}
 impl From<PolicyError> for io::Error {
     fn from(e: PolicyError) -> Self {
         let kind = match e {
-            PolicyError::Rollback(_) | PolicyError::Incomplete => io::ErrorKind::InvalidData,
+            PolicyError::Rollback(_) | PolicyError::AllocatorRollback(_) | PolicyError::Incomplete => io::ErrorKind::InvalidData,
             PolicyError::AnchorRequired(_) => io::ErrorKind::PermissionDenied,
             PolicyError::Unavailable(_) => io::ErrorKind::ConnectionRefused,
-            PolicyError::ReadOnly => io::ErrorKind::Unsupported,
+            PolicyError::Unsupported(_) => io::ErrorKind::Unsupported,
         };
         io::Error::new(kind, e)
     }
@@ -205,6 +209,197 @@ pub fn resolve(dir: &Path, anchor: &dyn GenerationAnchor) -> io::Result<Resolved
         return Err(rollback("manifest prefix digest differs from the anchor"));
     }
     Ok(Resolved { root, manifest_length: a.manifest_length, anchored: a, root_current })
+}
+/// Install the root of a completely verified anchored generation (§2.1.2.1,
+/// §2.1.1 replacement protocol). The caller holds the writer lock.
+#[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+pub(crate) fn install_root(dir: &Path, at: &Resolved) -> io::Result<()> {
+    let tmp = dir.join(format!("root.switch-{:016X}.tmp", at.root.generation_id));
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    sweep::durable(&tmp, &at.root.encode())?;
+    crate::failpoint::hit("root.install");
+    fs::rename(&tmp, dir.join("root.current"))?;
+    sweep::sync(dir)
+}
+
+/// How a writer treats what the anchor does not cover: operator decisions.
+#[derive(Clone)]
+#[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+pub(crate) struct Binding {
+    pub anchor: std::sync::Arc<dyn GenerationAnchor>,
+    pub adopt_unanchored: bool,
+    pub acknowledge_allocator_rollback: bool,
+}
+
+/// The anchor side of an open writer. After any anchor error the state of the
+/// commit is unknown, so the writer stops: a reopen decides by the anchor.
+#[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+pub(crate) struct Writer {
+    anchor: std::sync::Arc<dyn GenerationAnchor>,
+    anchored: Anchor,
+    /// reservations of an encrypted archive are bound (§2.1.3.5)
+    bound: bool,
+    manifest: PathBuf,
+    /// SHA-256 over `manifest.jsonl[0..anchored.manifest_length]`
+    hash: Sha256,
+    failed: Option<PolicyError>,
+    /// manifest bytes beyond the anchored length found at the open
+    pub truncated: u64,
+    pub adopted: u64,
+}
+#[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+impl Writer {
+    /// Cold start under the writer lock, before anything of the archive is
+    /// read for writing: the anchored state must be current, the allocators
+    /// must not lie below it, and unanchored manifest bytes are dropped unless
+    /// the operator adopts them.
+    pub(crate) fn open(dir: &Path, b: &Binding) -> io::Result<Self> {
+        check_policy(dir, Some(b.anchor.as_ref()), Policy::Auto)?;
+        let at = resolve(dir, b.anchor.as_ref())?;
+        if !at.root_current {
+            return Err(rollback("root.current does not name the anchored generation"));
+        }
+        let g = generation(dir, &at.root);
+        let h = any_header(&g)?;
+        let manifest = g.join("manifest.jsonl");
+        let mut w = Self { anchor: b.anchor.clone(), anchored: at.anchored, bound: h.encrypted(), manifest, hash: Sha256::new(), failed: None, truncated: 0, adopted: 0 };
+        w.bind(dir, &g, &h, b.acknowledge_allocator_rollback)?;
+        let (hash, _) = w.hash_from(Sha256::new(), 0, w.anchored.manifest_length)?;
+        if hash.clone().finish() != w.anchored.manifest_digest {
+            return Err(rollback("manifest prefix digest differs from the anchor"));
+        }
+        w.hash = hash;
+        let extra = fs::metadata(&w.manifest)?.len() - w.anchored.manifest_length;
+        if b.adopt_unanchored {
+            w.adopted = extra;
+        } else if extra > 0 {
+            let f = OpenOptions::new().write(true).open(&w.manifest)?;
+            crate::failpoint::hit("manifest.unanchored");
+            f.set_len(w.anchored.manifest_length)?;
+            f.sync_all()?;
+            w.truncated = extra;
+        }
+        Ok(w)
+    }
+
+    /// §2.1.3.5 cold start: `next = max(local, anchored)` for every bound allocator.
+    fn bind(&mut self, dir: &Path, g: &Path, h: &Header, acknowledged: bool) -> io::Result<()> {
+        let mut local = reservations(dir, g, h)?;
+        if local.keys().ne(self.anchored.reservations.keys()) {
+            return Err(rollback("the anchor binds other allocators than the archive has"));
+        }
+        for (&(kind, blob), v) in local.iter_mut() {
+            let anchored = self.anchored.reservations[&(kind, blob)];
+            if *v >= anchored {
+                continue;
+            }
+            if !acknowledged {
+                return Err(PolicyError::AllocatorRollback(format!("kind {kind} blob {blob:02X}: local reserved_through {v}, anchored {anchored}")).into());
+            }
+            let p = match kind {
+                0 => dir.join("alloc/generation.alloc"),
+                2 => g.join("alloc/manifest.alloc"),
+                4 => g.join("alloc/groups.alloc"),
+                _ => g.join(format!("alloc/blob-{blob:02X}.alloc")),
+            };
+            let mut a = sweep::alloc(&p, h, kind, blob)?;
+            a.reserved_through = anchored;
+            let tmp = p.with_extension("restore.tmp");
+            let _ = fs::remove_file(&tmp);
+            sweep::durable(&tmp, &a.encode().map_err(sweep::err)?)?;
+            fs::rename(&tmp, &p)?;
+            sweep::sync(p.parent().ok_or_else(bad)?)?;
+            *v = anchored;
+        }
+        // a block made durable but not anchored before a crash is anchored now
+        self.reservations(local)
+    }
+
+    fn hash_from(&self, mut h: Sha256, from: u64, to: u64) -> io::Result<(Sha256, u8)> {
+        use std::io::{Seek, SeekFrom};
+        let mut f = File::open(&self.manifest)?;
+        f.seek(SeekFrom::Start(from))?;
+        let mut left = to.checked_sub(from).ok_or_else(bad)?;
+        let (mut b, mut last) = (vec![0u8; 1 << 16], b'\n');
+        while left > 0 {
+            let n = left.min(b.len() as u64) as usize;
+            f.read_exact(&mut b[..n])?;
+            h.update(&b[..n]).map_err(sweep::err)?;
+            last = b[n - 1];
+            left -= n as u64;
+        }
+        Ok((h, last))
+    }
+
+    pub(crate) fn anchored_length(&self) -> u64 {
+        self.anchored.manifest_length
+    }
+    /// The error that stopped the writer.
+    pub(crate) fn check(&self) -> io::Result<()> {
+        self.failed.clone().map_or(Ok(()), |e| Err(e.into()))
+    }
+    /// Whether reservations need the anchor (then blocks are as large as §2.1.3.1 allows).
+    pub(crate) fn bound(&self) -> bool {
+        self.bound
+    }
+
+    fn advance(&mut self, what: &str, next: Anchor) -> io::Result<()> {
+        if let Err(e) = self.anchor.advance(&self.anchored, &next) {
+            let e = match e {
+                AnchorError::Unavailable(_) => PolicyError::Unavailable(format!("{what}: {e} (reopen required)")),
+                _ => PolicyError::Rollback(format!("{what} rejected: {e} (another writer, or a replayed anchor)")),
+            };
+            self.failed = Some(e.clone());
+            return Err(e.into());
+        }
+        self.anchored = next;
+        Ok(())
+    }
+    fn reservations(&mut self, r: BTreeMap<(u8, u8), u64>) -> io::Result<()> {
+        if r == self.anchored.reservations {
+            return Ok(());
+        }
+        crate::failpoint::hit("anchor.reserve");
+        let next = Anchor { reservations: r, ..self.anchored.clone() };
+        self.advance("reservation advance", next)?;
+        crate::failpoint::hit("anchor.reserved");
+        Ok(())
+    }
+    /// The allocator file is durable with `reserved_through`: only after this
+    /// returns may a value of the new block be used (§2.1.3.5).
+    pub(crate) fn reserve(&mut self, kind: u8, blob: u8, reserved_through: u64) -> io::Result<()> {
+        self.check()?;
+        if !self.bound || kind == 1 {
+            return Ok(());
+        }
+        let mut r = self.anchored.reservations.clone();
+        if r.insert((kind, blob), reserved_through).is_none() {
+            return Err(bad());
+        }
+        self.reservations(r)
+    }
+    /// The manifest is durable: only after this returns is the commit reported
+    /// (§10.4.1). Hashes the bytes appended since the last advance.
+    pub(crate) fn commit(&mut self) -> io::Result<()> {
+        self.check()?;
+        let end = fs::metadata(&self.manifest)?.len();
+        if end == self.anchored.manifest_length {
+            return Ok(());
+        }
+        let (hash, last) = self.hash_from(self.hash.clone(), self.anchored.manifest_length, end)?;
+        if last != b'\n' {
+            return Err(bad());
+        }
+        crate::failpoint::hit("anchor.commit");
+        let next = Anchor { manifest_length: end, manifest_digest: hash.clone().finish(), ..self.anchored.clone() };
+        self.advance("commit advance", next)?;
+        self.hash = hash;
+        crate::failpoint::hit("anchor.committed");
+        Ok(())
+    }
 }
 fn generation(dir:&Path,root:&Root)->PathBuf{dir.join(format!("generation-{:016X}",root.generation_id))}
 fn header(g:&Path,root:&Root)->io::Result<Header>{let mut b=[0;64];File::open(g.join("frames/blob-00.stash"))?.read_exact(&mut b)?;let h=Header::decode(&b).map_err(sweep::err)?;if h.archive_id!=root.archive_id||h.generation_id!=root.generation_id{return Err(bad())}Ok(h)}

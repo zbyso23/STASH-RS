@@ -233,3 +233,11 @@ Working rule from 2026-12-05: SPEC.md is normative; what SPEC leaves open is fix
 - Writes, compaction, GC and allocator re-initialization are refused for HARDENED archives until 3c/3d.
 - Raw recovery calls a generation of a HARDENED archive authoritative only when `-anchor` names it (§11.8); Go labels it by `root.current`. `salvage` warns that its output is STANDARD.
 - Evidence: tests/f3b_hardened_open.rs, tests/f3b_cli.rs (with `STASH_GO`: archives created by either side, written by Go, read identically after put, rm, compact).
+
+### Phase 3c status (2026-12-22) — DONE: HARDENED writes
+- `hardened::Writer` is the anchor side of a writer session. A new allocator block is usable only after its file is durable and the anchor covers it (§2.1.3.5); a commit is reported only after the anchor covers the manifest (§10.4.1). Blocks are 2^16 (2^8 for group ids), so a session makes one reservation advance per allocator; a batch is one commit advance.
+- Cold start: local allocators below the anchor stop the writer (`-acknowledge-allocator-rollback` continues from the anchored values); local values above it are anchored first. Unanchored manifest bytes are dropped with a warning, or kept with `-adopt-unanchored` after every version they make live was read completely.
+- After an anchor error the writer refuses everything until it is reopened, because the outcome of the advance is unknown. New for STANDARD too: a session stops after a frame or manifest write that failed half-way instead of appending behind the torn bytes.
+- A writer verifies the anchored generation and installs `root.current` when it is missing or older (interrupted creation or switch).
+- Still refused on HARDENED archives: compaction, GC (3d), `reinit-alloc`.
+- Evidence: tests/f3c_hardened_write.rs (an outage at each of the first 12 advances, with and without effect), tests/f3c_crash.rs (126 process crashes at every boundary of put and rm, SECURE with parity and FAST; what was reported is there, no nonce twice; with `STASH_GO` the Go writer also takes over from each crash state and Go verifies the Rust recovery).

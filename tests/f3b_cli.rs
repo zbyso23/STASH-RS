@@ -48,7 +48,9 @@ fn command_line() {
     no(&["create", "c", "-policy", "hardened"], "anchor");
     assert!(!t.0.join("c").exists());
     fs::write(t.0.join("f"), b"x").unwrap();
-    no(&["put", "-anchor", "anc", "arch", "f"], "read-only");
+    no(&["put", "arch", "f"], "pass -anchor");
+    ok(&["put", "-anchor", "anc", "arch", "f"]);
+    no(&["compact", "-anchor", "anc", "arch"], "not supported on HARDENED");
     assert!(ok(&["recover", "arch"]).contains("not checked against the generation anchor"));
     assert!(ok(&["recover", "-anchor", "anc", "arch"]).contains("generation 0 (generation anchor)"));
     fs::remove_file(t.0.join("arch/policy.hardened")).unwrap();

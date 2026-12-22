@@ -251,24 +251,18 @@ fn policy_never_downgrades() {
     assert!(ar.snapshot().is_err() && ar.put("x", 1, &mut &b"x"[..]).is_err());
 }
 
-/// Until phase 3c nothing may write: every commit needs an anchor advance.
+/// What does not go through the anchor yet is refused.
 #[test]
-fn writes_are_refused_and_change_nothing() {
+fn unsupported_operations_change_nothing() {
     for p in PROFILES {
         let t = Temp::new(&format!("write-{p:?}"));
         let d = t.0.join("a");
         let (a, _) = hardened(&d, p, None);
         let ar = open(&d, p, &a).unwrap();
         let before = capture(&d, &root(&d)).unwrap();
-        let x = || &b"x"[..];
-        assert!(ar.put("x", 1, &mut x()).is_err());
-        assert!(ar.put_stream("x", &mut x()).is_err());
-        assert!(ar.writer().is_err());
-        assert!(ar.delete("a").is_err());
-        assert!(ar.compact(false).is_err());
-        assert!(ar.compact_online(false, || Ok(())).is_err());
-        assert!(ar.reinit_allocators().is_err());
-        assert!(ar.gc().is_err());
+        for e in [ar.compact(false).err().unwrap(), ar.compact_online(false, || Ok(())).err().unwrap(), ar.reinit_allocators().err().unwrap(), ar.gc().err().unwrap()] {
+            assert!(matches!(kind(&e), PolicyError::Unsupported(_)), "{e}");
+        }
         assert_eq!(capture(&d, &root(&d)).unwrap(), before);
     }
 }

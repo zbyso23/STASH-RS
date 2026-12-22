@@ -6,8 +6,9 @@ Open work only. What is done is recorded in [docs/ROADMAP_S2.md](docs/ROADMAP_S2
 
 - [x] 3a. Anchor provider: the Go file format and advance rules (`STANCHOR`, CRC32C), `policy.hardened` marker. Replaces the private `STANCH01` format.
 - [x] 3b. `create -anchor`; authoritative open (root digest, manifest prefix); a reader ignores unanchored bytes; no open without the anchor.
-- [ ] 3c. Writer: reservation advance before the first use of a block, commit advance before success is reported, adopt or truncate an unanchored tail.
-- [ ] 3d. Anchored switch, installing the root after a crash between anchor and root (3b only reads such an archive), GC.
+- [x] 3c. Writer: reservation advance before the first use of a block, commit advance before success is reported, adopt or truncate an unanchored tail.
+- [ ] 3d. Anchored switch (compaction), GC. Installing the root after a crash is done in 3c.
+- [ ] `reinit-alloc` on HARDENED archives: never below the anchored reservations.
 - [ ] 3e. `enroll`, `leave-hardened`, `authorize`; crash points at every step; every item of SPEC §17.11; Go interoperability.
 
 ## Phase 4 — remaining conformance

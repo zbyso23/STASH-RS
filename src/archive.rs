@@ -3,8 +3,8 @@
 //! allocator kind of §2.1.3), reads use `UnifiedSnapshot::open_detected`.
 //!
 //! A HARDENED archive is opened only with its Generation Anchor, never silently
-//! as STANDARD (§15A.2). It can be created and read; writing is refused until
-//! commits advance the anchor (§10.4.1).
+//! as STANDARD (§15A.2). Compaction, GC and allocator re-initialization of
+//! HARDENED archives are not supported yet.
 use crate::{
     hardened::{self, GenerationAnchor, Policy, PolicyError},
     core::BlobReader,
@@ -137,9 +137,15 @@ pub struct OpenOptions {
     /// the Generation Anchor of a HARDENED archive (§2.1.2)
     pub anchor: Option<Arc<dyn GenerationAnchor>>,
     pub policy: Policy,
+    /// a writer keeps manifest records beyond the anchored length, after complete
+    /// validation, instead of dropping them (§10.4.1): an operator decision
+    pub adopt_unanchored: bool,
+    /// a writer continues from the anchored reservations when the local Allocator
+    /// State lies below them (§2.1.3.5): an operator decision after review
+    pub acknowledge_allocator_rollback: bool,
 }
 
-/// An open archive (HARDENED: read-only so far). Every call reopens the current state (cooperative
+/// An open archive. Every call reopens the current state (cooperative
 /// writer lock per mutation), like the Go CLI's one-command-per-process use.
 pub struct Archive {
     dir: PathBuf,
@@ -149,6 +155,8 @@ pub struct Archive {
     /// opened without the key of an encrypted archive: health records only
     keyless: bool,
     anchor: Option<Arc<dyn GenerationAnchor>>,
+    adopt_unanchored: bool,
+    acknowledge_allocator_rollback: bool,
     /// the anchored state last verified completely because `root.current` did
     /// not name it
     verified: Mutex<Option<crate::anchor::Anchor>>,
@@ -197,7 +205,7 @@ impl Archive {
             }
             Ok(())
         })?;
-        Ok((Self { dir: dir.to_path_buf(), profile, key, limits, keyless: false, anchor, verified: Mutex::new(None) }, tolerant))
+        Ok((Self { dir: dir.to_path_buf(), profile, key, limits, keyless: false, anchor, adopt_unanchored: false, acknowledge_allocator_rollback: false, verified: Mutex::new(None) }, tolerant))
     }
 
     /// Open an existing archive. The key is required exactly when the header
@@ -235,7 +243,7 @@ impl Archive {
         if keyless && !health_only {
             return Err(invalid("the archive is encrypted: a key is needed (-key-file or STASH_KEY)"));
         }
-        let ar = Self { dir: dir.to_path_buf(), profile: i.profile(), key: o.key.unwrap_or([0; 32]), limits: o.limits, keyless, anchor: o.anchor, verified: Mutex::new(None) };
+        let ar = Self { dir: dir.to_path_buf(), profile: i.profile(), key: o.key.unwrap_or([0; 32]), limits: o.limits, keyless, anchor: o.anchor, adopt_unanchored: o.adopt_unanchored, acknowledge_allocator_rollback: o.acknowledge_allocator_rollback, verified: Mutex::new(None) };
         ar.info()?; // a generation the root does not name is verified now
         Ok(ar)
     }
@@ -280,12 +288,21 @@ impl Archive {
         }
     }
 
-    /// Every commit of a HARDENED archive needs an anchor advance (§10.4.1).
-    fn writable(&self) -> io::Result<()> {
+    /// Operations that do not go through the anchor yet.
+    fn standard_only(&self, op: &'static str) -> io::Result<()> {
         if self.anchor.is_some() {
-            return Err(PolicyError::ReadOnly.into());
+            return Err(PolicyError::Unsupported(op).into());
         }
         hardened::check_policy(&self.dir, None, Policy::Auto)
+    }
+
+    /// Complete an interrupted creation or switch (§2.1.2.1, §13.6.1): when
+    /// `root.current` does not name the anchored generation, verify that
+    /// generation completely and install its root.
+    fn complete_root(&self, a: &dyn GenerationAnchor) -> io::Result<()> {
+        let _lock = crate::sweep::gate(&self.dir)?;
+        let at = self.resolve(a)?;
+        if at.root_current { Ok(()) } else { hardened::install_root(&self.dir, &at) }
     }
 
     fn health_keys(&self, h: &Header) -> io::Result<Option<crate::health::HealthKeys>> {
@@ -381,33 +398,52 @@ impl Archive {
     /// Store one object of exactly `length` bytes; returns its `file_ver`.
     /// Store one object of exactly `length` bytes; returns its `file_ver`.
     pub fn put(&self, path: &str, length: u64, reader: &mut dyn Read) -> io::Result<u64> {
-        self.writable()?;
+        if self.anchor.is_some() {
+            return self.session(|w| w.put(path, length, reader));
+        }
         profiles::append_profile_transaction(&self.dir, self.profile, &self.key, path, length, reader, self.limits.budget, self.limits.max_records, self.limits.batch)
     }
 
     /// Store one object from a stream of unknown length (Go `PutReader`).
     pub fn put_stream(&self, path: &str, reader: &mut dyn Read) -> io::Result<u64> {
-        self.writable()?;
+        if self.anchor.is_some() {
+            return self.session(|w| w.put_stream(path, reader));
+        }
         profiles::append_profile_stream(&self.dir, self.profile, &self.key, path, reader, self.limits.budget, self.limits.max_records, self.limits.batch)
     }
 
     /// A writer session for many operations with one cold start (Go `OpenWriter`).
     /// The open settles prepared health records by the root.
     pub fn writer(&self) -> io::Result<ArchiveWriter> {
-        self.writable()?;
         if self.keyless {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
         }
-        let w = profiles::ProfileWriter::open(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, self.limits.batch)?;
-        let i = self.info()?;
-        crate::health::settle(&self.dir, i.generation)?;
-        let markers = crate::health::Markers::open(&self.dir, i.generation, true)?;
-        let hk = self.health_keys(&i.header)?;
+        let binding = match &self.anchor {
+            Some(a) => {
+                self.complete_root(a.as_ref())?;
+                Some(hardened::Binding { anchor: a.clone(), adopt_unanchored: self.adopt_unanchored, acknowledge_allocator_rollback: self.acknowledge_allocator_rollback })
+            }
+            None => None,
+        };
+        let w = profiles::ProfileWriter::open_bound(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, self.limits.batch, binding.as_ref())?;
+        let generation = w.header().generation_id;
+        crate::health::settle(&self.dir, generation)?;
+        let markers = crate::health::Markers::open(&self.dir, generation, true)?;
+        let hk = self.health_keys(w.header())?;
         Ok(ArchiveWriter { w, markers, hk })
+    }
+    /// One operation in a session of its own.
+    fn session<T>(&self, f: impl FnOnce(&mut ArchiveWriter) -> io::Result<T>) -> io::Result<T> {
+        let mut w = self.writer()?;
+        let r = f(&mut w)?;
+        w.close()?;
+        Ok(r)
     }
 
     pub fn delete(&self, path: &str) -> io::Result<()> {
-        self.writable()?;
+        if self.anchor.is_some() {
+            return self.session(|w| w.delete(path));
+        }
         profiles::delete_profile(&self.dir, self.profile, &self.key, path, self.limits.budget, self.limits.max_records)
     }
 
@@ -421,7 +457,7 @@ impl Archive {
     /// Compaction, optionally an Emergency Pruning (§13.9) that gives up the
     /// committed data that can be neither found nor rebuilt.
     pub fn compact_with(&self, keep_old: bool, prune: Option<&profiles::PruneAuth>) -> io::Result<(crate::sweep::StagedGeneration, Option<crate::health::PruneReport>, Vec<u64>)> {
-        self.writable()?;
+        self.standard_only("compact")?;
         if self.keyless {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
         }
@@ -435,7 +471,7 @@ impl Archive {
     /// gate, `during` may write; writes after the Mark are merged at the
     /// freeze. Returns the staged generation and the number of delta paths.
     pub fn compact_online(&self, keep_old: bool, during: impl FnMut() -> io::Result<()>) -> io::Result<(crate::sweep::StagedGeneration, usize, Vec<u64>)> {
-        self.writable()?;
+        self.standard_only("compact")?;
         if self.keyless {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
         }
@@ -449,13 +485,13 @@ impl Archive {
     /// Conservative re-initialization of missing or corrupt Allocator State
     /// files (SPEC §2.1.3.4); returns the log lines (empty: nothing to do).
     pub fn reinit_allocators(&self) -> io::Result<Vec<String>> {
-        self.writable()?;
+        self.standard_only("reinit-alloc")?;
         profiles::reinit_allocators(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records)
     }
 
     /// Remove every older generation that GC may collect; returns removed ids.
     pub fn gc(&self) -> io::Result<Vec<u64>> {
-        self.writable()?;
+        self.standard_only("gc")?;
         let cur = self.info()?.generation;
         let mut removed = crate::sweep::collect_retired(&self.dir)?;
         for g in generations(&self.dir)? {
@@ -588,6 +624,11 @@ impl ArchiveWriter {
     pub fn sealed(&self) -> Vec<u8> {
         self.w.sealed()
     }
+    /// Manifest bytes beyond the anchored length found at the open of a HARDENED
+    /// archive: (truncated, adopted).
+    pub fn unanchored(&self) -> (u64, u64) {
+        self.w.unanchored()
+    }
     /// Store one object; a small one (up to `pack_max`) goes into a PACKED
     /// frame like Go `Put` (SPEC §8).
     pub fn put(&mut self, path: &str, length: u64, reader: &mut dyn Read) -> io::Result<u64> {
@@ -616,6 +657,8 @@ impl ArchiveWriter {
     /// Delete the live version; for a path without one whose version an
     /// Emergency Pruning gave up, durably acknowledge the loss (§13.9).
     pub fn delete(&mut self, path: &str) -> io::Result<()> {
+        // a stopped writer must not acknowledge a loss either
+        self.w.check()?;
         match self.w.delete(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && self.markers.lookup(self.hk.as_ref(), path)?.is_some() => self.markers.clear(self.hk.as_ref(), path),
             r => r,
