@@ -311,3 +311,5 @@ Where the time goes (tools/sample.py):
 Rust is ahead where a command stores many small files: they share PACKED frames and one commit, Go commits file by file.
 
 The Go reference had the same kind of defect elsewhere: reads of a lost blob were quadratic (fixed in `4d22e6d`: 60,000 objects, a lost data blob, `get` of the last object over 120 s to 0.3 s, `verify` over 90 s to 7 s; Rust 0.4 s and 5.4 s). It also placed rebuilt members by the formula Rust had: an archive written by Rust lost 28 extents after repairs of two lost blobs with the old Go, none with the new one.
+
+S3 done (2026-12-22): `crate::blake3` uses the vendored `blake3` crate with `hw-accel` (default), the portable code otherwise; tests/rs6q_blake3_stream.rs compares both at all lengths up to 2,100 bytes and around chunk and tree boundaries up to 1 MiB. 600 MB, FAST, before / after / Go: `put` 3.5 / 1.0 / 0.9 s, `get` 2.4 / 0.3 / 0.4 s; with XOR 3+1 `put` 8.3 / 1.8 / 1.6 s. So most of what the table charges to parity (S4) was hashing.

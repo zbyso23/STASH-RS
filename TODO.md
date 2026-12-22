@@ -25,18 +25,18 @@ Open work only. What is done is recorded in [docs/ROADMAP_S2.md](docs/ROADMAP_S2
 - [x] Finding a lost small object starts at the place the index gives.
 - [ ] Extents that are lost for good are listed in memory by an Emergency Pruning.
 
-## Phase 5b — speed (measured 2026-12-22, details in docs/ROADMAP_S2.md)
+## Phase 5b — speed
 
-In this order; each step is done when `tools/bench-cli.sh` shows the target and no test changed its meaning.
+Measured with `tools/bench-cli.sh` (docs/ROADMAP_S2.md). A step is done when the script shows the target and no test changed its meaning. In this order:
 
-- [ ] S1. Small objects: a PACKED frame is verified and decoded again for every object in it (~690 per frame). `verify` over 80 s against 1–1.6 s in Go, GC after `compact` 87 s against 2 s. Keep the last decoded frames in the snapshot, bounded by the budget. Target: `verify`, `export`, `compact` not slower than Go.
-- [ ] S2. GC after a compaction reads the whole new generation again. The compaction has just verified it: let GC trust that check in the same session.
-- [ ] S3. BLAKE3 of payloads uses our scalar code although the SIMD crate is already linked. FAST: `get` of 600 MB 2.3 s against 0.4 s, `put` 3.2 s against 0.8 s. Use the crate in the full build, keep the scalar code for the build without native libraries, compare both in a test.
-- [ ] S4. `put` with parity: 8.1 s against 1.7 s for 600 MB. SIMD or table-of-nibbles GF(256) without `unsafe` outside the isolated crates, parity of a group on several threads, fewer copies.
-- [ ] S5. Manifest replay (every open): 200,000 objects 1.2–1.6 s against 0.6–0.7 s. Half of it is inserting into scratch tables: bulk-load in memory, parse without a tree of `J` values per line.
-- [ ] S6. `recover` of a large archive: 6–9 s against 4 s. A quarter is opening iterators (`kvtab::MergeIter::new`), a quarter the manifest labels.
-- [ ] S7. Pipeline on several threads: read, compress/seal, write of `put`; decode ahead for `get` and `export`.
-- [ ] S8. A CI job that fails when a command gets more than twice as slow relative to Go as recorded.
+- [x] **S3. BLAKE3 with SIMD.** Payload hashes used our scalar code. FAST, 600 MB: `get` 2.4 s → 0.3 s (Go 0.4 s), `put` 3.5 s → 1.0 s (Go 0.9 s).
+- [ ] **S1. Read a frame with many small objects once.** ~690 small files share one PACKED frame; every read verifies and decodes the whole frame again. `verify` of 20,000 files 80–100 s, Go 1–4 s; `export` alike. Fix: keep the last decoded frames in the snapshot, bounded by the budget. Target: not slower than Go.
+- [ ] **S2. No second full read after a compaction.** GC reads the whole new generation again although the compaction has just verified it (`compact` 87 s, Go 2 s; most of it is S1). Fix: GC in the same session trusts that check.
+- [ ] **S5. Faster opening.** Every command replays the manifest: 200,000 objects 1.2–1.6 s, Go 0.6–0.7 s. Fix: bulk-load the tables, parse lines without a tree of values.
+- [ ] **S6. Faster `recover`.** Large archive 6–9 s, Go 4 s. Fix: cheaper iterators, one pass for the manifest labels.
+- [ ] **S7. Use several threads for `put`, `get` and `export`.** Reading, compression and encryption, and writing run one after another.
+- [ ] **S4. Faster parity.** After S3 only a little behind: XOR `put` 1.8 s, Go 1.6 s; RS 4+2 2.5 s, Go 2.0 s. Fix: SIMD GF(256) in an isolated crate, fewer copies.
+- [ ] **S8. A guard in CI** that fails when a command gets twice as slow relative to Go as recorded.
 
 ## Phase 6 — release
 

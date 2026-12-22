@@ -7,7 +7,7 @@ Crates are vendored in `vendor/` (`.cargo/config.toml`) so `cargo --offline` bui
 
 | Dependency | Version | Kind | Why |
 |---|---|---|---|
-| `blake3` | 1.x (see Cargo.lock) | crates.io | P3: keyed BLAKE3 MACs authenticating kvtab scratch blocks (Go uses zeebo/blake3 keyed the same way); SIMD speed for archive-scale scratch I/O |
+| `blake3` | 1.x (see Cargo.lock) | crates.io | P3: keyed BLAKE3 MACs authenticating kvtab scratch blocks (Go uses zeebo/blake3 keyed the same way); SIMD speed for archive-scale scratch I/O. Since 2026-12-22 also payload hashes (`hw-accel`); without it the own portable code |
 | (transitive) `arrayvec`, `constant_time_eq`, `cfg-if`, `cpufeatures`, `cc`, `shlex`, `find-msvc-tools`, `libc`, `rustversion` | Cargo.lock | crates.io | dependencies of `blake3` (`cc` builds its assembly) |
 | `serde_json` | 1.x (see Cargo.lock) | crates.io | P5: health records (`health/prune-*.jsonl`) are Go `encoding/json` lines; parsing them (and Go's record fields with unknown extras) without a hand-written JSON parser |
 | (transitive) `serde`, `serde_core`, `serde_derive`, `syn`, `quote`, `proc-macro2`, `unicode-ident`, `itoa`, `memchr`, `zmij` | Cargo.lock | crates.io | dependencies of `serde_json` |
@@ -28,7 +28,7 @@ primitive.
 |---|---|---|
 | `sha2`, `hmac`, `hkdf` | 0.10 / 0.12 / 0.12 | RustCrypto SHA-256, HMAC-SHA-256, HKDF-SHA-256 (production: own SHA-256, own HMAC/HKDF) |
 | `aes-gcm` | 0.10 | RustCrypto AES-256-GCM (production: OpenSSL) |
-| `blake3` | 1.x | reference BLAKE3 (production: own BLAKE3 for payload hashes) |
+| `blake3` | 1.x | reference BLAKE3 (production uses the same crate with `hw-accel`; the own portable code is compared with it in tests/rs6q_blake3_stream.rs) |
 | `unicode-normalization` | =0.1.22 | Unicode 15.0.0 NFC/NFD, combining classes, compositions (replaces Python unicodedata) |
 | `serde_json` (`preserve_order`) | 1.x | reads the Go fixture JSON in key order |
 | (transitive) `aead`, `aes`, `cipher`, `ctr`, `ghash`, `polyval`, `universal-hash`, `digest`, `block-buffer`, `crypto-common`, `generic-array`, `typenum`, `inout`, `subtle`, `opaque-debug`, `cpufeatures` 0.2, `rand_core`, `getrandom` 0.2, `wasi`, `version_check`, `tinyvec`, `indexmap`, `hashbrown`, `foldhash` | see tools/golden-gen/Cargo.lock | dependencies of the above |
