@@ -579,7 +579,9 @@ fn write_add_record(
 /// the stored sorted file, searched by positional reads, plus frames found by a
 /// verified forward scan after its end (a lagging index, §10.5.1). A missing or
 /// invalid index is rebuilt by a verified raw scan into a scratch file.
-pub(crate) struct BlobIndex{h:Header,file:Option<(File,u64)>,extra:Vec<IndexRecord>,scratch:Option<std::path::PathBuf>}
+pub(crate) struct BlobIndex{h:Header,file:Option<(File,u64)>,extra:Vec<IndexRecord>,scratch:Option<std::path::PathBuf>,
+    /// frame hash of every `step`-th record of the file: one block is read per lookup
+    fence:Vec<[u8;32]>,step:u64}
 impl Drop for BlobIndex{fn drop(&mut self){if let Some(p)=&self.scratch{let _=fs::remove_file(p);}}}
 impl BlobIndex{
     pub(crate) fn len(&self)->u64{self.file.as_ref().map_or(0,|f|f.1)+self.extra.len() as u64}
@@ -589,17 +591,32 @@ impl BlobIndex{
         #[cfg(not(unix))]{let mut f=f;f.seek(SeekFrom::Start(64+64*i))?;f.read_exact(&mut raw)?;}
         IndexRecord::decode(&raw,&self.h).map_err(err!())
     }
+    /// `n` stored records from record `i` on.
+    fn block(&self,i:u64,n:u64)->io::Result<Vec<u8>>{
+        let (f,_)=self.file.as_ref().ok_or_else(bad)?;let mut raw=vec![0u8;(n*64) as usize];
+        #[cfg(unix)]{use std::os::unix::fs::FileExt;f.read_exact_at(&mut raw,64+64*i)?;}
+        #[cfg(not(unix))]{let mut f=f;f.seek(SeekFrom::Start(64+64*i))?;f.read_exact(&mut raw)?;}
+        Ok(raw)
+    }
     /// Records with this frame hash (every candidate is still validated on use).
-    pub(crate) fn candidates(&self,hash:&[u8;32])->io::Result<Vec<IndexRecord>>{
-        let mut out=Vec::new();
+    pub(crate) fn candidates(&self,hash:&[u8;32])->io::Result<Vec<IndexRecord>>{let mut out=Vec::new();self.each_candidate(hash,|r|{out.push(r);Ok(true)})?;Ok(out)}
+    /// The first `n` of them: repeated content has any number.
+    fn some_candidates(&self,hash:&[u8;32],n:usize)->io::Result<Vec<IndexRecord>>{let mut out=Vec::new();self.each_candidate(hash,|r|{out.push(r);Ok(out.len()<n)})?;Ok(out)}
+    fn each_candidate(&self,hash:&[u8;32],mut f:impl FnMut(IndexRecord)->io::Result<bool>)->io::Result<()>{
         if let Some((_,n))=&self.file{
-            let (mut lo,mut hi)=(0u64,*n);
-            while lo<hi{let mid=lo+(hi-lo)/2;if self.record(mid)?.frame_hash<*hash{lo=mid+1}else{hi=mid}}
-            let mut i=lo;while i<*n{let r=self.record(i)?;if r.frame_hash!=*hash{break;}out.push(r);i+=1;}
+            // the first record >= hash is behind the last sample below it
+            let p=self.fence.partition_point(|x|x<hash) as u64;
+            let (mut lo,mut hi)=(p.saturating_sub(1)*self.step,(*n).min(p*self.step+1));
+            while hi-lo>FENCE_STEP+1{let mid=lo+(hi-lo)/2;if self.record(mid)?.frame_hash<*hash{lo=mid+1}else{hi=mid+1}}
+            'search:while lo<*n{
+                let k=(hi.max(lo+1).min(*n)-lo).min(FENCE_STEP+1);let b=self.block(lo,k)?;
+                for raw in b.chunks_exact(64){match raw[..32].cmp(&hash[..]){std::cmp::Ordering::Less=>{}std::cmp::Ordering::Equal=>if !f(IndexRecord::decode(raw,&self.h).map_err(err!())?)?{return Ok(())},std::cmp::Ordering::Greater=>break 'search}}
+                lo+=k;hi=lo+FENCE_STEP;
+            }
         }
         let a=self.extra.partition_point(|r|r.frame_hash<*hash);
-        out.extend(self.extra[a..].iter().take_while(|r|r.frame_hash==*hash).cloned());
-        Ok(out)
+        for r in self.extra[a..].iter().take_while(|r|r.frame_hash==*hash){if !f(r.clone())?{break;}}
+        Ok(())
     }
     /// Every record, sorted by (frame_hash, physical_offset), streamed.
     pub(crate) fn for_each_sorted(&self,mut f:impl FnMut(IndexRecord)->io::Result<()>)->io::Result<()>{
@@ -616,6 +633,9 @@ impl BlobIndex{
         Ok(())
     }
 }
+const FENCE_STEP:u64=64;
+/// Distance of the samples of an index of `n` records: at most 16384 samples.
+fn fence_step(n:u64)->u64{n.div_ceil(16384).max(FENCE_STEP)}
 /// Scratch table configuration for archive-scale working state (P3): a share of
 /// the working budget in memory, the rest spilled to the system temp directory.
 pub(crate) fn scratch_cfg(budget:usize)->crate::kvtab::Config{crate::kvtab::Config{mem_limit:(budget/16).clamp(1<<20,64<<20),scratch:Some(std::env::temp_dir())}}
@@ -625,7 +645,7 @@ impl Slots{fn new(blob_len:u64)->Self{Self(vec![0;(blob_len/4096/64+1) as usize]
 /// Structural validation of the stored index by one streaming pass (§10.5.1).
 /// Returns the file, its record count and the indexed end, or `None` when it is
 /// missing, malformed, stale, identity-mismatched or unsorted.
-fn open_stored_index(g:&Path,h:&Header,b:u8,blob_len:u64,max_records:usize)->io::Result<Option<(File,u64,u64)>>{
+fn open_stored_index(g:&Path,h:&Header,b:u8,blob_len:u64,max_records:usize)->io::Result<Option<(File,u64,u64,Vec<[u8;32]>)>>{
     let f=match File::open(g.join(format!("index/blob-{b:02X}.idx"))){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
     let mut r=std::io::BufReader::with_capacity(1<<16,&f);
     let mut raw=[0;64];if r.read_exact(&mut raw).is_err(){return Ok(None);}
@@ -633,22 +653,31 @@ fn open_stored_index(g:&Path,h:&Header,b:u8,blob_len:u64,max_records:usize)->io:
     let Ok(size)=ih.file_size() else{return Ok(None)};
     if ih.archive_id!=h.archive_id||ih.generation_id!=h.generation_id||ih.blob_ordinal!=b||ih.hash_id!=h.hash_id||ih.record_count>max_records as u64||ih.record_count>blob_len.saturating_sub(64)/4096||size!=f.metadata()?.len(){return Ok(None);}
     let mut slots=Slots::new(blob_len);let mut end=64u64;let mut prev:Option<([u8;32],u64)>=None;
-    for _ in 0..ih.record_count{
+    let step=fence_step(ih.record_count);let mut fence=Vec::new();
+    for i in 0..ih.record_count{
         r.read_exact(&mut raw)?;let Ok(x)=IndexRecord::decode(&raw,h) else{return Ok(None)};
         if !slots.insert(x.physical_offset)||prev.is_some_and(|p|p>=(x.frame_hash,x.physical_offset)){return Ok(None);}
-        prev=Some((x.frame_hash,x.physical_offset));
+        prev=Some((x.frame_hash,x.physical_offset));if i%step==0{fence.push(x.frame_hash);}
         let Some(e)=u64::from(x.frame_quanta).checked_mul(QUANTUM).and_then(|n|n.checked_add(x.physical_offset)) else{return Ok(None)};
         if e>blob_len{return Ok(None);}end=end.max(e);
     }
-    drop(r);Ok(Some((f,ih.record_count,end)))
+    drop(r);Ok(Some((f,ih.record_count,end,fence)))
+}
+/// The offset the index file of a lost blob gives for a payload hash; only a hint.
+fn stored_offset(g:&Path,h:&Header,b:u8,hash:&[u8;32])->Option<u64>{
+    let mut f=File::open(g.join(format!("index/blob-{b:02X}.idx"))).ok()?;let mut raw=[0u8;64];f.read_exact(&mut raw).ok()?;
+    let ih=IndexHeader::decode(&raw).ok()?;if ih.archive_id!=h.archive_id||ih.generation_id!=h.generation_id||ih.file_size().ok()?!=f.metadata().ok()?.len(){return None;}
+    let (mut lo,mut hi)=(0,ih.record_count);
+    while lo<hi{let mid=lo+(hi-lo)/2;f.seek(SeekFrom::Start(64+64*mid)).ok()?;f.read_exact(&mut raw).ok()?;let r=IndexRecord::decode(&raw,h).ok()?;match r.frame_hash.cmp(hash){std::cmp::Ordering::Less=>lo=mid+1,std::cmp::Ordering::Equal=>return Some(r.physical_offset),std::cmp::Ordering::Greater=>hi=mid}}
+    None
 }
 /// The index of blob `b` (see `BlobIndex`).
 pub(crate) fn load_index(g:&Path,h:&Header,keys:&crate::crypto::Keys,b:u8,max_records:usize,budget:usize)->io::Result<BlobIndex>{
     let path=g.join(format!("frames/blob-{b:02X}.stash"));
     let blob_len=fs::metadata(&path)?.len();
     let frame_budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
-    if let Some((file,count,end))=open_stored_index(g,h,b,blob_len,max_records)?{
-        if end==blob_len{return Ok(BlobIndex{h:h.clone(),file:Some((file,count)),extra:vec![],scratch:None});}
+    if let Some((file,count,end,fence))=open_stored_index(g,h,b,blob_len,max_records)?{
+        if end==blob_len{return Ok(BlobIndex{h:h.clone(),file:Some((file,count)),extra:vec![],scratch:None,fence,step:fence_step(count)});}
         // lagging: verified forward scan from the indexed end to the end of the blob
         let mut br=crate::core::BlobReader::open(File::open(&path)?,h.max_frame_size()).map_err(err!())?;
         let mut extra=Vec::new();let mut off=end;let mut clean=true;
@@ -658,7 +687,7 @@ pub(crate) fn load_index(g:&Path,h:&Header,keys:&crate::crypto::Keys,b:u8,max_re
             extra.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:off,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal});
             off=off.checked_add(raw.len() as u64).ok_or_else(bad)?;
         }
-        if clean&&off==blob_len{extra.sort_by_key(|r|(r.frame_hash,r.physical_offset));return Ok(BlobIndex{h:h.clone(),file:Some((file,count)),extra,scratch:None});}
+        if clean&&off==blob_len{extra.sort_by_key(|r|(r.frame_hash,r.physical_offset));return Ok(BlobIndex{h:h.clone(),file:Some((file,count)),extra,scratch:None,fence,step:fence_step(count)});}
     }
     // missing, invalid, or a lagging tail that is damaged: rebuild by a verified raw scan
     let reader=crate::core::BlobReader::open(File::open(&path)?,h.max_frame_size()).map_err(err!())?;
@@ -670,7 +699,7 @@ pub(crate) fn load_index(g:&Path,h:&Header,keys:&crate::crypto::Keys,b:u8,max_re
 /// An index held in memory, or in a scratch file when it is large.
 fn index_of(h:&Header,b:u8,mut index:Vec<IndexRecord>)->io::Result<BlobIndex>{
     index.sort_by_key(|r|(r.frame_hash,r.physical_offset));
-    if index.len()<=65536{return Ok(BlobIndex{h:h.clone(),file:None,extra:index,scratch:None});}
+    if index.len()<=65536{return Ok(BlobIndex{h:h.clone(),file:None,extra:index,scratch:None,fence:vec![],step:FENCE_STEP});}
     // large: a sorted index file in scratch space (never written into the archive)
     let mut rnd=[0u8;8];File::open("/dev/urandom")?.read_exact(&mut rnd)?;
     let sp=std::env::temp_dir().join(format!("stash-index-{}-{}.idx",std::process::id(),hex(&rnd)));
@@ -678,7 +707,8 @@ fn index_of(h:&Header,b:u8,mut index:Vec<IndexRecord>)->io::Result<BlobIndex>{
     #[cfg(unix)]std::os::unix::fs::OpenOptionsExt::mode(&mut o,0o600);
     let f=o.open(&sp)?;
     {let mut w=std::io::BufWriter::new(&f);w.write_all(&IndexHeader{generation_id:h.generation_id,archive_id:h.archive_id,blob_ordinal:b,hash_id:h.hash_id,record_count:index.len() as u64}.encode().map_err(err!())?)?;for r in &index{w.write_all(&r.encode().map_err(err!())?)?;}w.flush()?;}
-    Ok(BlobIndex{h:h.clone(),file:Some((f,index.len() as u64)),extra:vec![],scratch:Some(sp)})
+    let step=fence_step(index.len() as u64);
+    Ok(BlobIndex{h:h.clone(),file:Some((f,index.len() as u64)),extra:vec![],scratch:Some(sp),fence:index.iter().step_by(step as usize).map(|r|r.frame_hash).collect(),step})
 }
 /// The records a blob really holds, found by its Prefixes and frame tails: a
 /// lookup that fails in the index must not report the frame as missing before
@@ -800,6 +830,10 @@ pub struct ProfileSnapshot {
     repairs: crate::parity_read::RepairStats,
     /// blobs whose index was compared with a scan after a failed lookup
     scanned: BTreeSet<u8>,
+    /// frames that share a payload hash with many others
+    twins: Option<Twins>,
+    /// the generation directory
+    g: std::path::PathBuf,
 }
 impl ProfileSnapshot {
     pub fn open(
@@ -889,7 +923,7 @@ impl ProfileSnapshot {
             let _=metadata_used;
             indices.push(Some(index));
         }
-        Ok(Self{_lease:lease,objects,blobs,h,keys,indices,budget,tolerant,parity:None,repairs:Default::default(),scanned:BTreeSet::new()})
+        Ok(Self{_lease:lease,objects,blobs,h,keys,indices,budget,tolerant,parity:None,repairs:Default::default(),scanned:BTreeSet::new(),twins:None,g})
     }
     /// Number of extents (`loc` entries) of the live version.
     pub fn extents(&self, path: &str) -> Option<usize> {
@@ -1010,12 +1044,25 @@ impl ProfileSnapshot {
             return first;
         }
         self.indices[b as usize] = Some(found);
+        self.twins = None;
         self.lookup(path, ver, l, single)
     }
     fn lookup(&mut self, path: &str, ver: u64, l: &Location, single: bool) -> io::Result<(u64, crate::crypto::SecretBytes)> {
         let &(b, hash, _, _) = l;
         let index = self.indices.get(b as usize).and_then(Option::as_ref).ok_or_else(bad)?;
-        let cands = index.candidates(&hash)?;
+        let mut cands = index.some_candidates(&hash, FEW_TWINS + 1)?;
+        if cands.len() > FEW_TWINS {
+            // repeated content: the frames are told apart once, not at every read
+            let file = self.blobs.get(b as usize).and_then(Option::as_ref).ok_or_else(bad)?;
+            if self.twins.is_none() { self.twins = Some(Twins::new(self.budget)?); }
+            let mut r = crate::core::BlobReader::open(file.try_clone()?, self.h.max_frame_size()).map_err(err!())?;
+            let budget = self.budget.max(usize::try_from(self.h.max_frame_size()).map_err(|_| bad())?);
+            let each = |f: &mut dyn FnMut(u64) -> io::Result<()>| index.each_candidate(&hash, |r| f(r.physical_offset).map(|_| true));
+            cands = match self.twins.as_mut().ok_or_else(bad)?.find(&self.h, &self.keys, &mut r, b, &hash, each, (path, ver, l.2, l.3), budget)? {
+                Some((r, true)) => vec![r],
+                _ => return Err(bad()), // none, or two frames for one extent
+            };
+        }
         let mut found = None;
         let mut failed = None;
         for r in &cands {
@@ -1097,7 +1144,8 @@ impl ProfileSnapshot {
         let k = self.h.parity_k as usize;
         let mut near: Vec<usize> = (i.saturating_sub(k)..loc.len().min(i + k + 1)).filter(|j| *j != i).collect();
         near.sort_by_key(|j| j.abs_diff(i));
-        let want = crate::parity_read::Want { hash: loc[i].1, path, file_ver: ver, offset: loc[i].2, near: near.into_iter().map(|j| loc[j].1).collect() };
+        let at = self.place(&loc[i])?;
+        let want = crate::parity_read::Want { hash: loc[i].1, path, file_ver: ver, offset: loc[i].2, near: near.into_iter().map(|j| loc[j].1).collect(), at };
         let raw = self.parity.as_mut().ok_or_else(bad)?.find(&self.keys, &want)?;
         let data = match raw {
             Some(raw) => self.extent_of(&raw, path, ver, &loc[i], loc.len() == 1)?,
@@ -1105,6 +1153,17 @@ impl ProfileSnapshot {
         };
         if data.is_some() { self.repairs.rebuilt += 1 } else { self.repairs.failed += 1 }
         Ok(data)
+    }
+    /// Where in its blob the index puts the frame of an extent, 0 to 1: a hint for the
+    /// search of its parity group. A lost blob is taken to be as long as the others.
+    fn place(&self, l: &Location) -> io::Result<Option<f64>> {
+        let len = |b: usize| self.blobs.get(b).and_then(Option::as_ref).and_then(|f| f.metadata().ok()).map(|m| m.len());
+        let b = l.0 as usize;
+        let (offset, end) = match self.indices.get(b).and_then(Option::as_ref) {
+            Some(i) => (i.some_candidates(&l.1, 1)?.first().map(|r| r.physical_offset), len(b)),
+            None => (stored_offset(&self.g, &self.h, l.0, &l.1), (0..self.blobs.len()).filter_map(len).max()),
+        };
+        Ok(offset.zip(end.filter(|e| *e > 0)).map(|(o, e)| o as f64 / e as f64))
     }
     /// What reads of this snapshot took from parity so far.
     pub fn repairs(&self) -> crate::parity_read::RepairStats {
@@ -1814,12 +1873,18 @@ fn settle_blob_tails(g:&Path,h:&Header,keys:&crate::crypto::Keys,objects:&profil
     let ends:BTreeMap<u8,u64>=tails.iter().map(|(b,e,_)|(*b,*e)).collect();
     let mut sealed=BTreeSet::<u8>::new();let mut referenced_groups=BTreeSet::<u32>::new();
     // every committed location must resolve, by frame identity, to a valid frame before E
+    let mut twins=Twins::new(budget)?;
     for o in objects.iter()?{
         let (path,ver,locs)=o?;
         for (b,hash,off,len) in &locs{
             let e=ends.get(b).copied().unwrap_or(u64::MAX);
             let mut found=false;
-            for r in blobs[*b as usize].base.candidates(hash)?.into_iter().filter(|r|r.physical_offset<e){
+            let index=&blobs[*b as usize].base;let mut cands=index.some_candidates(hash,FEW_TWINS+1)?;
+            if cands.len()>FEW_TWINS{
+                let mut r=crate::core::BlobReader::open(files[*b as usize].try_clone()?,h.max_frame_size()).map_err(err!())?;
+                cands=twins.find(h,keys,&mut r,*b,hash,|f|index.each_candidate(hash,|r|{if r.physical_offset<e{f(r.physical_offset)?;}Ok(true)}),(&path,ver,*off,*len),frame_budget)?.map(|x|x.0).into_iter().collect();
+            }
+            for r in cands.into_iter().filter(|r|r.physical_offset<e){
                 let raw=read(&mut files[*b as usize],r.physical_offset,u64::from(r.frame_quanta)*QUANTUM)?;
                 let Ok(part)=crate::regroup::frame_parts(h,keys,&raw,frame_budget) else{continue};
                 let packed=part.t.block_type==2;
@@ -2052,28 +2117,42 @@ fn profile_mark_fast(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_rec
     // verify a frame once; remember (record, digest)
     let mut add=|plan:&mut crate::kvtab::Table,readers:&mut Vec<crate::core::BlobReader<File>>,b:u8,r:&IndexRecord|->io::Result<bool>{
         let k=key(b,r.physical_offset);if plan.contains(&k)?{return Ok(true);}
-        let Ok(raw)=readers[b as usize].read_raw_at_bounded(r.physical_offset,h.max_frame_size()) else{return Ok(false)};
-        let Ok(t)=crate::profile_recovery::verify_member(&h,Some(&keys),&raw,frame_budget) else{return Ok(false)};
-        if (t.hash_payload,t.frame_ordinal,t.frame_quanta,t.block_type)!=(r.frame_hash,r.frame_ordinal,r.frame_quanta,r.block_type){return Ok(false);}
-        let mut v=r.encode().map_err(err!())?.to_vec();v.extend_from_slice(blake3::hash(&raw).as_bytes());plan.put(&k,&v)?;Ok(true)
+        let Some(d)=frame_digest(&h,&keys,&mut readers[b as usize],r,frame_budget) else{return Ok(false)};
+        let mut v=r.encode().map_err(err!())?.to_vec();v.extend_from_slice(&d);plan.put(&k,&v)?;Ok(true)
     };
+    // the frames of the live extents are verified in batches on several threads
+    let threads=crate::par::threads(budget,usize::try_from(h.max_frame_size()).map_err(|_|bad())?.saturating_mul(6));
+    let files=(0..h.blob_count).map(|b|File::open(g.join(format!("frames/blob-{b:02X}.stash")))).collect::<io::Result<Vec<_>>>()?;
+    let mut batch:Vec<(u8,IndexRecord)>=Vec::new();let mut queued=std::collections::HashSet::new();
+    let flush=|plan:&mut crate::kvtab::Table,batch:&mut Vec<(u8,IndexRecord)>|->io::Result<bool>{
+        let d=crate::par::map(batch,threads,||Ok((0..h.blob_count).map(|_|None).collect::<Vec<Option<crate::core::BlobReader<crate::par::At<'_>>>>>()),|rs,(b,r)|{
+            let slot=&mut rs[*b as usize];
+            if slot.is_none(){*slot=crate::core::BlobReader::open(crate::par::At::new(&files[*b as usize]),h.max_frame_size()).ok();}
+            Ok(slot.as_mut().and_then(|x|frame_digest(&h,&keys,x,r,frame_budget)))
+        })?;
+        for ((b,r),d) in batch.drain(..).zip(d){let Some(d)=d else{return Ok(false)};let mut v=r.encode().map_err(err!())?.to_vec();v.extend_from_slice(&d);plan.put(&key(b,r.physical_offset),&v)?;}
+        Ok(true)
+    };
+    let mut twins=Twins::new(budget)?;
     for o in snap.objects.iter()?{
         let (path,ver,locs)=o?;
         for (b,hash,off,len) in &locs{
-            let cands=snap.indices[*b as usize].as_ref().ok_or_else(bad)?.candidates(hash)?;
-            let mut pick=None;
-            if cands.len()==1{pick=Some(cands[0].clone());}else{
-                for c in &cands{
-                    let Ok(raw)=readers[*b as usize].read_raw_at_bounded(c.physical_offset,h.max_frame_size()) else{continue};
-                    let entries:Vec<(String,u64,u64,u64)>=if h.encrypted(){let Ok(o)=open_frame(&h,&keys,&raw,frame_budget) else{continue};let m=crate::crypto::SecretBytes::new(o.metadata);decode_entries(&m).map_err(err!())?.iter().map(|e|(e.path.to_string(),e.file_ver,e.offset,e.length)).collect()}else{let Ok(p)=parse_plain_frame(&raw,&h) else{continue};p.entries.iter().map(|e|(e.path.to_string(),e.file_ver,e.offset,e.length)).collect()};
-                    if entries.iter().any(|(p,v,o2,l)|*p==path&&*v==ver&&(c.block_type==2&&*l==*len&&*off==0||*o2==*off&&*l==*len)){pick=Some(c.clone());break;}
-                }
-            }
+            let index=snap.indices[*b as usize].as_ref().ok_or_else(bad)?;
+            let two=index.some_candidates(hash,2)?;
+            let pick=if two.len()<2{two.first().cloned()}else{
+                twins.find(&h,&keys,&mut readers[*b as usize],*b,hash,|f|index.each_candidate(hash,|r|f(r.physical_offset).map(|_|true)),(&path,ver,*off,*len),frame_budget)?.map(|x|x.0)
+            };
             let Some(r)=pick else{return Ok(None)};
-            if !add(&mut plan,&mut readers,*b,&r)?{return Ok(None);}
-            let k=key(*b,r.physical_offset);let n=uses.get(&k)?.map_or(0u32,|v|u32::from_le_bytes(v[..4].try_into().unwrap()));uses.put(&k,&(n+1).to_le_bytes())?;
+            let k=key(*b,r.physical_offset);
+            if !queued.contains(&k)&&!plan.contains(&k)?{
+                queued.insert(k.clone());batch.push((*b,r.clone()));
+                if batch.len()>=4096{if !flush(&mut plan,&mut batch)?{return Ok(None);}queued.clear();}
+            }
+            let n=uses.get(&k)?.map_or(0u32,|v|u32::from_le_bytes(v[..4].try_into().unwrap()));uses.put(&k,&(n+1).to_le_bytes())?;
         }
     }
+    if !flush(&mut plan,&mut batch)?{return Ok(None);}
+    drop((batch,queued));
     // live entries vs entries: a PACKED frame is wholly live when every entry is picked
     let full=|plan:&crate::kvtab::Table,uses:&crate::kvtab::Table,readers:&mut Vec<crate::core::BlobReader<File>>,b:u8,off:u64|->io::Result<bool>{
         let k=key(b,off);let Some(v)=plan.get(&k)? else{return Ok(false)};
@@ -2133,6 +2212,12 @@ fn profile_mark_fast(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_rec
     let rewrite_n=rewrite.count()? as usize;
     Ok(Some(FastPlan{snap,plan,frames,groups_max,ord_max,rewrite,rewrite_n}))
 }
+/// Verify the frame of index record `r` completely; its BLAKE3 when it is intact.
+fn frame_digest<R:Read+Seek>(h:&Header,keys:&crate::crypto::Keys,f:&mut crate::core::BlobReader<R>,r:&IndexRecord,budget:usize)->Option<[u8;32]>{
+    let raw=f.read_raw_at_bounded(r.physical_offset,h.max_frame_size()).ok()?;
+    let t=crate::profile_recovery::verify_member(h,Some(keys),&raw,budget).ok()?;
+    ((t.hash_payload,t.frame_ordinal,t.frame_quanta,t.block_type)==(r.frame_hash,r.frame_ordinal,r.frame_quanta,r.block_type)).then(||*blake3::hash(&raw).as_bytes())
+}
 /// Add all k+m members of a live group; false when one is missing or invalid.
 fn add_group(plan:&mut crate::kvtab::Table,members:&crate::kvtab::Table,readers:&mut Vec<crate::core::BlobReader<File>>,gid:u32,k:u8,m:u8,add:&mut dyn FnMut(&mut crate::kvtab::Table,&mut Vec<crate::core::BlobReader<File>>,u8,&IndexRecord)->io::Result<bool>)->io::Result<bool>{
     let mut n=0usize;
@@ -2189,10 +2274,13 @@ fn fast_rewrite(f:&FastPlan,h:&Header,dest:&Header,keys:&crate::crypto::Keys,sou
 }
 /// Copy the fast plan (P3d): digests instead of a second verification; each
 /// destination blob and index file is read back whole and its BLAKE3 compared.
-fn copy_fast(h:&Header,g:&Path,source:&Path,plan:&crate::kvtab::Table,budget:usize,extra:Option<&FastRewrite>)->io::Result<u64>{
-    let mut bytes=0u64;
-    for b in 0..h.blob_count{
-        let mut src=crate::core::BlobReader::open(File::open(source.join(format!("frames/blob-{b:02X}.stash")))?,h.max_frame_size()).map_err(err!())?;
+fn copy_fast(h:&Header,g:&Path,source:&Path,plan:&crate::kvtab::Table,budget:usize,extra:Option<(&Spool,&crate::kvtab::Table)>)->io::Result<u64>{
+    let blobs:Vec<u8>=(0..h.blob_count).collect();
+    let threads=crate::par::threads(budget,usize::try_from(h.max_frame_size()).map_err(|_|bad())?.saturating_mul(2).max(budget/8));
+    let n=crate::par::map(&blobs,threads,||Ok(()),|_,&b|{
+        let mut bytes=0u64;
+        // a repair takes nothing from a lost blob: opened when a frame is copied
+        let mut src=None;
         let path=g.join(format!("frames/blob-{b:02X}.stash"));
         let f=OpenOptions::new().create_new(true).write(true).open(&path)?;
         let mut w=std::io::BufWriter::with_capacity(1<<20,&f);let mut digest=blake3::Hasher::new();
@@ -2200,16 +2288,17 @@ fn copy_fast(h:&Header,g:&Path,source:&Path,plan:&crate::kvtab::Table,budget:usi
         let mut idx=crate::kvtab::Table::new(scratch_cfg(budget))?;let mut off=64u64;let mut n=0u64;
         for x in plan.scan_prefix(&[b])?{
             let (_,v)=x?;let mut r=IndexRecord::decode(&v[..64],h).map_err(err!())?;
-            let raw=src.read_raw_at_bounded(r.physical_offset,h.max_frame_size()).map_err(err!())?;
+            if src.is_none(){src=Some(crate::core::BlobReader::open(File::open(source.join(format!("frames/blob-{b:02X}.stash")))?,h.max_frame_size()).map_err(err!())?);}
+            let raw=src.as_mut().ok_or_else(bad)?.read_raw_at_bounded(r.physical_offset,h.max_frame_size()).map_err(err!())?;
             if blake3::hash(&raw).as_bytes()[..]!=v[64..96]{return Err(io::Error::new(io::ErrorKind::InvalidData,"source frame changed during compaction"));}
             crate::failpoint::write("sweep.copy",&mut w,&raw)?;digest.update(&raw);
             r.physical_offset=off;off+=raw.len() as u64;bytes+=raw.len() as u64;n+=1;
             let mut k=r.frame_hash.to_vec();k.extend_from_slice(&r.physical_offset.to_be_bytes());idx.put(&k,&r.encode().map_err(err!())?)?;
         }
         // rewritten frames of this blob, after the copied ones
-        if let Some(x)=extra{
-            let mut spool=File::open(&x.spool.0)?;
-            for e in x.extras.scan_prefix(&[b])?{
+        if let Some((spool,extras))=extra{
+            let mut spool=File::open(&spool.0)?;
+            for e in extras.scan_prefix(&[b])?{
                 let (_,v)=e?;let at=u64::from_be_bytes(v[..8].try_into().unwrap());let len=usize::try_from(u64::from_be_bytes(v[8..16].try_into().unwrap())).map_err(|_|bad())?;
                 let mut raw=vec![0;len];spool.seek(SeekFrom::Start(at))?;spool.read_exact(&mut raw)?;
                 if blake3::hash(&raw).as_bytes()[..]!=v[80..112]{return Err(io::Error::new(io::ErrorKind::InvalidData,"rewritten frame changed in the spool"));}
@@ -2228,8 +2317,9 @@ fn copy_fast(h:&Header,g:&Path,source:&Path,plan:&crate::kvtab::Table,budget:usi
         for x in idx.iter(&[])?{let (_,v)=x?;w.write_all(&v)?;digest.update(&v);}
         w.flush()?;drop(w);f.sync_all()?;drop(f);
         if readback(&ip)?!=digest.finalize(){return Err(io::Error::new(io::ErrorKind::InvalidData,"destination index read back differently"));}
-    }
-    Ok(bytes)
+        Ok(bytes)
+    })?;
+    Ok(n.into_iter().sum())
 }
 fn readback(p:&Path)->io::Result<blake3::Hash>{let mut h=blake3::Hasher::new();let mut f=std::io::BufReader::with_capacity(1<<20,File::open(p)?);std::io::copy(&mut f,&mut h)?;Ok(h.finalize())}
 /// Result of the repairing Mark (P2, Go compactor `group`): which source frames
@@ -2253,15 +2343,94 @@ fn repair_source(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records
     let replay=profile_json::replay_profile_graph(&g,&h,&mut chain,&keys,budget,max_records).map_err(err!())?;
     Ok(RepairSource{_lease:lease,h,objects:replay.objects})
 }
-struct RepairPlan{snap:RepairSource,readers:Vec<(u8,crate::core::BlobReader<File>)>,frames:Vec<crate::sweep::PlannedFrame>,groups:BTreeSet<u32>,rebuilt:usize,recomputed:usize,new_ordinals:BTreeMap<u8,u64>,
+/// What a repairing compaction does. Like the plan of the fast path it is kept in
+/// scratch tables, and reconstructed frames in a spool file: memory is bounded
+/// but for the extents that are lost for good.
+struct RepairPlan{snap:RepairSource,readers:Vec<(u8,crate::core::BlobReader<File>)>,
+    /// blob|offset -> record|BLAKE3 of a source frame to copy, as in `FastPlan`
+    plan:crate::kvtab::Table,copied:usize,
+    /// frames to append, as in `FastRewrite`: blob|1|ordinal|n rebuilt or recomputed,
+    /// blob|2|n regrouped -> spool offset|length|record|BLAKE3
+    extras:crate::kvtab::Table,spool:Spooled,
+    rebuilt:usize,recomputed:usize,new_ordinals:BTreeMap<u8,u64>,
+    /// highest group id of the source; per blob the highest planned ordinal + 1
+    groups_max:u64,ord_max:BTreeMap<u8,u64>,
     /// P5 Emergency Pruning: committed extents nothing could provide, the
-    /// versions holding them, parity impact, and surviving live members of
-    /// UNRECOVERABLE groups to regroup (after the destination is reserved)
-    lost:Vec<LostLoc>,lost_versions:BTreeSet<(String,u64)>,impacts:Vec<GroupImpact>,regroup:Vec<(u32,RegroupSrc)>}
-/// A member to rewrite: in a source blob, or bytes already read or rebuilt.
-pub(crate) enum RegroupSrc{At(u8,u64),Bytes(Vec<u8>)}
+    /// versions holding them, and (only for a prune) the parity impact by group id
+    lost:Vec<LostLoc>,lost_versions:BTreeSet<(String,u64)>,impacts:crate::kvtab::Table,
+    /// live members of groups that are not copied whole, to regroup after the
+    /// destination is reserved: n -> blob|offset, or spool offset|length
+    regroup:crate::kvtab::Table,n_regroup:u64,
+    /// path, version, offset -> blob|hash of the regrouped extents
+    rewrites:crate::kvtab::Table}
+/// A scratch file of frames, removed on drop.
+struct Spooled{path:Spool,f:File,len:u64}
+impl Spooled{
+    fn new()->io::Result<Self>{
+        let mut rnd=[0u8;8];File::open("/dev/urandom")?.read_exact(&mut rnd)?;
+        let path=Spool(std::env::temp_dir().join(format!("stash-rewrite-{}.spool",hex(&rnd))));
+        let mut o=OpenOptions::new();o.create_new(true).read(true).write(true);
+        #[cfg(unix)]std::os::unix::fs::OpenOptionsExt::mode(&mut o,0o600);
+        let f=o.open(&path.0)?;Ok(Self{path,f,len:0})
+    }
+    fn put(&mut self,b:&[u8])->io::Result<u64>{let at=self.len;self.f.seek(SeekFrom::Start(at))?;self.f.write_all(b)?;self.len+=b.len() as u64;Ok(at)}
+    fn get(&mut self,at:u64,len:usize)->io::Result<Vec<u8>>{let mut b=vec![0;len];self.f.seek(SeekFrom::Start(at))?;self.f.read_exact(&mut b)?;Ok(b)}
+    /// `put`, and the table value of the frame.
+    fn frame(&mut self,b:&[u8],t:&MasterTrailer)->io::Result<Vec<u8>>{
+        let mut v=self.put(b)?.to_be_bytes().to_vec();v.extend_from_slice(&(b.len() as u64).to_be_bytes());
+        let rec=IndexRecord{frame_hash:t.hash_payload,physical_offset:64,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal};
+        v.extend_from_slice(&rec.encode().map_err(err!())?);v.extend_from_slice(blake3::hash(b).as_bytes());Ok(v)
+    }
+}
+fn be(v:&[u8])->u64{u64::from_be_bytes(v[..8].try_into().unwrap())}
+/// Frames of one blob with the same payload hash (repeated content is legal, also
+/// in many frames) told apart by the extents they hold. Each such set is read once.
+struct Twins{tab:crate::kvtab::Table}
+/// Looked up through `Twins` when more frames than this share a hash.
+const FEW_TWINS:usize=4;
+impl Twins{
+    fn new(budget:usize)->io::Result<Self>{Ok(Self{tab:crate::kvtab::Table::new(scratch_cfg(budget))?})}
+    /// The frame that holds the extent `want` = (path, version, offset, length) and
+    /// whether it is the only one. `each` passes the offsets of all frames with this hash.
+    #[allow(clippy::too_many_arguments)]
+    fn find<R:Read+Seek>(&mut self,h:&Header,keys:&crate::crypto::Keys,r:&mut crate::core::BlobReader<R>,b:u8,hash:&[u8;32],each:impl FnOnce(&mut dyn FnMut(u64)->io::Result<()>)->io::Result<()>,want:(&str,u64,u64,u64),budget:usize)->io::Result<Option<(IndexRecord,bool)>>{
+        let mut done=vec![0,b];done.extend_from_slice(hash);
+        if !self.tab.contains(&done)?{
+            each(&mut |at|{
+                let Ok(raw)=r.read_raw_at_bounded(at,h.max_frame_size()) else{return Ok(())};
+                let Ok(p)=crate::regroup::frame_parts(h,keys,&raw,budget) else{return Ok(())};
+                let mut v=at.to_be_bytes().to_vec();v.extend_from_slice(&p.t.frame_quanta.to_be_bytes());v.push(p.t.block_type);v.extend_from_slice(&p.t.frame_ordinal.to_be_bytes());v.push(1);
+                for (path,ver,o,l) in &p.entries{let k=Self::key(b,hash,(path,*ver,if p.t.block_type==2{0}else{*o},*l));
+                    match self.tab.get(&k)?{None=>self.tab.put(&k,&v)?,Some(mut old)=>{old[21]=0;self.tab.put(&k,&old)?;}}}
+                Ok(())
+            })?;
+            self.tab.put(&done,&[])?;
+        }
+        Ok(self.tab.get(&Self::key(b,hash,want))?.map(|v|(IndexRecord{frame_hash:*hash,physical_offset:be(&v),frame_quanta:u32::from_be_bytes(v[8..12].try_into().unwrap()),block_type:v[12],frame_ordinal:be(&v[13..])},v[21]==1)))
+    }
+    fn key(b:u8,hash:&[u8;32],(path,ver,off,len):(&str,u64,u64,u64))->Vec<u8>{let mut k=vec![1,b];k.extend_from_slice(&hash[..16]);k.extend_from_slice(&len.to_be_bytes());k.extend_from_slice(&rewrite_key(path,ver,off));k}
+}
+/// Parity group as the raw scan found it: quanta(4) k m conflict, then per member
+/// present blob offset(8).
+struct Members{q:u32,k:usize,m:usize,conflict:bool,at:Vec<Option<(u8,u64)>>}
+impl Members{
+    const HEAD:usize=7;const STEP:usize=10;
+    fn add(tab:&mut crate::kvtab::Table,t:&MasterTrailer,b:u8,off:u64,overlap:bool)->io::Result<()>{
+        let k=t.group_id.to_be_bytes();
+        let mut v=tab.get(&k)?.unwrap_or_else(||{let mut v=t.frame_quanta.to_be_bytes().to_vec();v.extend_from_slice(&[t.group_k,t.group_m,0]);v.resize(Self::HEAD+Self::STEP*(t.group_k as usize+t.group_m as usize),0);v});
+        let i=Self::HEAD+Self::STEP*t.group_index as usize;
+        if overlap||v[..4]!=t.frame_quanta.to_be_bytes()||v[4]!=t.group_k||v[5]!=t.group_m||v.get(i)!=Some(&0){v[6]=1;}
+        else{v[i]=1;v[i+1]=b;v[i+2..i+10].copy_from_slice(&off.to_be_bytes());}
+        tab.put(&k,&v)
+    }
+    fn decode(v:&[u8])->Self{Self{q:u32::from_be_bytes(v[..4].try_into().unwrap()),k:v[4] as usize,m:v[5] as usize,conflict:v[6]!=0,at:v[Self::HEAD..].chunks_exact(Self::STEP).map(|x|(x[0]!=0).then(||(x[1],be(&x[2..])))).collect()}}
+}
 #[derive(Debug,Clone)]pub(crate) struct LostLoc{pub path:String,pub ver:u64,pub off:u64,pub blob:u8,pub hash:[u8;32]}
 #[derive(Debug,Clone)]pub(crate) struct GroupImpact{pub id:u32,pub k:usize,pub m:usize,pub present:usize,pub unrecoverable:bool,pub regrouped:usize,pub held_live:bool}
+impl GroupImpact{
+    fn encode(&self)->Vec<u8>{let mut v=vec![u8::from(self.unrecoverable),u8::from(self.held_live)];for n in [self.k,self.m,self.present,self.regrouped]{v.extend_from_slice(&(n as u64).to_be_bytes());}v}
+    fn decode(id:u32,v:&[u8])->Self{let n=|i:usize|be(&v[2+8*i..]) as usize;Self{id,k:n(0),m:n(1),present:n(2),unrecoverable:v[0]!=0,regrouped:n(3),held_live:v[1]!=0}}
+}
 /// Mark for a compaction that repairs damage (§7.3, §7.3.1, §13.7): frames are
 /// found by a raw scan (resynchronizing past damage) instead of trusting the
 /// index; a committed extent whose frame is lost or damaged is rebuilt from its
@@ -2270,178 +2439,179 @@ pub(crate) enum RegroupSrc{At(u8,u64),Bytes(Vec<u8>)}
 /// ordinals. An extent that can be neither found nor rebuilt fails the
 /// compaction (the generation is GC-blocked, §13.8); nothing is changed.
 fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,prune:bool)->io::Result<RepairPlan>{
-    use crate::{core::BlobReader,sweep::{FrameSrc,PlannedFrame}};
+    use crate::{core::BlobReader,kvtab::Table};
     let snap=repair_source(dir,profile,dek,budget,max_records)?;
     let h=snap.h.clone();let keys=derive_keys(dek,&h.archive_id);
     let source=dir.join(format!("generation-{:016X}",h.generation_id));
-    let mut readers=Vec::new();
-    for b in 0..h.blob_count{
-        let Ok(f)=File::open(source.join(format!("frames/blob-{b:02X}.stash"))) else{continue};
-        if let Ok(r)=BlobReader::open(f,budget as u64){if r.header==h{readers.push((b,r));}}
-    }
     let frame_budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
-    let disc=crate::recovery::discover_with(&mut readers,max_records,u64::MAX/4,|h,f|crate::profile_recovery::verify_member(h,Some(&keys),f,frame_budget)).map_err(err!())?;
-    // valid frames by (blob, hash) and by (blob, offset)
-    let mut valid=BTreeMap::<(u8,[u8;32]),Vec<IndexRecord>>::new();
-    for (b,scan) in &disc.scans{for f in &scan.frames{if f.overlap_conflict{continue;}valid.entry((*b,f.record.frame_hash)).or_default().push(f.record.clone());}}
-    let mut member_of=BTreeMap::<(u8,u64),(u32,usize)>::new();
-    for g in disc.groups.values(){if g.conflict{continue;}for (i,m) in g.members.iter().enumerate(){if let Some(m)=m{member_of.insert((m.blob,m.offset),(g.id,i));}}}
-    let mut chosen=BTreeSet::<(u8,u64)>::new();
-    // lost locations, keyed by the location itself: equal payload hashes are legal
-    // (repeated content), so a rebuilt frame stands only for the entries it carries
-    let mut lost=BTreeSet::<(u8,[u8;32],String,u64,u64)>::new();
-    let carried=|bytes:&[u8]|->io::Result<([u8;32],Vec<(String,u64,u64)>)>{let p=crate::regroup::frame_parts(&h,&keys,bytes,frame_budget)?;let packed=p.t.block_type==2;Ok((p.t.hash_payload,p.entries.into_iter().map(|(path,v,o,_)|(path,v,if packed{0}else{o})).collect()))};
-    // equal payload hashes are legal (repeated content): with several candidates the
-    // frame whose entry names this (path, file_ver, offset, length) is chosen
-    for o in snap.objects.iter()?{let (path,ver,locs)=o?;let (path,ver)=(&path,&ver);for (b,hash,off,len) in &locs{
-        let cands=valid.get(&(*b,*hash)).map(|v|v.as_slice()).unwrap_or(&[]);
-        let pick=if cands.len()==1{Some(cands[0].physical_offset)}else{
-            let mut hit=None;
-            for c in cands{
-                let r=&mut readers.iter_mut().find(|(x,_)|x==b).ok_or_else(bad)?.1;
-                let raw=r.read_raw_at_bounded(c.physical_offset,budget as u64).map_err(err!())?;
-                let entries:Vec<(String,u64,u64,u64)>=if h.encrypted(){let o=open_frame(&h,&keys,&raw,frame_budget).map_err(err!())?;let m=crate::crypto::SecretBytes::new(o.metadata);decode_entries(&m).map_err(err!())?.iter().map(|e|(e.path.to_string(),e.file_ver,e.offset,e.length)).collect()}else{parse_plain_frame(&raw,&h).map_err(err!())?.entries.iter().map(|e|(e.path.to_string(),e.file_ver,e.offset,e.length)).collect()};
-                let ok=entries.iter().any(|(p,v,o,l)|p==path&&v==ver&&(c.block_type==2&&*l==*len&&*off==0||*o==*off&&*l==*len));
-                if ok{hit=Some(c.physical_offset);break;}
+    let mut readers=Vec::new();let mut files=Vec::new();
+    for b in 0..h.blob_count{
+        let Ok(f)=File::open(source.join(format!("frames/blob-{b:02X}.stash"))) else{continue};let twin=f.try_clone()?;
+        if let Ok(r)=BlobReader::open(f,frame_budget as u64){if r.header==h{readers.push((b,r));files.push((b,twin));}}
+    }
+    let table=||Table::new(scratch_cfg(budget));
+    // blob|offset -> record|BLAKE3|group id; blob|hash|offset -> (); group id -> `Members`
+    let found=std::sync::Mutex::new((table()?,table()?,table()?,false));
+    let threads=crate::par::threads(budget,usize::try_from(h.max_frame_size()).map_err(|_|bad())?.saturating_mul(6));
+    crate::par::map(&files,threads,||Ok(()),|_,(b,f)|{
+        let b=*b;let open=||BlobReader::open(crate::par::At::new(f),frame_budget as u64).map_err(err!());
+        let mut again=open()?;let mut batch:Vec<(IndexRecord,MasterTrailer,bool,[u8;32])>=Vec::new();let mut fail=None;
+        let flush=|batch:&mut Vec<(IndexRecord,MasterTrailer,bool,[u8;32])>|->io::Result<()>{
+            let mut g=found.lock().unwrap_or_else(|e|e.into_inner());let (frames,valid,groups,_)=&mut *g;
+            for (r,t,overlap,d) in batch.drain(..){
+                let mut k=vec![b];k.extend_from_slice(&r.physical_offset.to_be_bytes());
+                let mut v=r.encode().map_err(err!())?.to_vec();v.extend_from_slice(&d);v.extend_from_slice(&t.group_id.to_be_bytes());frames.put(&k,&v)?;
+                if !overlap{let mut k=vec![b];k.extend_from_slice(&r.frame_hash);k.extend_from_slice(&r.physical_offset.to_be_bytes());valid.put(&k,&[])?;}
+                if t.group_id!=0{Members::add(groups,&t,b,r.physical_offset,overlap)?;}
             }
-            hit
+            Ok(())
         };
-        match pick{Some(o)=>{chosen.insert((*b,o));}None=>{lost.insert((*b,*hash,path.clone(),*ver,*off));}}
+        let sum=open()?.scan_recovery_each(max_records,u64::MAX/4,|h,f|crate::profile_recovery::verify_member(h,Some(&keys),f,frame_budget),|f,t,raw|{
+            if fail.is_some(){return Ok(());}
+            let r=(||->io::Result<()>{
+                let d=match raw{Some(b)=>blake3::hash(b),None=>blake3::hash(&again.read_raw_at_bounded(f.record.physical_offset,frame_budget as u64).map_err(err!())?)};
+                batch.push((f.record,t.clone(),f.overlap_conflict,*d.as_bytes()));if batch.len()>=1024{flush(&mut batch)?;}Ok(())
+            })();
+            fail=r.err();Ok(())
+        }).map_err(err!())?;
+        if let Some(e)=fail{return Err(e)}
+        flush(&mut batch)?;
+        // an incomplete scan cannot establish the absence of duplicate members
+        if sum.unscanned_from.is_some(){found.lock().unwrap_or_else(|e|e.into_inner()).3=true;}
+        Ok(())
+    })?;
+    let (frames,valid,groups,incomplete)=found.into_inner().unwrap_or_else(|e|e.into_inner());
+    let frame=|b:u8,off:u64|->io::Result<(IndexRecord,Vec<u8>,u32)>{let mut k=vec![b];k.extend_from_slice(&off.to_be_bytes());let v=frames.get(&k)?.ok_or_else(bad)?;Ok((IndexRecord::decode(&v[..64],&h).map_err(err!())?,v[..96].to_vec(),u32::from_be_bytes(v[96..100].try_into().unwrap())))};
+    // the frame of every live extent; what has none is lost, keyed by the extent
+    // itself: equal payload hashes are legal, so a rebuilt frame stands only for the
+    // entries it carries
+    let mut chosen=table()?;let mut lost=table()?;let mut n_lost=0usize;let mut twins=Twins::new(budget)?;
+    for o in snap.objects.iter()?{let (path,ver,locs)=o?;for (b,hash,off,len) in &locs{
+        let mut k=vec![*b];k.extend_from_slice(hash);
+        let two:Vec<u64>=valid.scan_prefix(&k)?.take(2).map(|x|x.map(|(k,_)|be(&k[33..]))).collect::<io::Result<_>>()?;
+        let pick=match two.len(){
+            0=>None,1=>Some(two[0]),
+            _=>{let r=&mut readers.iter_mut().find(|(x,_)|x==b).ok_or_else(bad)?.1;
+                twins.find(&h,&keys,r,*b,hash,|f|{for x in valid.scan_prefix(&k)?{f(be(&x?.0[33..]))?;}Ok(())},(&path,ver,*off,*len),frame_budget)?.map(|x|x.0.physical_offset)}
+        };
+        match pick{Some(o)=>{let mut k=vec![*b];k.extend_from_slice(&o.to_be_bytes());chosen.put(&k,&[])?;}None=>{let mut v=vec![*b];v.extend_from_slice(hash);lost.put(&rewrite_key(&path,ver,*off),&v)?;n_lost+=1;}}
     }}
-    let had_lost=!lost.is_empty();
-    let mut live_groups:BTreeSet<u32>=chosen.iter().filter_map(|k|member_of.get(k).map(|v|v.0)).collect();
-    // rebuild lost DATA/PACKED members of usable groups
-    let scratch=std::env::temp_dir();
-    let mut rebuilt_by_group=BTreeMap::<u32,Vec<(usize,Vec<u8>,MasterTrailer)>>::new();
-    for g in disc.groups.values(){
-        if g.conflict||!(0..g.k).any(|i|g.members[i].is_none()){continue;}
-        if !live_groups.contains(&g.id)&&lost.is_empty(){continue;}
-        let Ok(staged)=crate::profile_recovery::recover_profile_discovered_staged(&h,Some(&keys),g,&mut readers,&scratch,1<<20,frame_budget) else{continue};
-        let mut out=Vec::new();
-        for mut s in staged{let mut b=Vec::new();s.frame.seek(SeekFrom::Start(0))?;s.frame.read_to_end(&mut b)?;let t=decode_frame_tail(&b).map_err(err!())?.trailer;
-            {let (_,es)=carried(&b)?;if lost.iter().any(|x|x.1==t.hash_payload&&es.iter().any(|e|e.0==x.2&&e.1==x.3&&e.2==x.4)){live_groups.insert(g.id);}}out.push((s.index,b,t));}
-        rebuilt_by_group.insert(g.id,out);
+    drop((valid,twins));
+    let had_lost=n_lost>0;
+    let mut p=RepairPlan{snap,readers,plan:table()?,copied:0,extras:table()?,spool:Spooled::new()?,rebuilt:0,recomputed:0,new_ordinals:BTreeMap::new(),groups_max:0,ord_max:BTreeMap::new(),lost:vec![],lost_versions:BTreeSet::new(),impacts:table()?,regroup:table()?,n_regroup:0,rewrites:table()?};
+    // live groups, and the live frames outside parity groups
+    let mut live_groups=table()?;
+    for x in chosen.iter(&[])?{let (k,_)=x?;let (_,v,gid)=frame(k[0],be(&k[1..]))?;
+        if gid!=0&&!incomplete&&!Members::decode(&groups.get(&gid.to_be_bytes())?.ok_or_else(bad)?).conflict{live_groups.put(&gid.to_be_bytes(),&[])?;}else{p.copy(k[0],&v)?;}
     }
-    let mut frames=Vec::<PlannedFrame>::new();let mut rebuilt=0usize;let mut recomputed=0usize;
-    let mut next_ord=BTreeMap::<u8,u64>::new();
     let src_alloc=|b:u8|->io::Result<u64>{Ok(crate::sweep::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),&h,3,b)?.reserved_through)};
-    // frames outside parity groups
-    for (b,off) in &chosen{
-        if member_of.contains_key(&(*b,*off)){continue;}
-        let rec=disc.scans.iter().find(|(x,_)|x==b).and_then(|(_,s)|s.frames.iter().find(|f|f.record.physical_offset==*off)).ok_or_else(bad)?.record.clone();
-        frames.push(PlannedFrame{dest_blob:*b,src:FrameSrc::Source{blob:*b,offset:*off},record:rec});
-    }
-    // live groups, whole
     let blob_count=h.blob_count;
-    let mut unrecoverable_groups=BTreeSet::<u32>::new();let mut regroup=Vec::new();let mut impacts=Vec::new();
-    for id in &live_groups{
-        let g=disc.groups.get(id).ok_or_else(bad)?;let (k,m,q)=(g.k,g.m,g.quanta);
-        let rebuilt_here=rebuilt_by_group.remove(id).unwrap_or_default();
-        // SPEC_ADDON A5: a group is copied whole only when every DATA/PACKED member
-        // is wholly live; otherwise its live members are rewritten (a dead missing
-        // member is not needed; a member that cannot be rebuilt is handled below)
-        {
-            let mut raws=Vec::with_capacity(k);
-            for i in 0..k{
-                match &g.members[i]{
-                    Some(loc)=>{let r=&mut readers.iter_mut().find(|(x,_)|*x==loc.blob).ok_or_else(bad)?.1;raws.push(Some((r.read_raw_at_bounded(loc.offset,budget as u64).map_err(err!())?,false)));}
-                    None=>raws.push(rebuilt_here.iter().find(|(x,_,_)|*x==i).map(|(_,b,_)|(b.clone(),true))),
-                }
-            }
-            if raws.iter().all(|r|r.is_some()){
-                let mut lives=Vec::with_capacity(k);let mut whole=true;
-                for r in raws.iter().flatten(){
-                    let part=crate::regroup::frame_parts(&h,&keys,&r.0,frame_budget)?;
-                    let mut n=0usize;
-                    for (p,v,o,l) in &part.entries{if snap.objects.get(p)?.is_some_and(|(cv,ls)|cv==*v&&ls.iter().any(|x|x.1==part.t.hash_payload&&(part.t.block_type==2&&x.2==0&&x.3==*l||part.t.block_type!=2&&x.2==*o))){n+=1;}}
-                    whole&=n>0&&n==part.entries.len();lives.push(n);
-                }
-                if !whole{
-                    let mut regrouped=0;
-                    for (r,n) in raws.into_iter().flatten().zip(lives){
-                        if r.1{let (hh,es)=carried(&r.0)?;lost.retain(|x|!(x.1==hh&&es.iter().any(|e|e.0==x.2&&e.1==x.3&&e.2==x.4)));}
-                        if n>0{regroup.push((*id,RegroupSrc::Bytes(r.0)));regrouped+=1;}
-                    }
-                    if g.members.iter().any(|x|x.is_none()){impacts.push(GroupImpact{id:*id,k,m,present:k+g.members[k..].iter().flatten().count(),unrecoverable:false,regrouped,held_live:true});}
-                    continue;
+    for x in groups.iter(&[])?{
+        let (key,v)=x?;let id=u32::from_be_bytes(key[..4].try_into().unwrap());let Members{q,k,m,conflict,at}=Members::decode(&v);
+        p.groups_max=p.groups_max.max(u64::from(id));
+        if conflict||incomplete{continue;}
+        let parity=at[k..].iter().flatten().count();let present=at.iter().flatten().count();
+        let mut held=live_groups.contains(&key)?;
+        // rebuild its lost DATA/PACKED members: when it is live, or may hold a lost extent
+        let mut rebuilt=Vec::<(usize,Vec<u8>,MasterTrailer,Vec<Vec<u8>>)>::new();
+        if at[..k].iter().any(Option::is_none)&&(held||n_lost>0){
+            let g=crate::recovery::DiscoveredGroup{id,quanta:q,k,m,members:at.iter().map(|x|x.map(|(blob,offset)|crate::recovery::MemberLocation{blob,offset,resync_candidate:false})).collect(),conflict:false};
+            if let Ok(all)=crate::profile_recovery::rebuild_group(&h,Some(&keys),&g,&mut p.readers,&std::env::temp_dir(),frame_budget){
+                for mut s in all{
+                    let b=s.read()?;
+                    let part=crate::regroup::frame_parts(&h,&keys,&b,frame_budget)?;let mut mine=Vec::new();
+                    for (path,ver,o,_) in &part.entries{let k=rewrite_key(path,*ver,if part.t.block_type==2{0}else{*o});if lost.get(&k)?.is_some_and(|v|v[1..]==part.t.hash_payload){mine.push(k);}}
+                    held|=!mine.is_empty();rebuilt.push((s.index(),b,part.t,mine));
                 }
             }
         }
-        let mut used=BTreeSet::new();for x in g.members.iter().flatten(){used.insert(x.blob);}
-        let place=|i:usize,used:&mut BTreeSet<u8>|->u8{for b in 0..blob_count{if !used.contains(&b){used.insert(b);return b;}}((i+*id as usize)%blob_count as usize) as u8};
-        let mut data_bytes:Vec<Option<Vec<u8>>>=vec![None;k];
-        for i in 0..k{
-            if let Some(loc)=&g.members[i]{
-                let rec=disc.scans.iter().find(|(x,_)|*x==loc.blob).and_then(|(_,s)|s.frames.iter().find(|f|f.record.physical_offset==loc.offset)).ok_or_else(bad)?.record.clone();
-                let r=&mut readers.iter_mut().find(|(x,_)|*x==loc.blob).ok_or_else(bad)?.1;data_bytes[i]=Some(r.read_raw_at_bounded(loc.offset,budget as u64).map_err(err!())?);
-                frames.push(PlannedFrame{dest_blob:loc.blob,src:FrameSrc::Source{blob:loc.blob,offset:loc.offset},record:rec});
-            }else if let Some((_,bytes,t))=rebuilt_here.iter().find(|(x,_,_)|*x==i){
-                // the blob its loc names; encrypted: the blob its nonce names; else an unused one
-                let (hh,es)=carried(bytes)?;let mine=|x:&(u8,[u8;32],String,u64,u64)|x.1==hh&&es.iter().any(|e|e.0==x.2&&e.1==x.3&&e.2==x.4);
-                let mut dest=lost.iter().find(|x|mine(x)).map(|x|x.0);
-                if dest.is_none()&&h.encrypted(){let origin=u64::from(u32::from_le_bytes(bytes[16..20].try_into().unwrap()));for b in 0..blob_count{if frame_nonce(origin,b,t.frame_ordinal).ok().as_ref().map(|n|&n[..])==bytes.get(16..28){dest=Some(b);}}}
-                let dest=match dest{Some(b)=>{used.insert(b);b}None=>place(i,&mut used)};
-                lost.retain(|x|!mine(x));
-                data_bytes[i]=Some(bytes.clone());rebuilt+=1;
-                frames.push(PlannedFrame{dest_blob:dest,src:FrameSrc::Bytes(bytes.clone()),record:IndexRecord{frame_hash:t.hash_payload,physical_offset:0,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal}});
-            }else{
-                // UNRECOVERABLE group (§13.9): its lost data extents stay in `lost`;
-                // surviving live members are regrouped after the reservation
-                unrecoverable_groups.insert(*id);break;
-            }
-        }
-        if unrecoverable_groups.contains(id){
-            frames.retain(|p|!matches!(p.src,crate::sweep::FrameSrc::Source{..})||!g.members.iter().flatten().any(|m|matches!(p.src,crate::sweep::FrameSrc::Source{blob,offset} if blob==m.blob&&offset==m.offset)));
-            let mut regrouped=0;
-            for (i,mem) in g.members.iter().enumerate().take(k){if let Some(loc)=mem{if chosen.contains(&(loc.blob,loc.offset)){regroup.push((*id,RegroupSrc::At(loc.blob,loc.offset)));regrouped+=1;}let _=i;}}
-            impacts.push(GroupImpact{id:*id,k,m,present:g.members.iter().flatten().count(),unrecoverable:true,regrouped,held_live:true});
+        let unrecoverable=(0..k).any(|i|at[i].is_none()&&!rebuilt.iter().any(|r|r.0==i));
+        let after=if unrecoverable{present}else{k+parity};
+        if !held{
+            // with wanted extents missing, Go visits every incomplete group and notes its impact
+            if prune&&had_lost&&present<k+m{p.impact(GroupImpact{id,k,m,present:after,unrecoverable,regrouped:0,held_live:false})?;}
             continue;
         }
-        // DEGRADED (Go noteGroup): data rebuilt or parity missing; `present` counts
-        // the members after the rebuild (lost parity is recomputed, not rebuilt)
-        if g.members.iter().any(|x|x.is_none()){impacts.push(GroupImpact{id:*id,k,m,present:k+g.members[k..].iter().flatten().count(),unrecoverable:false,regrouped:0,held_live:true});}
-        let missing_parity:Vec<usize>=(k..k+m).filter(|i|g.members[*i].is_none()).collect();
-        for i in k..k+m{if let Some(loc)=&g.members[i]{let rec=disc.scans.iter().find(|(x,_)|*x==loc.blob).and_then(|(_,s)|s.frames.iter().find(|f|f.record.physical_offset==loc.offset)).ok_or_else(bad)?.record.clone();frames.push(PlannedFrame{dest_blob:loc.blob,src:FrameSrc::Source{blob:loc.blob,offset:loc.offset},record:rec});}}
-        if !missing_parity.is_empty(){
+        if unrecoverable{
+            // §13.9: its lost extents stay in `lost`; surviving live members are regrouped
+            let mut regrouped=0;
+            for (b,off) in at[..k].iter().flatten(){let mut k=vec![*b];k.extend_from_slice(&off.to_be_bytes());if chosen.contains(&k)?{p.again(&k)?;regrouped+=1;}}
+            if prune{p.impact(GroupImpact{id,k,m,present,unrecoverable:true,regrouped,held_live:true})?;}
+            continue;
+        }
+        // SPEC_ADDON A5: a group is copied whole only when every DATA/PACKED member is
+        // wholly live; otherwise its live members are rewritten
+        let mut raws=Vec::with_capacity(k);let mut lives=Vec::with_capacity(k);let mut whole=true;
+        for i in 0..k{
+            let raw=match at[i]{Some((b,off))=>p.readers.iter_mut().find(|(x,_)|*x==b).ok_or_else(bad)?.1.read_raw_at_bounded(off,frame_budget as u64).map_err(err!())?,None=>rebuilt.iter_mut().find(|r|r.0==i).map(|r|std::mem::take(&mut r.1)).ok_or_else(bad)?};
+            let part=crate::regroup::frame_parts(&h,&keys,&raw,frame_budget)?;let mut n=0usize;
+            for (path,v,o,l) in &part.entries{if p.snap.objects.get(path)?.is_some_and(|(cv,ls)|cv==*v&&ls.iter().any(|x|x.1==part.t.hash_payload&&(part.t.block_type==2&&x.2==0&&x.3==*l||part.t.block_type!=2&&x.2==*o))){n+=1;}}
+            whole&=n>0&&n==part.entries.len();lives.push(n);raws.push(raw);
+        }
+        let mut home=BTreeMap::new();
+        for (i,_,_,mine) in &rebuilt{for k in mine{if let Some(v)=lost.get(k)?{home.entry(*i).or_insert(v[0]);lost.delete(k)?;n_lost-=1;}}}
+        if !whole{
+            let mut regrouped=0;
+            for (i,n) in lives.iter().enumerate(){if *n==0{continue;}regrouped+=1;
+                match at[i]{Some((b,off))=>{let mut k=vec![b];k.extend_from_slice(&off.to_be_bytes());p.again(&k)?;}None=>{let mut v=p.spool.put(&raws[i])?.to_be_bytes().to_vec();v.extend_from_slice(&(raws[i].len() as u64).to_be_bytes());p.again(&v)?;}}
+            }
+            if prune&&present<k+m{p.impact(GroupImpact{id,k,m,present:after,unrecoverable:false,regrouped,held_live:true})?;}
+            continue;
+        }
+        // members per blob: one that lost its place goes where the group has the fewest,
+        // so that losing a blob stays survivable (§7.4)
+        let mut used=vec![0usize;blob_count as usize];
+        for (b,_) in at.iter().flatten(){used[*b as usize]+=1;}
+        for b in home.values(){used[*b as usize]+=1;}
+        let place=|i:usize,used:&mut Vec<usize>|->u8{let n=used.len();let from=(i+id as usize)%n;let b=(0..n).min_by_key(|b|(used[*b],(b+n-from)%n)).unwrap_or(0);used[b]+=1;b as u8};
+        for (b,off) in at.iter().flatten(){let (_,v,_)=frame(*b,*off)?;p.copy(*b,&v)?;}
+        for (i,_,t,_) in &rebuilt{
+            // the blob its loc names; encrypted: the blob its nonce names; else an unused one
+            let bytes=&raws[*i];let mut dest=home.get(i).copied();
+            if dest.is_none()&&h.encrypted(){let origin=u64::from(u32::from_le_bytes(bytes[16..20].try_into().unwrap()));for b in 0..blob_count{if frame_nonce(origin,b,t.frame_ordinal).ok().as_ref().map(|n|&n[..])==bytes.get(16..28){dest=Some(b);}}}
+            let dest=match dest{Some(b)=>{if !home.contains_key(i){used[b as usize]+=1;}b}None=>place(*i,&mut used)};
+            p.append(dest,bytes,t)?;p.rebuilt+=1;
+        }
+        // DEGRADED (Go noteGroup): data rebuilt or parity missing; `present` counts the
+        // members after the rebuild (lost parity is recomputed, not rebuilt)
+        if prune&&present<k+m{p.impact(GroupImpact{id,k,m,present:after,unrecoverable:false,regrouped:0,held_live:true})?;}
+        if parity<m{
             let len=usize::try_from(parity_shard_len(q).map_err(err!())?).map_err(|_|bad())?;
-            let shards:Vec<Vec<u8>>=data_bytes.iter().map(|b|crate::parity::canonical_shard_wire(b.as_ref().unwrap(),&h,len)).collect::<Result<_>>().map_err(err!())?;
+            let shards:Vec<Vec<u8>>=raws.iter().map(|b|crate::parity::canonical_shard_wire(b,&h,len)).collect::<Result<_>>().map_err(err!())?;
             // fresh ordinals for every parity index (present ones are discarded)
             let mut ords=Vec::new();let mut dests=Vec::new();
-            for i in k..k+m{
-                let b=if g.members[i].is_some(){g.members[i].as_ref().unwrap().blob}else{place(i,&mut used)};
-                let start=match next_ord.get(&b){Some(v)=>*v,None=>src_alloc(b)?};
-                ords.push(start);next_ord.insert(b,start+1);dests.push(b);
+            for (i,x) in at.iter().enumerate().skip(k){
+                let b=match x{Some(x)=>x.0,None=>place(i,&mut used)};
+                let start=match p.new_ordinals.get(&b){Some(v)=>*v,None=>src_alloc(b)?};
+                ords.push(start);p.new_ordinals.insert(b,start+1);dests.push(b);
             }
-            let coded=crate::profile_recovery::encode_profile_parity(&h,Some(&keys),*id,q,&shards,&ords,frame_budget).map_err(err!())?;
-            for i in missing_parity{let j=i-k;let f=coded[j].clone();let t=decode_frame_tail(&f).map_err(err!())?.trailer;recomputed+=1;
-                frames.push(PlannedFrame{dest_blob:dests[j],src:FrameSrc::Bytes(f),record:IndexRecord{frame_hash:t.hash_payload,physical_offset:0,frame_quanta:t.frame_quanta,block_type:1,frame_ordinal:t.frame_ordinal}});}
-        }
-    }
-    // with wanted extents missing, Go visits every incomplete group (held live
-    // or not) and notes its impact
-    if prune&&had_lost{
-        for g in disc.groups.values(){
-            if g.conflict||live_groups.contains(&g.id)||g.members.iter().all(|x|x.is_some()){continue;}
-            let rb=rebuilt_by_group.get(&g.id);
-            let data_lost=(0..g.k).any(|i|g.members[i].is_none()&&!rb.is_some_and(|r|r.iter().any(|(x,_,_)|*x==i)));
-            let present=if data_lost{g.members.iter().flatten().count()}else{g.k+g.members[g.k..].iter().flatten().count()};
-            impacts.push(GroupImpact{id:g.id,k:g.k,m:g.m,present,unrecoverable:data_lost,regrouped:0,held_live:false});
+            let coded=crate::profile_recovery::encode_profile_parity(&h,Some(&keys),id,q,&shards,&ords,frame_budget).map_err(err!())?;
+            for (j,f) in coded.iter().enumerate(){if at[k+j].is_none(){let t=decode_frame_tail(f).map_err(err!())?.trailer;p.append(dests[j],f,&t)?;p.recomputed+=1;}}
         }
     }
     // every committed extent nothing could provide (counted per manifest location, like Go)
-    let mut lost_locs=Vec::new();let mut lost_versions=BTreeSet::new();
-    if !lost.is_empty(){
-        for (b,hash,path,ver,off) in &lost{lost_locs.push(LostLoc{path:path.clone(),ver:*ver,off:*off,blob:*b,hash:*hash});lost_versions.insert((path.clone(),*ver));}
-        lost_locs.sort_by(|a,b|(a.path.as_bytes(),a.ver,a.off).cmp(&(b.path.as_bytes(),b.ver,b.off)));
+    for x in lost.iter(&[])?{
+        let (k,v)=x?;let z=k.len()-17;let path=String::from_utf8(k[..z].to_vec()).map_err(|_|bad())?;
+        let e=LostLoc{path,ver:be(&k[z+1..]),off:be(&k[z+9..]),blob:v[0],hash:v[1..33].try_into().unwrap()};
+        if !prune{return Err(io::Error::new(io::ErrorKind::InvalidData,format!("committed data missing or damaged: {n_lost} committed extents cannot be found or rebuilt, e.g. {} v{} at {} (blob {:02X}); the generation is GC-blocked (§13.8)",e.path,e.ver,e.off,e.blob)));}
+        p.lost_versions.insert((e.path.clone(),e.ver));p.lost.push(e);
     }
-    if !lost_locs.is_empty()&&!prune{
-        let e=&lost_locs[0];
-        return Err(io::Error::new(io::ErrorKind::InvalidData,format!("committed data missing or damaged: {} committed extents cannot be found or rebuilt, e.g. {} v{} at {} (blob {:02X}); the generation is GC-blocked (§13.8)",lost_locs.len(),e.path,e.ver,e.off,e.blob)));
+    Ok(p)
+}
+impl RepairPlan{
+    /// Copy a source frame: `v` is its record and BLAKE3.
+    fn copy(&mut self,b:u8,v:&[u8])->io::Result<()>{
+        let r=IndexRecord::decode(&v[..64],&self.snap.h).map_err(err!())?;let mut k=vec![b];k.extend_from_slice(&r.physical_offset.to_be_bytes());
+        self.ordinal(b,r.frame_ordinal);self.copied+=1;self.plan.put(&k,v)
     }
-    // destination order: per blob, source frames by offset, then reconstructed ones
-    frames.sort_by_key(|p|(p.dest_blob,match &p.src{crate::sweep::FrameSrc::Source{offset,..}=>(0u8,*offset),crate::sweep::FrameSrc::Bytes(_)=>(1,p.record.frame_ordinal)}));
-    let groups=disc.groups.keys().copied().collect();
-    Ok(RepairPlan{snap,readers,frames,groups,rebuilt,recomputed,new_ordinals:next_ord,lost:lost_locs,lost_versions,impacts,regroup})
+    fn append(&mut self,b:u8,f:&[u8],t:&MasterTrailer)->io::Result<()>{
+        let mut k=vec![b,1];k.extend_from_slice(&t.frame_ordinal.to_be_bytes());k.extend_from_slice(&((self.rebuilt+self.recomputed) as u64).to_be_bytes());
+        self.ordinal(b,t.frame_ordinal);let v=self.spool.frame(f,t)?;self.extras.put(&k,&v)
+    }
+    fn ordinal(&mut self,b:u8,o:u64){let e=self.ord_max.entry(b).or_insert(0);*e=(*e).max(o.saturating_add(1));}
+    fn impact(&mut self,i:GroupImpact)->io::Result<()>{self.impacts.put(&i.id.to_be_bytes(),&i.encode())}
+    fn again(&mut self,v:&[u8])->io::Result<()>{self.regroup.put(&self.n_regroup.to_be_bytes(),v)?;self.n_regroup+=1;Ok(())}
+    fn impacts(&self)->io::Result<impl Iterator<Item=io::Result<GroupImpact>>+'_>{Ok(self.impacts.iter(&[])?.map(|x|x.map(|(k,v)|GroupImpact::decode(u32::from_be_bytes(k[..4].try_into().unwrap()),&v))))}
 }
 fn stage_profile_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{stage_profile_release(dir,profile,dek,budget,max_records,&mut None,&mut |_|Ok(()),None,&mut None)}
 /// Operator authorization of an Emergency Pruning (§13.9; Go `EmergencyPrune`):
@@ -2481,6 +2651,7 @@ fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max
     if let Some(p)=prune{if p.expect!=lost_n{return Err(prune_refused(format!("{lost_n} committed extents are lost now, the operator confirmed {}: the losses differ (a resource came back, or more damage); nothing was changed",p.expect)))}}
     let (h,objects)=match(&fast,&repair){(Some(f),_)=>(f.snap.h.clone(),&f.snap.objects),(None,Some(r))=>(r.snap.h.clone(),&r.snap.objects),_=>return Err(bad())};
     let source=dir.join(format!("generation-{:016X}",h.generation_id));let keys=derive_keys(dek,&h.archive_id);
+    let n_versions=objects.len() as u64;
     let mut lines=0usize;for o in objects.iter()?{let (_,_,ls)=o?;lines=lines.checked_add(s::lines(ls.len())).ok_or_else(bad)?;}if lines>max_records{return Err(bad())}
     let (dest,g)=s::reserve(dir,&h)?;
     // the id is part of every destination nonce: usable only once anchored (§2.1.3.5)
@@ -2492,34 +2663,32 @@ fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max
     if let Some(f)=fast.as_ref(){if f.rewrite_n>0{fast_rw=Some(fast_rewrite(f,&h,&dest,&keys,&source,&g,budget)?);}}
     // P5: surviving live members of UNRECOVERABLE groups get new frames, ordinals,
     // groups and (encrypted) fresh destination nonces (§13.7.1)
-    let mut rewrites=BTreeMap::<(String,u64,u64),(u8,[u8;32])>::new();let mut next_gid=None;let mut repair_new=0usize;let mut repair_stats=(0usize,0usize);
+    let mut next_gid=None;let mut repair_stats=(0usize,0usize);
     if let Some(r)=repair.as_mut(){
-        if !r.regroup.is_empty(){
-            let mut next_ord=r.new_ordinals.clone();
+        if r.n_regroup>0{
             let gid0=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?.reserved_through;
-            let (frames,rw,gid,stats)=regroup_members(&h,&dest,&keys,&mut r.readers,&r.regroup,&mut next_ord,&source,gid0,budget,&r.snap.objects)?;
-            repair_new=frames.len();repair_stats=stats;
-            r.frames.extend(frames);rewrites=rw;r.new_ordinals=next_ord;next_gid=Some(gid);
+            let (gid,stats)=regroup_members(r,&dest,&keys,&source,gid0,budget)?;repair_stats=stats;next_gid=Some(gid);
         }
     }
     for b in 0..h.blob_count{
         let a=s::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),&h,3,b)?;
-        let limit=match(&fast,&repair){(Some(f),_)=>{if f.ord_max.get(&b).copied().unwrap_or(0)>a.reserved_through{return Err(bad())}a.reserved_through.max(fast_rw.as_ref().map_or(0,|r|r.next_ord[b as usize]))}(None,Some(r))=>{let limit=a.reserved_through.max(r.new_ordinals.get(&b).copied().unwrap_or(0));if r.frames.iter().any(|f|f.dest_blob==b&&f.record.frame_ordinal>=limit){return Err(bad())}limit}_=>unreachable!()};
+        let limit=match(&fast,&repair){(Some(f),_)=>{if f.ord_max.get(&b).copied().unwrap_or(0)>a.reserved_through{return Err(bad())}a.reserved_through.max(fast_rw.as_ref().map_or(0,|r|r.next_ord[b as usize]))}(None,Some(r))=>{let limit=a.reserved_through.max(r.new_ordinals.get(&b).copied().unwrap_or(0));if r.ord_max.get(&b).copied().unwrap_or(0)>limit{return Err(bad())}limit}_=>unreachable!()};
         s::write_alloc(&g,&dest,3,b,limit)?;
     }
-    if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;let gmax=match(&fast,&repair){(Some(f),_)=>f.groups_max,(None,Some(r))=>r.groups.iter().map(|g|u64::from(*g)).max().unwrap_or(0),_=>0};if gmax>=a.reserved_through{return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through.max(next_gid.unwrap_or(0)).max(fast_rw.as_ref().map_or(0,|r|r.gid)))?;}
+    if h.parity_scheme!=0{let a=s::alloc(&source.join("alloc/groups.alloc"),&h,4,0)?;let gmax=match(&fast,&repair){(Some(f),_)=>f.groups_max,(None,Some(r))=>r.groups_max,_=>0};if gmax>=a.reserved_through{return Err(bad())}s::write_alloc(&g,&dest,4,0,a.reserved_through.max(next_gid.unwrap_or(0)).max(fast_rw.as_ref().map_or(0,|r|r.gid)))?;}
     s::sync(&g.join("alloc"))?;s::sync(&g)?;
     release(&g)?;
-    let (bytes,copied,rebuilt,recomputed)=match repair{
-        None=>{let f=fast.as_ref().unwrap();(copy_fast(&dest,&g,&source,&f.plan,budget,fast_rw.as_ref())?,f.frames,0,0)}
-        Some(r)=>{let RepairPlan{readers:mut blobs,frames,rebuilt,recomputed,..}=r;let n=frames.len();(s::copy_frames_planned(&dest,&g,&mut blobs,&frames,budget as u64,|h,b|crate::profile_recovery::verify_member(h,Some(&keys),b,budget))?,n-rebuilt-recomputed-repair_new,rebuilt,recomputed)}
+    let (bytes,copied,rebuilt,recomputed)=match (&fast,&repair){
+        (Some(f),_)=>(copy_fast(&dest,&g,&source,&f.plan,budget,fast_rw.as_ref().map(|r|(&r.spool,&r.extras)))?,f.frames,0,0),
+        (None,Some(r))=>(copy_fast(&dest,&g,&source,&r.plan,budget,Some((&r.spool.path,&r.extras)))?,r.copied,r.rebuilt,r.recomputed),
+        _=>return Err(bad()),
     };
     let hk=if h.encrypted(){Some(crate::health::HealthKeys::derive(dek,&h.archive_id)?)}else{None};
     let staged=s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:copied,copied_bytes:bytes,rebuilt_frames:rebuilt,recomputed_parity:recomputed,
-        rewritten_frames:fast_rw.as_ref().map_or(repair_stats.0,|r|r.rewritten),repacked_objects:fast_rw.as_ref().map_or(repair_stats.1,|r|r.repacked)};
+        rewritten_frames:fast_rw.as_ref().map_or(repair_stats.0,|r|r.rewritten),repacked_objects:fast_rw.as_ref().map_or(repair_stats.1,|r|r.repacked),versions:n_versions};
     let Some(f)=&fast else{
         let mut out=None;
-        let st=stage_finish_repair(dir,profile,dek,budget,max_records,&h,&dest,&g,&keys,staged,prune,&rewrites,hk.as_ref(),&mut out)?;
+        let st=stage_finish_repair(dir,profile,dek,budget,max_records,&dest,&g,&keys,staged,prune,repair.as_ref().ok_or_else(bad)?,hk.as_ref(),&mut out)?;
         *report_out=out;return Ok(st);
     };
     match &fast_rw{
@@ -2534,33 +2703,32 @@ fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max
     Ok(staged)
 }
 #[allow(clippy::too_many_arguments)]
-fn stage_finish_repair(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,h:&Header,dest:&Header,g:&Path,keys:&crate::crypto::Keys,staged:crate::sweep::StagedGeneration,prune:Option<&PruneAuth>,rewrites:&BTreeMap<(String,u64,u64),(u8,[u8;32])>,hk:Option<&crate::health::HealthKeys>,report_out:&mut Option<crate::health::PruneReport>)->io::Result<crate::sweep::StagedGeneration>{
-    // the repairing Mark again (read-only) for its losses and parity impact
-    let plan=profile_mark_repairing(dir,profile,dek,budget,max_records,prune.is_some())?;
-    let src=&plan.snap.objects;
-    if plan.lost_versions.is_empty()&&rewrites.is_empty(){
+fn stage_finish_repair(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,dest:&Header,g:&Path,keys:&crate::crypto::Keys,staged:crate::sweep::StagedGeneration,prune:Option<&PruneAuth>,plan:&RepairPlan,hk:Option<&crate::health::HealthKeys>,report_out:&mut Option<crate::health::PruneReport>)->io::Result<crate::sweep::StagedGeneration>{
+    let (h,src)=(&plan.snap.h,&plan.snap.objects);
+    if plan.lost_versions.is_empty()&&plan.n_regroup==0{
         write_manifest_and_check(dir,profile,dek,budget,max_records,h,dest,g,keys,src)?;
     }else{
         // destination live state: lost versions left out, regrouped extents relocated
         let mut d=profile_json::ObjectMap::new(budget)?;
-        for o in src.iter()?{let (p,v,mut ls)=o?;if plan.lost_versions.contains(&(p.clone(),v)){continue;}for l in ls.iter_mut(){if let Some((b,hh))=rewrites.get(&(p.clone(),v,l.2)){l.0=*b;l.1=*hh;}}d.insert(&p,v,&ls)?;}
+        for o in src.iter()?{let (p,v,mut ls)=o?;if plan.lost_versions.contains(&(p.clone(),v)){continue;}for l in ls.iter_mut(){if let Some(x)=plan.rewrites.get(&rewrite_key(&p,v,l.2))?{l.0=x[0];l.1.copy_from_slice(&x[1..33]);}}d.insert(&p,v,&ls)?;}
         write_manifest_and_check(dir,profile,dek,budget,max_records,h,dest,g,keys,&d)?;
     }
     if let Some(p)=prune{
         let unavailable:Vec<u8>=(0..h.blob_count).filter(|b|!plan.readers.iter().any(|(x,_)|x==b)).collect();
+        let (mut unrecoverable,mut rebuilt,mut regrouped)=(0,0,0);
+        for i in plan.impacts()?{let i=i?;if i.unrecoverable{unrecoverable+=1;regrouped+=i.regrouped as u64;}else if i.held_live&&i.regrouped==0{rebuilt+=1;}}
         let r=crate::health::PruneReport{record:crate::health::prune_name(dest.generation_id,false),lost_extents:plan.lost.len() as u64,lost_versions:plan.lost_versions.len() as u64,superseded_versions:0,
-            unrecoverable_groups:plan.impacts.iter().filter(|i|i.unrecoverable).count() as u64,rebuilt_groups:plan.impacts.iter().filter(|i|!i.unrecoverable&&i.held_live&&i.regrouped==0).count() as u64,regrouped_members:plan.impacts.iter().filter(|i|i.unrecoverable).map(|i|i.regrouped as u64).sum(),unavailable_blobs:unavailable};
+            unrecoverable_groups:unrecoverable,rebuilt_groups:rebuilt,regrouped_members:regrouped,unavailable_blobs:unavailable};
         let mut lost=plan.lost.clone();lost.sort_by(|a,b|(a.blob,a.hash,a.path.as_bytes(),a.ver,a.off).cmp(&(b.blob,b.hash,b.path.as_bytes(),b.ver,b.off)));
-        let mut impacts=plan.impacts.clone();impacts.sort_by_key(|i|i.id);
         let mut details=lost.iter().map(|l|Ok(crate::health::PruneDetail{kind:"extent".into(),path:l.path.clone(),file_ver:l.ver,offset:l.off,blob:l.blob,hash:hex(&l.hash),..Default::default()}))
             .chain(plan.lost_versions.iter().map(|(p,v)|Ok(crate::health::PruneDetail{kind:"object".into(),path:p.clone(),file_ver:*v,status:"UNRECOVERABLE".into(),..Default::default()})))
-            .chain(impacts.iter().map(|i|Ok(if i.unrecoverable{crate::health::PruneDetail{kind:"group".into(),group_id:i.id,k:i.k as u64,m:i.m as u64,present:i.present as u64,held_live:i.held_live,status:"UNRECOVERABLE".into(),regrouped:i.regrouped as u64,dest:if i.held_live{"REGROUPED"}else{"DROPPED"}.into(),..Default::default()}}else{crate::health::PruneDetail{kind:"group".into(),group_id:i.id,k:i.k as u64,m:i.m as u64,present:i.present as u64,held_live:i.held_live,status:"DEGRADED".into(),regrouped:i.regrouped as u64,dest:if !i.held_live{"DROPPED"}else if i.regrouped>0{"REGROUPED"}else{"REBUILT"}.into(),..Default::default()}})));
+            .chain(plan.impacts()?.map(|i|i.map(|i|if i.unrecoverable{crate::health::PruneDetail{kind:"group".into(),group_id:i.id,k:i.k as u64,m:i.m as u64,present:i.present as u64,held_live:i.held_live,status:"UNRECOVERABLE".into(),regrouped:i.regrouped as u64,dest:if i.held_live{"REGROUPED"}else{"DROPPED"}.into(),..Default::default()}}else{crate::health::PruneDetail{kind:"group".into(),group_id:i.id,k:i.k as u64,m:i.m as u64,present:i.present as u64,held_live:i.held_live,status:"DEGRADED".into(),regrouped:i.regrouped as u64,dest:if !i.held_live{"DROPPED"}else if i.regrouped>0{"REGROUPED"}else{"REBUILT"}.into(),..Default::default()}})));
         let time=p.time.clone().unwrap_or_else(crate::health::now_rfc3339);
         crate::health::write_prepared(dir,&h.archive_id,hk,h.generation_id,dest.generation_id,&r,&p.operator,&p.reason,&time,&mut details)?;
         *report_out=Some(r);
     }
     fold_markers(dir,h.generation_id,dest.generation_id,hk,&plan.lost_versions,budget)?;
-    Ok(staged)
+    Ok(crate::sweep::StagedGeneration{versions:staged.versions-plan.lost_versions.len() as u64,..staged})
 }
 /// The destination's UNRECOVERABLE marker index (Go `foldLost`): the source's
 /// standing markers (acknowledged ones dropped) and the versions this prune gave
@@ -2580,19 +2748,23 @@ fn fold_markers(dir:&Path,from:u64,to:u64,hk:Option<&crate::health::HealthKeys>,
 /// regrouped (compressed bytes kept, fresh ordinals and nonces), the live
 /// objects of partly dead PACKED members repacked.
 #[allow(clippy::too_many_arguments)]
-fn regroup_members(h:&Header,dest:&Header,keys:&crate::crypto::Keys,readers:&mut [(u8,crate::core::BlobReader<File>)],members:&[(u32,RegroupSrc)],next_ord:&mut BTreeMap<u8,u64>,source:&Path,gid0:u64,budget:usize,objects:&profile_json::ObjectMap)->io::Result<(Vec<crate::sweep::PlannedFrame>,BTreeMap<(String,u64,u64),(u8,[u8;32])>,u64,(usize,usize))>{
+fn regroup_members(r:&mut RepairPlan,dest:&Header,keys:&crate::crypto::Keys,source:&Path,gid0:u64,budget:usize)->io::Result<(u64,(usize,usize))>{
+    let RepairPlan{snap,readers,extras,spool,new_ordinals,ord_max,regroup,rewrites,..}=r;let (h,objects)=(&snap.h,&snap.objects);
     let frame_budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
     let mut start=Vec::new();
-    for b in 0..h.blob_count{start.push(match next_ord.get(&b){Some(v)=>*v,None=>crate::sweep::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),h,3,b)?.reserved_through});}
+    for b in 0..h.blob_count{start.push(match new_ordinals.get(&b){Some(v)=>*v,None=>crate::sweep::alloc(&source.join(format!("alloc/blob-{b:02X}.alloc")),h,3,b)?.reserved_through});}
     let g=source.parent().ok_or_else(bad)?.join(format!("generation-{:016X}",dest.generation_id));
     let mut rw=crate::regroup::Rewriter::new(dest,keys,start,gid0,budget,&g);
-    let mut out=Vec::new();let mut map=BTreeMap::new();
+    let spool=std::cell::RefCell::new(spool);let mut n=0u64;
     let mut sink=|b:u8,f:Vec<u8>,t:&MasterTrailer,locs:&[(String,u64,u64)]|->io::Result<()>{
-        for l in locs{map.insert(l.clone(),(b,t.hash_payload));}
-        out.push(crate::sweep::PlannedFrame{dest_blob:b,src:crate::sweep::FrameSrc::Bytes(f),record:IndexRecord{frame_hash:t.hash_payload,physical_offset:0,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal}});Ok(())
+        for (p,v,off) in locs{let mut x=vec![b];x.extend_from_slice(&t.hash_payload);rewrites.put(&rewrite_key(p,*v,*off),&x)?;}
+        let mut k=vec![b,2];k.extend_from_slice(&n.to_be_bytes());n+=1;
+        let e=ord_max.entry(b).or_insert(0);*e=(*e).max(t.frame_ordinal.saturating_add(1));
+        let v=spool.borrow_mut().frame(&f,t)?;extras.put(&k,&v)
     };
-    for (_,src) in members{
-        let raw=match src{RegroupSrc::At(b,off)=>readers.iter_mut().find(|(x,_)|x==b).ok_or_else(bad)?.1.read_raw_at_bounded(*off,h.max_frame_size()).map_err(err!())?,RegroupSrc::Bytes(v)=>v.clone()};
+    for x in regroup.iter(&[])?{
+        let (_,v)=x?;
+        let raw=if v.len()==9{readers.iter_mut().find(|(b,_)|*b==v[0]).ok_or_else(bad)?.1.read_raw_at_bounded(be(&v[1..]),frame_budget as u64).map_err(err!())?}else{spool.borrow_mut().get(be(&v),usize::try_from(be(&v[8..])).map_err(|_|bad())?)?};
         // a rebuilt member's own copy is verified like a read one
         crate::profile_recovery::verify_member(h,Some(keys),&raw,frame_budget).map_err(err!())?;
         let part=crate::regroup::frame_parts(h,keys,&raw,frame_budget)?;
@@ -2603,8 +2775,8 @@ fn regroup_members(h:&Header,dest:&Header,keys:&crate::crypto::Keys,readers:&mut
     }
     rw.finish(&mut sink)?;drop(sink);
     // the durable reservations: later allocator writes never go below them
-    for (b,n) in rw.ord_limit.iter().enumerate(){next_ord.insert(b as u8,*n);}
-    Ok((out,map,rw.gid_limit,(rw.rewritten,rw.repacked)))
+    for (b,n) in rw.ord_limit.iter().enumerate(){new_ordinals.insert(b as u8,*n);}
+    Ok((rw.gid_limit,(rw.rewritten,rw.repacked)))
 }
 /// Destination manifest (same live state, compacted records), then an
 /// independent open of the destination: manifest graph, index structure and the
@@ -2676,13 +2848,16 @@ fn merge_profile_delta(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_r
             for l in locs{rewrites.insert(l.clone(),(b,t.hash_payload));}
             out[b as usize].push((f,IndexRecord{frame_hash:t.hash_payload,physical_offset:64,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal}));Ok(())
         };
+        let mut twins=Twins::new(budget)?;
         for x in changed.iter(&[])?{
             let (pk,_)=x?;let path=String::from_utf8(pk).map_err(|_|bad())?;
             let (ver,locs)=src.objects.get(&path)?.ok_or_else(bad)?;
             for (b,hash,off,len) in &locs{
                 // the frame of this location (equal hashes are legal: match the entry)
                 let mut pick=None;
-                for c in src.indices[*b as usize].as_ref().ok_or_else(bad)?.candidates(hash)?{
+                let index=src.indices[*b as usize].as_ref().ok_or_else(bad)?;let mut cands=index.some_candidates(hash,FEW_TWINS+1)?;
+                if cands.len()>FEW_TWINS{cands=twins.find(&h,&keys,&mut readers[*b as usize],*b,hash,|f|index.each_candidate(hash,|r|f(r.physical_offset).map(|_|true)),(&path,ver,*off,*len),frame_budget)?.map(|x|x.0).into_iter().collect();}
+                for c in cands{
                     let raw=readers[*b as usize].read_raw_at_bounded(c.physical_offset,h.max_frame_size()).map_err(err!())?;
                     crate::profile_recovery::verify_member(&h,Some(&keys),&raw,frame_budget).map_err(err!())?;
                     let part=crate::regroup::frame_parts(&h,&keys,&raw,frame_budget)?;
@@ -2753,7 +2928,7 @@ fn merge_profile_delta(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_r
         loop{match(a.next(),b.next()){(None,None)=>break,(Some(x),Some(y))=>{let (x,y)=(x?,y?);if x.0!=y.0||x.1!=y.1||x.2.iter().map(|l|(l.2,l.3)).ne(y.2.iter().map(|l|(l.2,l.3))){return Err(io::Error::new(io::ErrorKind::InvalidData,"delta merge: destination state differs from the source"));}}_=>return Err(io::Error::new(io::ErrorKind::InvalidData,"delta merge: destination state differs from the source"))}}
     }
     for x in changed.iter(&[])?{let (pk,_)=x?;let path=String::from_utf8(pk).map_err(|_|bad())?;let len=check.stat(&path).ok_or_else(bad)?.length;let mut sink=std::io::sink();check.read_verified(&path,0,len,&mut sink)?;}
-    staged.rewritten_frames+=rewritten;staged.repacked_objects+=repacked;
+    staged.rewritten_frames+=rewritten;staged.repacked_objects+=repacked;staged.versions=check.len() as u64;
     Ok(delta)
 }
 

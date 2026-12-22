@@ -267,3 +267,27 @@ Working rule from 2026-12-05: SPEC.md is normative; what SPEC leaves open is fix
 - STANDARD GC: a path that the current manifest does not name at all blocks GC only when a frame of the current generation names it, or when that generation is damaged. The Switch verified the whole live state in the destination (§13.5), so a path without a frame there was deleted before.
 - PARITY ordinals at the cold start: see docs/SPEC_TRACE_P5.md, §2.1.3.1.
 - Evidence: `parity-read.sh` 96/96 equal reads; `EMPTY=0 parity-read.sh` 96/96 equal reads and `verify` output, now both in CI; with patch 0003 also with the empty object.
+
+### Phase 5 status (2026-12-22) — DONE: performance and memory
+Measured with tools/measure.py on 2 CPUs, FAST, 64 KiB frames; archives from `examples/bigarchive`: A = 200,000 small objects, 4 blobs, no parity; B = 60,000 small objects, 4 blobs, XOR k=2; C = 15,000 objects with the same content. Wall time and peak RSS:
+
+| Operation | before | after | Go |
+|---|---|---|---|
+| A `compact` | 11.6 s, 105 MiB | 8.1–8.8 s, 105 MiB | 8.6–9.4 s, 475 MiB |
+| A `verify` | 5.0 s, 113 MiB | 3.2 s, 77 MiB | 3.5 s, 134 MiB |
+| B `compact` | 7.3 s | 4.8 s, 101 MiB | 10.0 s, 473 MiB |
+| B `verify` | 2.4 s (no parity check) | 1.7 s, 36 MiB (with it) | 3.4 s, 228 MiB |
+| B, a parity blob lost, `compact` | 18.8 s, 313 MiB | 8.0 s, 99 MiB | 9.1 s, 422 MiB |
+| B, a data blob lost, `compact` | not measured | 5.2 s, 90 MiB | 8.6 s, 359 MiB |
+| B, a data blob lost, `verify` | not measured | 5.4 s, 54 MiB | over 90 s |
+| B, a data blob lost, `get` of the last object | 2.0 s | 0.4 s | over 120 s |
+| C `verify` | over 250 s | 0.3 s | 0.3 s |
+
+- Index lookups read one block (a sample of every 64th hash is in memory) instead of 18 records; a sequential walk of a blob reads ahead; the manifest parser copies runs of characters.
+- `src/par.rs`: verification of the live frames, the copy, the raw scans and the parity check run on up to 8 threads, as many as the budget allows. kvtab tables can be read by several threads.
+- Repeated content: frames with one payload hash are told apart once per table (`profiles::Twins`), not at every lookup. This was quadratic in reads, compaction, delta merge and the writer's tail check.
+- The repairing Mark keeps its plan in scratch tables and rebuilt frames in a spool file, runs once instead of twice, and has no linear searches left. It copies with the code of the fast path (BLAKE3 of every frame, read back). `sweep::copy_frames_planned` is gone.
+- Small parity groups are rebuilt in memory instead of through several scratch files each.
+- Found by the new tests and fixed: after a repair, members without a home could end on a blob that already held `m` members of their group, so the next lost blob was not survivable. They now go where the group has the fewest members (§7.4). Go uses the formula Rust had before.
+- `verify` lists at most 1,000 failed paths and counts all (`failed_count`), as Go.
+- Tests: tests/p5_scale.rs (repeated content with an online compaction, a torn tail and a lost blob; three repairs in a row of large archives under a 16 MiB budget). tools/sample.py is a small sampling profiler over gdb.

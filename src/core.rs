@@ -185,7 +185,13 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     h.finish()
 }
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    const D: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push(D[usize::from(x >> 4)] as char);
+        s.push(D[usize::from(x & 15)] as char);
+    }
+    s
 }
 pub fn object_id(path: &str, ver: u64) -> Result<[u8; 16]> {
     validate_path(path.as_bytes())?;
@@ -300,7 +306,13 @@ pub struct BlobReader<R> {
     pub header: Header,
     budget: u64,
     size: u64,
+    /// bytes read ahead of a sequential walk, their offset, and where the last
+    /// frame ended
+    ahead: Vec<u8>,
+    ahead_at: u64,
+    last_end: u64,
 }
+const READ_AHEAD: u64 = 128 << 10;
 impl<R: Read + Seek> BlobReader<R> {
     pub fn open(mut reader: R, budget: u64) -> Result<Self> {
         let size = reader
@@ -320,6 +332,9 @@ impl<R: Read + Seek> BlobReader<R> {
             header,
             budget,
             size,
+            ahead: Vec::new(),
+            ahead_at: 0,
+            last_end: 0,
         })
     }
     pub fn read_at(&mut self, offset: u64) -> Result<Vec<u8>> {
@@ -335,14 +350,23 @@ impl<R: Read + Seek> BlobReader<R> {
         if !on_frame_grid(offset) {
             return Err(Error::Invalid);
         }
-        self.reader
-            .seek(SeekFrom::Start(offset))
-            .map_err(|_| Error::Truncated)?;
-        let mut prefix = [0; 16];
-        self.reader
-            .read_exact(&mut prefix)
-            .map_err(|_| Error::Truncated)?;
-        let q = decode_prefix(&prefix, &self.header)?;
+        // committed bytes never change, so what was read ahead stays valid
+        let have = |s: &Self| offset >= s.ahead_at && offset + QUANTUM <= s.ahead_at + s.ahead.len() as u64;
+        if !have(self) && self.size.saturating_sub(offset) >= QUANTUM {
+            let n = if offset == self.last_end { READ_AHEAD.min(self.size - offset) } else { QUANTUM };
+            self.ahead.resize(n as usize, 0);
+            self.ahead_at = offset;
+            if self.reader.seek(SeekFrom::Start(offset)).and_then(|_| self.reader.read_exact(&mut self.ahead)).is_err() {
+                self.ahead.clear();
+                return Err(Error::Truncated);
+            }
+        }
+        if !have(self) {
+            return Err(Error::Truncated);
+        }
+        let ahead = &self.ahead[(offset - self.ahead_at) as usize..];
+        let prefix = &ahead[..16];
+        let q = decode_prefix(prefix, &self.header)?;
         let n = u64::from(q) * QUANTUM;
         if n > self.budget.min(budget) {
             return Err(Error::Overflow);
@@ -351,11 +375,16 @@ impl<R: Read + Seek> BlobReader<R> {
         let n = usize::try_from(n).map_err(|_| Error::Overflow)?;
         let mut b = Vec::new();
         b.try_reserve_exact(n).map_err(|_| Error::Overflow)?;
-        b.resize(n, 0);
-        b[..16].copy_from_slice(&prefix);
-        self.reader
-            .read_exact(&mut b[16..])
-            .map_err(|_| Error::Truncated)?;
+        let k = n.min(ahead.len());
+        b.extend_from_slice(&ahead[..k]);
+        if k < n {
+            b.resize(n, 0);
+            self.reader
+                .seek(SeekFrom::Start(offset + k as u64))
+                .and_then(|_| self.reader.read_exact(&mut b[k..]))
+                .map_err(|_| Error::Truncated)?;
+        }
+        self.last_end = offset + n as u64;
         Ok(b)
     }
 }

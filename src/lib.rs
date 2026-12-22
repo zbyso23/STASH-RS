@@ -52,6 +52,8 @@ mod go_stream_safe_tables;
 pub mod sweep;
 mod failpoint;
 #[cfg(all(feature="crypto-system",feature="zstd-system"))]
+mod par;
+#[cfg(all(feature="crypto-system",feature="zstd-system"))]
 mod regroup;
 #[cfg(all(feature="crypto-system",feature="zstd-system",feature="fuse"))]
 pub mod mount;

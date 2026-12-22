@@ -801,6 +801,9 @@ fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
     for (p, e) in &rep.failed {
         writeln!(w, "FAILED    {p}: {e}")?;
     }
+    if rep.failed_count > rep.failed.len() as u64 {
+        writeln!(w, "FAILED    {} more", rep.failed_count - rep.failed.len() as u64)?;
+    }
     if let Ok((recs, foreign)) = ar.prune_records() {
         let n = recs.iter().filter(|r| r.committed).count();
         if n > 0 {
@@ -828,7 +831,7 @@ fn cmd_compact(f: &Flags, a: &[String]) -> Result<(), Failure> {
     let ar = open(f, &a[0])?;
     let src_bytes = blob_bytes(Path::new(&a[0]), archive::info(Path::new(&a[0]))?.generation);
     let (staged, report, removed) = ar.compact_with(f.bool("keep-old"), auth.as_ref())?;
-    let versions = ar.snapshot()?.len();
+    let versions = staged.versions;
     println!("generation {} -> {}: {versions} versions, {} -> {}", staged.source_generation, staged.generation_id, size(src_bytes), size(blob_bytes(Path::new(&a[0]), staged.generation_id)));
     println!("frames copied {}, rebuilt {}, regrouped {}; parity recomputed {}; small objects repacked {}", staged.copied_frames, staged.rebuilt_frames, staged.rewritten_frames, staged.recomputed_parity, staged.repacked_objects);
     if let Some(p) = report {

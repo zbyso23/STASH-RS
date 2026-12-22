@@ -155,7 +155,7 @@ pub fn parse_plain_frame<'a>(
     }
     let payload_end = usize::try_from(l.payload_end).map_err(|_| Error::Overflow)?;
     let pre_start = usize::try_from(l.pretrailer_start).map_err(|_| Error::Overflow)?;
-    if frame[payload_end..pre_start].iter().any(|&b| b != 0) {
+    if frame[payload_end..pre_start].iter().fold(0, |a, b| a | b) != 0 {
         return Err(Error::Invalid);
     }
     let entries = decode_entries(&tail.body[..tail.body.len() - 4])?;

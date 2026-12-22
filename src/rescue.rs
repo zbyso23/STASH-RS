@@ -494,21 +494,15 @@ impl Recovery {
             if members.iter().all(Option::is_some) { self.groups.intact += 1; continue; }
             if !members[..k].iter().any(Option::is_none) { self.groups.degraded += 1; continue; }
             let g = crate::recovery::DiscoveredGroup { id, quanta: q, k, m, members, conflict: false };
-            let staged = if self.keyless { Err(Error::Invalid) } else {
-                crate::profile_recovery::recover_profile_discovered_staged(&self.header, self.keys.as_ref(), &g, readers, scratch, 1 << 20, self.budget)
-            };
+            let staged = if self.keyless { Err(Error::Invalid) } else { crate::profile_recovery::rebuild_group(&self.header, self.keys.as_ref(), &g, readers, scratch, self.budget) };
             match staged {
                 Ok(frames) if !frames.is_empty() => {
                     self.groups.degraded += 1;
-                    let cand = g.members.iter().flatten().any(|m| m.resync_candidate);
                     for mut s in frames {
-                        if s.index >= g.k { continue; }
-                        let mut raw = vec![];
-                        s.frame.seek(SeekFrom::Start(0))?;
-                        s.frame.read_to_end(&mut raw)?;
+                        let raw = s.read()?;
                         let loc = self.spool_frame(&raw)?;
                         self.groups.rebuilt_frames += 1;
-                        self.add_extents(loc, Source::Rebuilt, cand || s.unverified_provenance, false, &raw)?;
+                        self.add_extents(loc, Source::Rebuilt, true, false, &raw)?;
                     }
                 }
                 _ => self.groups.unrecoverable += 1,

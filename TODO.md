@@ -19,10 +19,12 @@ Open work only. What is done is recorded in [docs/ROADMAP_S2.md](docs/ROADMAP_S2
 
 ## Phase 5 — performance and memory
 
-- [ ] The repairing Mark of a damaged generation holds an O(frames) plan in memory.
-- [ ] `verify` holds O(frames) state in memory.
-- [ ] Healthy compaction: 200k objects 18.5 s, Go 12.3 s.
-- [ ] Finding a lost small object may search every damaged group once per snapshot.
+- [x] Healthy compaction, `verify`, `recover` and repair faster than Go in wall time or close to it, with a fraction of its memory (docs/ROADMAP_S2.md, phase 5).
+- [x] No O(frames) state in memory: `verify`, the repairing Mark, rebuilt frames.
+- [x] Repeated content (many frames with one payload hash) is linear everywhere.
+- [x] Finding a lost small object starts at the place the index gives.
+- [ ] `ls` and the raw scan of a large healthy archive are slower than Go (200k objects: 1.2 s against 0.6 s, `recover` 6.3 s against 4.7 s): one thread, manifest replay.
+- [ ] Extents that are lost for good are listed in memory by an Emergency Pruning.
 
 ## Phase 6 — release
 

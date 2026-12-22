@@ -41,7 +41,8 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 fn fires(name: &str) -> Option<bool> {
     if let Some(p) = log_path() {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-            let _ = writeln!(f, "{name}");
+            // one write: several threads append
+            let _ = f.write_all(format!("{name}\n").as_bytes());
         }
     }
     let s = spec().as_ref()?;
@@ -60,6 +61,7 @@ pub(crate) fn hit(name: &str) {
 
 /// `w.write_all(b)`, or at the armed hit a crash after part of it (`:torn`)
 /// or before it.
+#[cfg_attr(not(all(feature = "crypto-system", feature = "zstd-system")), allow(dead_code))]
 pub(crate) fn write(name: &str, w: &mut impl Write, b: &[u8]) -> io::Result<()> {
     match fires(name) {
         Some(true) => {
@@ -80,7 +82,7 @@ pub(crate) fn nonce(key: &[u8], nonce: &[u8]) {
             let mut h = crate::core::Sha256::new();
             let _ = h.update(key);
             let fp = h.finish();
-            let _ = writeln!(f, "{} {}", hex(&fp[..8]), hex(nonce));
+            let _ = f.write_all(format!("{} {}\n", hex(&fp[..8]), hex(nonce)).as_bytes());
         }
     }
 }

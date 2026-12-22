@@ -42,7 +42,7 @@ impl<'a> Graph<'a> {
         let (file,mut size)=s.open_file("manifest.jsonl")?;
         // HARDENED snapshot: only the anchored prefix exists (§10.4.1)
         if let Some(l)=limit { if l>size { return Err(Error::Truncated); } size=l; }
-        s.cursors.insert(0,Cursor { reader:BufReader::with_capacity(4096,file.take(size)), chain:None, last:0 });
+        s.cursors.insert(0,Cursor { reader:BufReader::with_capacity(65536,file.take(size)), chain:None, last:0 });
         s.advance(0)?;
         Ok(s)
     }
@@ -305,7 +305,7 @@ impl ReplayStore for DiskStore{
     fn live_remove(&mut self,path:&str)->Result<()>{self.objects.remove(path).map_err(io)?;Ok(())}
     fn applied(&self,path:&str)->Result<Option<u64>>{self.applied.get(path).map_err(io)}
     fn set_applied(&mut self,path:&str,ver:u64)->Result<()>{self.applied.insert(path.to_string(),ver).map_err(io)}
-    fn version_insert(&mut self,ver:u64)->Result<bool>{let k=ver.to_be_bytes();if self.versions.contains(&k).map_err(io)?{return Ok(false);}self.versions.put(&k,&[]).map_err(io)?;self.max_ver=Some(self.max_ver.map_or(ver,|m|m.max(ver)));Ok(true)}
+    fn version_insert(&mut self,ver:u64)->Result<bool>{let k=ver.to_be_bytes();if self.max_ver.is_some_and(|m|ver<=m)&&self.versions.contains(&k).map_err(io)?{return Ok(false);}self.versions.put(&k,&[]).map_err(io)?;self.max_ver=Some(self.max_ver.map_or(ver,|m|m.max(ver)));Ok(true)}
     fn max_version(&self)->Option<u64>{self.max_ver}
     fn tx_insert(&mut self,id:&str)->Result<bool>{if self.txs.contains(id.as_bytes()).map_err(io)?{return Ok(false);}self.txs.put(id.as_bytes(),&[]).map_err(io)?;Ok(true)}
 }

@@ -10,12 +10,11 @@
 //! metadata as the manifest being processed and are removed when the table is
 //! dropped. Put the scratch directory on storage with the archive's protection.
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, HashMap},
     hash::BuildHasher,
-    sync::Arc,
+    sync::{Arc, Mutex},
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Read, Write},
     ops::Bound,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -138,7 +137,7 @@ pub struct Table {
     /// sticky failure: a table whose scratch failed is not used again
     failed: bool,
     hasher: std::collections::hash_map::RandomState,
-    cache: RefCell<Cache>,
+    cache: Mutex<Cache>,
 }
 
 fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -161,13 +160,17 @@ impl Table {
             next_id: 1,
             failed: false,
             hasher: std::collections::hash_map::RandomState::new(),
-            cache: RefCell::new(Cache { max: 0, ..Default::default() }),
+            cache: Mutex::new(Cache { max: 0, ..Default::default() }),
         }.with_cache())
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn with_cache(self) -> Self {
         // decoded blocks of the runs: a quarter of the delta budget, 1..32 MiB
-        self.cache.borrow_mut().max = (self.cfg.mem_limit / 4).clamp(1 << 20, 32 << 20);
+        self.cache().max = (self.cfg.mem_limit / 4).clamp(1 << 20, 32 << 20);
         self
     }
 
@@ -253,9 +256,17 @@ impl Table {
 
     fn read_block(&self, r: &Run, b: &Block) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; b.len as usize];
-        let mut f = &r.file;
-        f.seek(SeekFrom::Start(b.offset))?;
-        f.read_exact(&mut buf).map_err(|_| tampered())?;
+        // positional: a table is read by several threads
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::read_exact_at(&r.file, &mut buf, b.offset).map_err(|_| tampered())?;
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom};
+            let _one = self.cache();
+            let mut f = &r.file;
+            f.seek(SeekFrom::Start(b.offset))?;
+            f.read_exact(&mut buf).map_err(|_| tampered())?;
+        }
         let n = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
         if n + 4 + MAC_SIZE != buf.len() {
             return Err(tampered());
@@ -279,12 +290,12 @@ impl Table {
     }
 
     fn block(&self, r: &Run, i: usize) -> io::Result<Decoded> {
-        if let Some(d) = self.cache.borrow_mut().get((r.id, i)) {
+        if let Some(d) = self.cache().get((r.id, i)) {
             return Ok(d);
         }
         let b = &r.blocks[i];
         let d: Decoded = Arc::new(decode_records(&self.read_block(r, b)?)?);
-        self.cache.borrow_mut().put((r.id, i), d.clone(), b.len as usize * 2);
+        self.cache().put((r.id, i), d.clone(), b.len as usize * 2);
         Ok(d)
     }
 
@@ -339,7 +350,7 @@ impl Table {
             match merged {
                 Ok(run) => {
                     for r in &self.runs[n - FAN..] {
-                        self.cache.borrow_mut().drop_run(r.id);
+                        self.cache().drop_run(r.id);
                     }
                     self.runs.truncate(n - FAN);
                     self.runs.push(run);

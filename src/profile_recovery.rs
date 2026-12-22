@@ -438,6 +438,49 @@ pub fn discover_profile<R: std::io::Read + std::io::Seek>(
         verify_member(h, keys, b, budget)
     })
 }
+/// A rebuilt DATA/PACKED member: in memory for a small group, else staged on disk.
+#[cfg(unix)]
+pub(crate) enum Rebuilt {
+    Memory(usize, Vec<u8>),
+    Staged(crate::recovery::StagedFrame),
+}
+#[cfg(unix)]
+impl Rebuilt {
+    pub(crate) fn index(&self) -> usize {
+        match self { Self::Memory(i, _) => *i, Self::Staged(s) => s.index }
+    }
+    pub(crate) fn read(&mut self) -> std::io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        match self {
+            Self::Memory(_, b) => Ok(b.clone()),
+            Self::Staged(s) => {
+                let mut b = vec![];
+                s.frame.seek(SeekFrom::Start(0))?;
+                s.frame.read_to_end(&mut b)?;
+                Ok(b)
+            }
+        }
+    }
+}
+/// Rebuild the lost DATA/PACKED members of a group; no scratch files when all its
+/// buffers fit a small part of the budget.
+#[cfg(unix)]
+pub(crate) fn rebuild_group<R: std::io::Read + std::io::Seek>(h: &Header, keys: Option<&Keys>, g: &crate::recovery::DiscoveredGroup, readers: &mut [(u8, core::BlobReader<R>)], scratch: &std::path::Path, budget: usize) -> Result<Vec<Rebuilt>> {
+    let size = usize::try_from(u64::from(g.quanta) * QUANTUM).map_err(|_| Error::Overflow)?;
+    if !g.conflict && g.members.len() == g.k + g.m && size.saturating_mul(3 * g.members.len() + 8) <= budget / 8 {
+        let mut frames = Vec::with_capacity(g.members.len());
+        for l in &g.members {
+            frames.push(match l {
+                Some(l) => Some(readers.iter_mut().find(|r| r.0 == l.blob).ok_or(Error::Invalid)?.1.read_raw_at_bounded(l.offset, size as u64)?),
+                None => None,
+            });
+        }
+        let all = recover_profile_group(h, keys, g.id, g.quanta, g.k, g.m, &frames, budget)?;
+        return Ok(all.into_iter().enumerate().filter_map(|(i, f)| f.map(|f| Rebuilt::Memory(i, f))).collect());
+    }
+    let stripe = (budget / (g.k + 2)).clamp(4096, 1 << 20);
+    Ok(recover_profile_discovered_staged(h, keys, g, readers, scratch, stripe, budget)?.into_iter().map(Rebuilt::Staged).collect())
+}
 /// Disk-staged profile recovery. Whole members are authenticated before canonical
 /// conversion; reconstructed members are revalidated before any handle is returned.
 /// Source blobs are never modified. Payload-buffer bound, not process RSS or disk quota.

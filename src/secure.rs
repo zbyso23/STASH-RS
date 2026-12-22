@@ -114,7 +114,7 @@ pub fn open_frame(h: &Header, keys: &Keys, frame: &[u8], budget: usize) -> Resul
     }
     let end = l.payload_end as usize;
     let pre = l.pretrailer_start as usize;
-    if frame[end..pre].iter().any(|&b| b != 0) {
+    if frame[end..pre].iter().fold(0, |a, b| a | b) != 0 {
         return Err(Error::Invalid);
     }
     let stored = &frame[16..end];

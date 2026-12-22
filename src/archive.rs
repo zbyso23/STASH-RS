@@ -5,11 +5,12 @@
 //! A HARDENED archive is opened only with its Generation Anchor, never silently
 //! as STANDARD (§15A.2); every change to it goes through the anchor.
 use crate::{
+    recovery::DiscoveredGroup,
     hardened::{self, GenerationAnchor, Policy, PolicyError},
     core::BlobReader,
     profiles::{self, Codecs, EmptyArchive, Profile, ProfileParity},
     unified_vfs::UnifiedSnapshot,
-    wire::{Header, Root},
+    wire::{Header, MasterTrailer, Root},
 };
 use std::{
     fs::{self, File},
@@ -267,7 +268,7 @@ impl Archive {
         let snap = self.open_prefix(&at).map_err(|e| bad(e.to_string()))?;
         let rep = self.verify_snapshot(Ok(snap), info_at(&self.dir, at.root.clone()).map_err(|e| bad(e.to_string()))?)?;
         if !rep.ok() {
-            return Err(bad(format!("verification found damage ({} failed paths, groups {:?})", rep.failed.len(), rep.groups)));
+            return Err(bad(format!("verification found damage ({} failed paths, groups {:?})", rep.failed_count, rep.groups)));
         }
         *self.verified.lock().map_err(|_| invalid("poisoned"))? = Some(at.anchored.clone());
         Ok(at)
@@ -549,122 +550,209 @@ impl Archive {
             Err(e) => rep.open_error = Some(e.to_string()),
             Ok(mut s) => {
                 live = s.live_locations(self.limits.budget)?;
-                for o in s.list() {
-                    let mut sink = Counter(0);
-                    let r = s.read_verified(&o.path, o.length, &mut sink);
-                    rep.versions += 1;
-                    rep.bytes += sink.0;
-                    match r {
-                        Ok(()) if sink.0 == o.length => {}
-                        Ok(()) => rep.failed.push((o.path, "short read".into())),
-                        Err(e) => rep.failed.push((o.path, e.to_string())),
+                // the live versions in path order, a bounded number at a time
+                let mut next = String::new();
+                loop {
+                    let mut batch = vec![];
+                    s.walk_from(&next, "", |o| {
+                        if o.path != next { batch.push(o); }
+                        Ok(batch.len() < 4096)
+                    })?;
+                    let Some(last) = batch.last() else { break };
+                    next = last.path.clone();
+                    for o in batch {
+                        let mut sink = Counter(0);
+                        let r = s.read_verified(&o.path, o.length, &mut sink);
+                        rep.versions += 1;
+                        rep.bytes += sink.0;
+                        match r {
+                            Ok(()) if sink.0 == o.length => {}
+                            Ok(()) => rep.fail(o.path, "short read".into()),
+                            Err(e) => rep.fail(o.path, e.to_string()),
+                        }
                     }
                 }
                 rep.repairs = s.repairs();
                 snap = Some(s);
             }
         }
+        self.verify_frames(&i, live.as_ref(), snap.as_ref(), &mut rep)?;
+        Ok(rep)
+    }
+    /// Raw scan of every blob and classification of every parity group. What is
+    /// known of the groups is in a scratch table, not in memory.
+    fn verify_frames(&self, i: &Info, live: Option<&crate::kvtab::Table>, snap: Option<&UnifiedSnapshot>, rep: &mut VerifyReport) -> io::Result<()> {
+        use crate::par::At;
         let g = gen_dir(&self.dir, i.generation);
-        let keys = i.header.encrypted().then(|| crate::crypto::derive_keys(&self.key, &i.archive_id));
-        let mut readers = vec![];
-        for b in 0..i.header.blob_count {
-            let p = g.join(format!("frames/blob-{b:02X}.stash"));
-            match File::open(&p).map_err(|e| e.to_string()).and_then(|f| BlobReader::open(f, i.header.max_frame_size()).map_err(|e| format!("{e:?}"))) {
-                Ok(r) => readers.push((b, r)),
-                Err(e) => rep.blobs.push(BlobReport { ordinal: b, frames: 0, candidates: 0, damaged: vec![], unscanned_from: None, error: Some(e) }),
+        let h = &i.header;
+        let max = h.max_frame_size();
+        let keys = h.encrypted().then(|| crate::crypto::derive_keys(&self.key, &i.archive_id));
+        let mut files = vec![];
+        for b in 0..h.blob_count {
+            let r = File::open(g.join(format!("frames/blob-{b:02X}.stash"))).map_err(|e| e.to_string()).and_then(|f| match BlobReader::open(At::new(&f), max) {
+                Ok(r) if r.header == *h => Ok(f),
+                Ok(_) => Err("another archive header".into()),
+                Err(e) => Err(format!("{e:?}")),
+            });
+            match r {
+                Ok(f) => files.push((b, f)),
+                Err(e) => rep.blobs.push(BlobReport { ordinal: b, error: Some(e), ..Default::default() }),
             }
         }
-        if !readers.is_empty() {
-            let budget = self.limits.budget.max(i.header.max_frame_size() as usize * 4);
-            match crate::profile_recovery::discover_profile(&mut readers, keys.as_ref(), self.limits.max_records, u64::MAX / 4, budget) {
-                Ok(d) => {
-                    let mut hash_at = std::collections::HashMap::new();
-                    for (b, scan) in &d.scans {
-                        for f in &scan.frames {
-                            hash_at.insert((*b, f.record.physical_offset), f.record.frame_hash);
-                        }
-                    }
-                    for (b, scan) in d.scans {
-                        rep.blobs.push(BlobReport { ordinal: b, frames: scan.frames.len(), candidates: scan.frames.iter().filter(|f| f.resync_candidate).count(), damaged: scan.damaged, unscanned_from: scan.unscanned_from, error: None });
-                    }
-                    // members whose payload is damaged but whose tail still names the group
-                    let mut tails = std::collections::BTreeMap::<u32, Vec<(crate::wire::MasterTrailer, u8)>>::new();
-                    if i.header.parity_scheme != 0 {
-                        for b in &rep.blobs {
-                            if b.damaged.is_empty() { continue; }
-                            let f = File::open(g.join(format!("frames/blob-{:02X}.stash", b.ordinal)))?;
-                            let size = f.metadata()?.len();
-                            for &(mut at, end) in &b.damaged {
-                                while at < end {
-                                    let Some(t) = crate::parity_read::tail_at(&f, &i.header, at, size)? else { break };
-                                    at += u64::from(t.frame_quanta) * crate::wire::QUANTUM;
-                                    if t.group_id != 0 { tails.entry(t.group_id).or_default().push((t, b.ordinal)); }
-                                }
-                            }
-                        }
-                    }
-                    let mut groups = d.groups;
-                    for (id, ts) in &tails {
-                        let t = &ts[0].0;
-                        groups.entry(*id).or_insert_with(|| crate::recovery::DiscoveredGroup {
-                            id: *id, quanta: t.frame_quanta, k: t.group_k as usize, m: t.group_m as usize,
-                            members: vec![None; t.group_k as usize + t.group_m as usize], conflict: false,
-                        });
-                    }
-                    for grp in groups.values() {
-                        rep.groups.total += 1;
-                        let missing = grp.members.iter().filter(|m| m.is_none()).count();
-                        // `known`: found intact or by its tail (Go `verifyGroup`)
-                        let mut known: Vec<bool> = grp.members.iter().map(Option::is_some).collect();
-                        let mut conflict = grp.conflict;
-                        let mut held_live = live.is_none() || missing == 0;
-                        for (t, b) in tails.get(&grp.id).into_iter().flatten() {
-                            let at = t.group_index as usize;
-                            if (t.frame_quanta, t.group_k as usize, t.group_m as usize) != (grp.quanta, grp.k, grp.m) || known[at] {
-                                conflict = true;
-                                break;
-                            }
-                            known[at] = true;
-                            if let (Some(l), true) = (&live, t.block_type != 1) {
-                                held_live = held_live || l.contains(&live_key(*b, &t.hash_payload))?;
-                            }
-                        }
-                        // SPEC_ADDON A7: an incomplete group no live extent refers to (never
-                        // committed, e.g. a crash between DATA and PARITY frames, SPEC §17.6, or
-                        // dead) protects nothing; it is counted, not reported as damage.
-                        // A live member lost whole leaves no trace among the survivors: the
-                        // group is also held when a live read above rebuilt a frame of it, or
-                        // when some live extent stayed unreadable and it lacks a data member.
-                        held_live = held_live
-                            || snap.as_ref().map_or(Ok(false), |s| s.repaired_group(grp.id))?
-                            || (!rep.failed.is_empty() && known[..grp.k].iter().any(|k| !k));
-                        if let (false, Some(l)) = (held_live, &live) {
-                            for m in grp.members.iter().flatten() {
-                                if let Some(h) = hash_at.get(&(m.blob, m.offset)) { held_live = held_live || l.contains(&live_key(m.blob, h))?; }
-                            }
-                        }
-                        if conflict {
-                            rep.groups.conflicting += 1;
-                        } else if missing > 0 && !held_live {
-                            rep.groups.unreferenced += 1;
-                        } else if missing == 0 {
-                            match crate::recovery::parity_matches(&i.header, grp, &mut readers, budget) {
-                                Ok(true) => rep.groups.healthy += 1,
-                                Ok(false) => rep.groups.inconsistent += 1,
-                                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("group {}: {e:?}", grp.id))),
-                            }
-                        } else if missing <= grp.m {
-                            rep.groups.degraded += 1;
-                        } else {
-                            rep.groups.unrecoverable += 1;
-                        }
+        let budget = self.limits.budget.max(max as usize * 6);
+        let threads = crate::par::threads(self.limits.budget, max as usize * 6);
+        let groups = Mutex::new(crate::kvtab::Table::new(profiles::scratch_cfg(self.limits.budget))?);
+        let scans = crate::par::map(&files, threads, || Ok(()), |_, (b, f)| {
+            let mut r = BlobReader::open(At::new(f), max).map_err(|e| broken(format!("{e:?}")))?;
+            let mut out = BlobReport { ordinal: *b, ..Default::default() };
+            let mut batch = vec![];
+            let mut fail = None;
+            let flush = |batch: &mut Vec<(MasterTrailer, u64, bool)>, state: u8| -> io::Result<()> {
+                let mut held = vec![];
+                for (t, ..) in batch.iter() {
+                    held.push(match live { Some(l) if t.block_type != 1 => l.contains(&live_key(*b, &t.hash_payload))?, _ => false });
+                }
+                let mut tab = groups.lock().unwrap_or_else(|e| e.into_inner());
+                for ((t, off, overlap), held) in batch.drain(..).zip(held) {
+                    SeenGroup::add(&mut tab, &t, *b, off, overlap, held, state)?;
+                }
+                Ok(())
+            };
+            let scan = r.scan_recovery_each(self.limits.max_records, u64::MAX / 4, |h, f| crate::profile_recovery::verify_member(h, keys.as_ref(), f, budget), |f, t, _| {
+                out.frames += 1;
+                out.candidates += usize::from(f.resync_candidate);
+                if t.group_id != 0 && fail.is_none() {
+                    batch.push((t.clone(), f.record.physical_offset, f.overlap_conflict));
+                    if batch.len() >= 1024 { fail = flush(&mut batch, SeenGroup::VALID).err(); }
+                }
+                Ok(())
+            });
+            if let Some(e) = fail { return Err(e); }
+            flush(&mut batch, SeenGroup::VALID)?;
+            let scan = match scan { Ok(s) => s, Err(e) => return Ok((out, Some(format!("{e:?}")))) };
+            // members whose payload is damaged but whose tail still names the group
+            if h.parity_scheme != 0 {
+                let size = f.metadata()?.len();
+                for &(mut at, end) in &scan.damaged {
+                    while at < end {
+                        let Some(t) = crate::parity_read::tail_at(f, h, at, size)? else { break };
+                        let next = at + u64::from(t.frame_quanta) * crate::wire::QUANTUM;
+                        if t.group_id != 0 { batch.push((t, at, false)); }
+                        if batch.len() >= 1024 { flush(&mut batch, SeenGroup::TAIL)?; }
+                        at = next;
                     }
                 }
-                Err(e) => rep.scan_error = Some(format!("{e:?}")),
+                flush(&mut batch, SeenGroup::TAIL)?;
             }
+            out.damaged = scan.damaged;
+            out.unscanned_from = scan.unscanned_from;
+            Ok((out, None))
+        })?;
+        // an incomplete scan cannot establish the absence of duplicate members
+        let incomplete = scans.iter().any(|(b, _)| b.unscanned_from.is_some());
+        for (b, e) in scans {
+            rep.blobs.push(b);
+            if e.is_some() { rep.scan_error = e; }
         }
         rep.blobs.sort_by_key(|b| b.ordinal);
-        Ok(rep)
+        if rep.scan_error.is_some() {
+            return Ok(());
+        }
+        let groups = groups.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut whole = vec![];
+        let check = |whole: &mut Vec<DiscoveredGroup>, rep: &mut VerifyReport| -> io::Result<()> {
+            let open = || files.iter().map(|(b, f)| Ok((*b, BlobReader::open(At::new(f), max).map_err(|e| broken(format!("{e:?}")))?))).collect::<io::Result<Vec<_>>>();
+            let r = crate::par::map(whole, threads, open, |readers: &mut Vec<(u8, BlobReader<At<'_>>)>, g| crate::recovery::parity_matches(h, g, readers, budget / threads).map_err(|e| broken(format!("group {}: {e:?}", g.id))))?;
+            whole.clear();
+            for ok in r { if ok { rep.groups.healthy += 1 } else { rep.groups.inconsistent += 1 } }
+            Ok(())
+        };
+        for x in groups.iter(&[])? {
+            let (key, v) = x?;
+            let s = SeenGroup(v);
+            let grp = s.group(u32::from_be_bytes(key[..4].try_into().unwrap()));
+            rep.groups.total += 1;
+            let missing = grp.members.iter().filter(|m| m.is_none()).count();
+            // SPEC_ADDON A7: an incomplete group no live extent refers to (never committed,
+            // e.g. a crash between DATA and PARITY frames, SPEC §17.6, or dead) protects
+            // nothing; it is counted, not reported as damage. A live member lost whole
+            // leaves no trace among the survivors: the group is also held when a live read
+            // above rebuilt a frame of it, or when some live extent stayed unreadable and
+            // it lacks a data member.
+            if grp.conflict || incomplete {
+                rep.groups.conflicting += 1;
+            } else if missing == 0 {
+                whole.push(grp);
+                if whole.len() >= 512 { check(&mut whole, rep)?; }
+            } else if live.is_some() && !s.held() && !snap.map_or(Ok(false), |s| s.repaired_group(grp.id))? && (rep.failed_count == 0 || s.all_data_known()) {
+                rep.groups.unreferenced += 1;
+            } else if missing <= grp.m {
+                rep.groups.degraded += 1;
+            } else {
+                rep.groups.unrecoverable += 1;
+            }
+        }
+        check(&mut whole, rep)
+    }
+}
+
+fn broken(m: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, m)
+}
+
+/// What `verify` found of a parity group: quanta(4) k m flags, then per member
+/// state, blob, offset(8). A member is VALID, or known only by its frame TAIL.
+struct SeenGroup(Vec<u8>);
+impl SeenGroup {
+    const HEAD: usize = 7;
+    const STEP: usize = 10;
+    const VALID: u8 = 1;
+    const TAIL: u8 = 2;
+    const CONFLICT: u8 = 1;
+    /// a member holds a live extent
+    const HELD: u8 = 2;
+    fn add(tab: &mut crate::kvtab::Table, t: &MasterTrailer, blob: u8, off: u64, overlap: bool, held: bool, state: u8) -> io::Result<()> {
+        let key = t.group_id.to_be_bytes();
+        let mut head = t.frame_quanta.to_be_bytes().to_vec();
+        head.extend_from_slice(&[t.group_k, t.group_m]);
+        let mut v = match tab.get(&key)? {
+            Some(v) => v,
+            None => {
+                let mut v = head.clone();
+                v.resize(Self::HEAD + Self::STEP * (usize::from(t.group_k) + usize::from(t.group_m)), 0);
+                v
+            }
+        };
+        let i = Self::HEAD + Self::STEP * usize::from(t.group_index);
+        if held { v[6] |= Self::HELD; }
+        if overlap || v[..6] != head[..] || v.get(i) != Some(&0) {
+            v[6] |= Self::CONFLICT;
+        } else {
+            v[i] = state;
+            v[i + 1] = blob;
+            v[i + 2..i + 10].copy_from_slice(&off.to_be_bytes());
+        }
+        tab.put(&key, &v)
+    }
+    fn held(&self) -> bool {
+        self.0[6] & Self::HELD != 0
+    }
+    fn members(&self) -> impl Iterator<Item = &[u8]> {
+        self.0[Self::HEAD..].chunks_exact(Self::STEP)
+    }
+    fn all_data_known(&self) -> bool {
+        self.members().take(usize::from(self.0[4])).all(|m| m[0] != 0)
+    }
+    /// The group with its valid members.
+    fn group(&self, id: u32) -> DiscoveredGroup {
+        DiscoveredGroup {
+            id,
+            quanta: u32::from_be_bytes(self.0[..4].try_into().unwrap()),
+            k: self.0[4].into(),
+            m: self.0[5].into(),
+            members: self.members().map(|m| (m[0] == Self::VALID).then(|| crate::recovery::MemberLocation { blob: m[1], offset: u64::from_be_bytes(m[2..].try_into().unwrap()), resync_candidate: false })).collect(),
+            conflict: self.0[6] & Self::CONFLICT != 0,
+        }
     }
 }
 
@@ -770,7 +858,9 @@ pub struct VerifyReport {
     /// live versions examined, the `failed` ones included
     pub versions: u64,
     pub bytes: u64,
+    /// paths that could not be read and why: the first `MAX_FAILED`, all in `failed_count`
     pub failed: Vec<(String, String)>,
+    pub failed_count: u64,
     pub blobs: Vec<BlobReport>,
     pub groups: GroupCounts,
     /// live extents read through parity (never written back, SPEC §7.3.1)
@@ -779,8 +869,13 @@ pub struct VerifyReport {
     pub scan_error: Option<String>,
 }
 impl VerifyReport {
+    pub const MAX_FAILED: usize = 1000;
+    fn fail(&mut self, path: String, why: String) {
+        self.failed_count += 1;
+        if self.failed.len() < Self::MAX_FAILED { self.failed.push((path, why)); }
+    }
     pub fn ok(&self) -> bool {
-        self.failed.is_empty()
+        self.failed_count == 0
             && self.open_error.is_none()
             && self.scan_error.is_none()
             && self.blobs.iter().all(|b| b.error.is_none() && b.damaged.is_empty() && b.unscanned_from.is_none())

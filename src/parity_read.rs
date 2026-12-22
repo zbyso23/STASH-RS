@@ -6,7 +6,8 @@
 //! and frame tail; only a damaged region is scanned completely (§11.2.1). A
 //! lost frame does not name its group, so the groups are tried in this order:
 //! those whose surviving tail names the payload hash, those of the neighbouring
-//! extents of the same version, then every group that lacks a DATA/PACKED member.
+//! extents of the same version, those around the place of the frame in its blob
+//! (from the index), then every group that lacks a DATA/PACKED member.
 //! What a tried group holds is remembered, so each group is searched once.
 //! A rebuilt frame is only a proposal: it was validated completely (hash, AEAD,
 //! metadata), and the reader accepts it only for the payload hash, path,
@@ -15,7 +16,8 @@ use crate::{
     core::BlobReader,
     crypto::Keys,
     kvtab::Table,
-    recovery::{DiscoveredGroup, MemberLocation, StagedFrame},
+    profile_recovery::Rebuilt,
+    recovery::{DiscoveredGroup, MemberLocation},
     wire::*,
 };
 use std::{
@@ -36,6 +38,8 @@ pub(crate) struct Want<'a> {
     pub offset: u64,
     /// payload hashes of neighbouring extents of the same version
     pub near: Vec<[u8; 32]>,
+    /// where in its blob the index says the frame was, as a fraction of the blob
+    pub at: Option<f64>,
 }
 
 /// Outcome counters of a snapshot (extents, not frames).
@@ -115,7 +119,7 @@ fn lacks_data(v: &[u8]) -> bool {
 
 /// Frames sharing one payload hash that are looked at before the general search.
 const MAX_TWINS: usize = 1024;
-/// Rebuilt groups whose frames are kept (unlinked scratch files) for the next read.
+/// Rebuilt groups whose frames are kept (in memory or in unlinked scratch files) for the next read.
 const KEPT_GROUPS: usize = 4;
 
 pub(crate) struct ParityReader {
@@ -125,14 +129,17 @@ pub(crate) struct ParityReader {
     tab: Table,
     /// the next group of the general search
     next: Option<u32>,
-    kept: VecDeque<(u32, Vec<StagedFrame>)>,
+    /// the highest group id found, and how many guesses may still fail
+    last_group: u32,
+    guesses: u32,
+    kept: VecDeque<(u32, Vec<Rebuilt>)>,
 }
 
 impl ParityReader {
     /// Walk every available blob and record the group members found.
     pub(crate) fn open(h: &Header, keys: &Keys, blobs: impl Iterator<Item = (u8, File)>, budget: usize) -> io::Result<Self> {
         let budget = budget.max(usize::try_from(h.max_frame_size()).map_err(|_| invalid(Error::Overflow))?.saturating_mul(6));
-        let mut r = Self { h: h.clone(), budget, readers: vec![], tab: Table::new(crate::profiles::scratch_cfg(budget))?, next: Some(0), kept: VecDeque::new() };
+        let mut r = Self { h: h.clone(), budget, readers: vec![], tab: Table::new(crate::profiles::scratch_cfg(budget))?, next: Some(0), last_group: 0, guesses: 8, kept: VecDeque::new() };
         for (b, f) in blobs {
             r.walk(b, &f, keys)?;
             r.readers.push((b, BlobReader::open(f, h.max_frame_size()).map_err(invalid)?));
@@ -151,6 +158,7 @@ impl ParityReader {
         if t.group_id == 0 {
             return Ok(());
         }
+        self.last_group = self.last_group.max(t.group_id);
         let key = gkey(b'G', t.group_id);
         let mut v = self.tab.get(&key)?.unwrap_or_else(|| new_group(t));
         let same = |v: &[u8]| u32::from_le_bytes(v[..4].try_into().unwrap()) == t.frame_quanta && v[4] == t.group_k && v[5] == t.group_m;
@@ -212,7 +220,35 @@ impl ParityReader {
                 }
             }
         }
-        // 3. every group that lacks a DATA/PACKED member
+        // 3. groups are written in the order of their ids, so the place of the frame in
+        // its blob tells about where its group is
+        if let (Some(at), true) = (want.at, self.guesses > 0) {
+            let mid = (at.clamp(0.0, 1.0) * f64::from(self.last_group)) as u32;
+            let mut seen = 0..=0;
+            for reach in [32u32, 256, 2048] {
+                let range = mid.saturating_sub(reach)..=mid.saturating_add(reach);
+                let mut lacking = vec![];
+                for x in self.tab.iter(&gkey(b'G', *range.start()))? {
+                    let (k, v) = x?;
+                    if k[0] != b'G' { break; }
+                    let g = u32::from_be_bytes(k[1..5].try_into().unwrap());
+                    if g > *range.end() { break; }
+                    if !(reach > 32 && seen.contains(&g)) && lacks_data(&v) { lacking.push(g); }
+                }
+                lacking.sort_by_key(|g| g.abs_diff(mid));
+                for g in lacking {
+                    self.search(keys, g, false)?;
+                    if let Some(f) = self.known(keys, &id)? {
+                        // a poor guess is as costly as a wrong one
+                        self.guesses -= u32::from(reach > 32);
+                        return Ok(Some(f));
+                    }
+                }
+                seen = range;
+            }
+            self.guesses -= 1;
+        }
+        // 4. every group that lacks a DATA/PACKED member
         while let Some(from) = self.next {
             let mut found = None;
             for x in self.tab.iter(&gkey(b'G', from))? {
@@ -248,13 +284,13 @@ impl ParityReader {
             let Some(frames) = self.rebuild(keys, gid, false)? else { return Ok(None) };
             self.keep(gid, frames);
         }
-        let Some(s) = self.kept.iter_mut().find(|k| k.0 == gid).and_then(|k| k.1.iter_mut().find(|s| s.index == index)) else { return Ok(None) };
-        let raw = read_staged(s)?;
+        let Some(s) = self.kept.iter_mut().find(|k| k.0 == gid).and_then(|k| k.1.iter_mut().find(|s| s.index() == index)) else { return Ok(None) };
+        let raw = s.read()?;
         self.tab.put(&gkey(b'R', gid), &[])?;
         Ok(Some(raw))
     }
 
-    fn keep(&mut self, gid: u32, frames: Vec<StagedFrame>) {
+    fn keep(&mut self, gid: u32, frames: Vec<Rebuilt>) {
         if self.kept.len() >= KEPT_GROUPS { self.kept.pop_front(); }
         self.kept.push_back((gid, frames));
     }
@@ -271,10 +307,10 @@ impl ParityReader {
         };
         let mut frames = frames;
         for s in &mut frames {
-            let raw = read_staged(s)?;
+            let raw = s.read()?;
             let p = crate::rescue::parse(&self.h, Some(keys), &raw, self.budget).map_err(invalid)?;
             let mut v = gid.to_be_bytes().to_vec();
-            v.push(s.index as u8);
+            v.push(s.index() as u8);
             for (path, ver, off, _) in &p.entries {
                 // a PACKED entry holds a whole object; its offset is the place in the frame (§8)
                 let off = if p.t.block_type == 2 { 0 } else { *off };
@@ -288,7 +324,7 @@ impl ParityReader {
 
     /// The lost DATA/PACKED members of a group; `None` when nothing is missing
     /// or the survivors do not suffice.
-    fn rebuild(&mut self, keys: &Keys, gid: u32, deep: bool) -> io::Result<Option<Vec<StagedFrame>>> {
+    fn rebuild(&mut self, keys: &Keys, gid: u32, deep: bool) -> io::Result<Option<Vec<Rebuilt>>> {
         let key = gkey(b'G', gid);
         let Some(mut v) = self.tab.get(&key)? else { return Ok(None) };
         if v[6] & CONFLICT != 0 {
@@ -327,7 +363,7 @@ impl ParityReader {
         Ok(self.staged(keys, gid, &v))
     }
 
-    fn staged(&mut self, keys: &Keys, gid: u32, v: &[u8]) -> Option<Vec<StagedFrame>> {
+    fn staged(&mut self, keys: &Keys, gid: u32, v: &[u8]) -> Option<Vec<Rebuilt>> {
         let (k, m) = (v[4] as usize, v[5] as usize);
         let members: Vec<_> = (0..k + m)
             .map(|i| {
@@ -339,16 +375,8 @@ impl ParityReader {
             return None;
         }
         let g = DiscoveredGroup { id: gid, quanta: u32::from_le_bytes(v[..4].try_into().unwrap()), k, m, members, conflict: false };
-        let stripe = (self.budget / (k + 2)).clamp(4096, 1 << 20);
-        crate::profile_recovery::recover_profile_discovered_staged(&self.h, Some(keys), &g, &mut self.readers, &std::env::temp_dir(), stripe, self.budget).ok()
+        crate::profile_recovery::rebuild_group(&self.h, Some(keys), &g, &mut self.readers, &std::env::temp_dir(), self.budget).ok()
     }
-}
-
-fn read_staged(s: &mut StagedFrame) -> io::Result<Vec<u8>> {
-    let mut raw = vec![];
-    s.frame.seek(SeekFrom::Start(0))?;
-    s.frame.read_to_end(&mut raw)?;
-    Ok(raw)
 }
 
 /// Every frame of a blob whose Prefix and tail are intact: its trailer, its offset

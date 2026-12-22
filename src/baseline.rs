@@ -93,7 +93,14 @@ impl<'a> Parser<'a> {
                         _ => return Err(Error::Invalid),
                     }
                 }
-                _ => out.push(b),
+                _ => {
+                    // the plain run up to the next quote, escape or control character
+                    let from = self.i - 1;
+                    while self.b.get(self.i).is_some_and(|b| !matches!(b, b'"' | b'\\' | 0..=31)) {
+                        self.i += 1;
+                    }
+                    out.extend_from_slice(&self.b[from..self.i]);
+                }
             }
         }
     }
@@ -201,16 +208,17 @@ fn parse_loc(v: J) -> Result<Vec<Loc>> {
         let [blob, hash, off, len]: [J; 4] = a.try_into().map_err(|_| Error::Invalid)?;
         let J::N(blob)=blob else{return Err(Error::Invalid);};
         let hash = string(hash)?;
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if hash.len() != 64 {
             return Err(Error::Invalid);
         }
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            _ => Err(Error::Invalid),
+        };
         let mut bytes = [0; 32];
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).map_err(|_| Error::Invalid)?;
+        for (b, h) in bytes.iter_mut().zip(hash.as_bytes().chunks_exact(2)) {
+            *b = nibble(h[0])? << 4 | nibble(h[1])?;
         }
         out.push(Loc {
             blob: u8::try_from(blob).map_err(|_|Error::Invalid)?,
@@ -870,7 +878,7 @@ fn stage_with_release(dir:&Path,budget:u64,max_records:usize,release:&mut dyn Fn
     let indices=scan_blobs(&mut check,max_records).map_err(s::err)?;
     let replay=replay_graph(&g,max_records,false,|path,v|{for l in &v.loc{let i=l.blob as usize;resolve_extent(check.get_mut(i).ok_or(Error::Invalid)?,indices.get(i).ok_or(Error::Invalid)?,path,v,l)?;}Ok(())}).map_err(s::err)?;
     if replay.live!=state.live{return Err(s::bad())}
-    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:plan.frames.len(),copied_bytes:bytes,rebuilt_frames:0,recomputed_parity:0,rewritten_frames:0,repacked_objects:0})
+    Ok(s::StagedGeneration{generation_id:dest.generation_id,source_generation:h.generation_id,copied_frames:plan.frames.len(),copied_bytes:bytes,rebuilt_frames:0,recomputed_parity:0,rewritten_frames:0,repacked_objects:0,versions:state.live.len() as u64})
 }
 
 /// Offline STANDARD compaction. Holds writer gate from Mark through durable Switch.
