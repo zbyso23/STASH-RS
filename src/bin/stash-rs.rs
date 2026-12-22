@@ -778,7 +778,7 @@ fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
         let state = if let Some(e) = &b.error {
             format!("unavailable: {e}")
         } else if !b.damaged.is_empty() || b.unscanned_from.is_some() {
-            format!("DAMAGED: {} regions, {} unscanned", b.damaged.len(), usize::from(b.unscanned_from.is_some()))
+            format!("DAMAGED: {} regions, {} unscanned, {} resync candidates", b.damaged.len(), usize::from(b.unscanned_from.is_some()), b.candidates)
         } else {
             "ok".into()
         };
@@ -789,7 +789,7 @@ fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
     }
     let g = &rep.groups;
     if g.total > 0 {
-        write!(w, "groups    {}: {} healthy, {} degraded, {} unrecoverable, {} conflicting", g.total, g.healthy, g.degraded, g.unrecoverable, g.conflicting)?;
+        write!(w, "groups    {}: {} healthy, {} degraded, {} unrecoverable, {} conflicting, {} inconsistent", g.total, g.healthy, g.degraded, g.unrecoverable, g.conflicting, g.inconsistent)?;
         if g.unreferenced > 0 {
             write!(w, "; {} incomplete but not referenced (never committed or dead; compaction drops them)", g.unreferenced)?;
         }
@@ -811,7 +811,7 @@ fn cmd_verify(f: &Flags, a: &[String]) -> Result<(), Failure> {
         }
     }
     if !rep.ok() {
-        writeln!(w, "result    PROBLEMS FOUND")?;
+        writeln!(w, "result    PROBLEMS FOUND (stash compact repairs what parity can rebuild)")?;
         return Err(Failure::Problems);
     }
     writeln!(w, "result    OK")?;

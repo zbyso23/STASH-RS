@@ -141,34 +141,8 @@ impl ParityReader {
     }
 
     fn walk(&mut self, b: u8, f: &File, keys: &Keys) -> io::Result<()> {
-        let size = f.metadata()?.len();
-        let mut off = 64u64;
-        while off < size {
-            let Some(t) = tail_at(f, &self.h, off, size)? else { break };
-            self.record(&t, b, off, false)?;
-            off += u64::from(t.frame_quanta) * QUANTUM;
-        }
-        if off >= size {
-            return Ok(());
-        }
-        // damage: resynchronize from here with complete validation
-        let shift = off - 64;
-        let mut r = BlobReader::open(Shifted { f: f.try_clone()?, shift, pos: 0 }, self.h.max_frame_size()).map_err(invalid)?;
-        let budget = self.budget;
-        let mut err = None;
-        r.scan_recovery_each(
-            usize::MAX,
-            u64::MAX / 4,
-            |h, f| crate::profile_recovery::verify_member(h, Some(keys), f, budget),
-            |f, t, _| {
-                if err.is_none() {
-                    err = self.record(t, b, f.record.physical_offset + shift, f.resync_candidate || f.overlap_conflict).err();
-                }
-                Ok(())
-            },
-        )
-        .map_err(invalid)?;
-        err.map_or(Ok(()), Err)
+        let (h, budget) = (self.h.clone(), self.budget);
+        walk_frames(f, &h, keys, budget, |t, off, candidate| self.record(t, b, off, candidate))
     }
 
     /// A candidate (it may be a frame embedded in a payload, §11.2.1) never
@@ -377,9 +351,41 @@ fn read_staged(s: &mut StagedFrame) -> io::Result<Vec<u8>> {
     Ok(raw)
 }
 
+/// Every frame of a blob whose Prefix and tail are intact: its trailer, its offset
+/// and whether it is only a resynchronization candidate. Payloads are read only
+/// behind a damaged Prefix or tail, where resynchronization validates completely.
+pub(crate) fn walk_frames(f: &File, h: &Header, keys: &Keys, budget: usize, mut each: impl FnMut(&MasterTrailer, u64, bool) -> io::Result<()>) -> io::Result<()> {
+    let size = f.metadata()?.len();
+    let mut off = 64u64;
+    while off < size {
+        let Some(t) = tail_at(f, h, off, size)? else { break };
+        each(&t, off, false)?;
+        off += u64::from(t.frame_quanta) * QUANTUM;
+    }
+    if off >= size {
+        return Ok(());
+    }
+    let shift = off - 64;
+    let mut r = BlobReader::open(Shifted { f: f.try_clone()?, shift, pos: 0 }, h.max_frame_size()).map_err(invalid)?;
+    let mut err = None;
+    r.scan_recovery_each(
+        usize::MAX,
+        u64::MAX / 4,
+        |h, f| crate::profile_recovery::verify_member(h, Some(keys), f, budget),
+        |f, t, _| {
+            if err.is_none() {
+                err = each(t, f.record.physical_offset + shift, f.resync_candidate || f.overlap_conflict).err();
+            }
+            Ok(())
+        },
+    )
+    .map_err(invalid)?;
+    err.map_or(Ok(()), Err)
+}
+
 /// The trailer of the frame at `off` when its Prefix, outer Pre-Trailer CRC and
 /// Master Trailer are intact; the payload is not read.
-fn tail_at(mut f: &File, h: &Header, off: u64, size: u64) -> io::Result<Option<MasterTrailer>> {
+pub(crate) fn tail_at(mut f: &File, h: &Header, off: u64, size: u64) -> io::Result<Option<MasterTrailer>> {
     if size - off < QUANTUM {
         return Ok(None);
     }

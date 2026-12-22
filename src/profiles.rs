@@ -664,7 +664,11 @@ pub(crate) fn load_index(g:&Path,h:&Header,keys:&crate::crypto::Keys,b:u8,max_re
     let reader=crate::core::BlobReader::open(File::open(&path)?,h.max_frame_size()).map_err(err!())?;
     let mut readers=[(b,reader)];
     let d=crate::recovery::discover_with(&mut readers,max_records,blob_len.saturating_mul(2),|h,f|crate::profile_recovery::verify_member(h,Some(keys),f,frame_budget)).map_err(err!())?;
-    let mut index:Vec<IndexRecord>=d.scans.into_iter().flat_map(|(_,s)|s.frames).filter(|f|!f.overlap_conflict).map(|f|f.record).collect();
+    let index:Vec<IndexRecord>=d.scans.into_iter().flat_map(|(_,s)|s.frames).filter(|f|!f.overlap_conflict).map(|f|f.record).collect();
+    index_of(h,b,index)
+}
+/// An index held in memory, or in a scratch file when it is large.
+fn index_of(h:&Header,b:u8,mut index:Vec<IndexRecord>)->io::Result<BlobIndex>{
     index.sort_by_key(|r|(r.frame_hash,r.physical_offset));
     if index.len()<=65536{return Ok(BlobIndex{h:h.clone(),file:None,extra:index,scratch:None});}
     // large: a sorted index file in scratch space (never written into the archive)
@@ -675,6 +679,15 @@ pub(crate) fn load_index(g:&Path,h:&Header,keys:&crate::crypto::Keys,b:u8,max_re
     let f=o.open(&sp)?;
     {let mut w=std::io::BufWriter::new(&f);w.write_all(&IndexHeader{generation_id:h.generation_id,archive_id:h.archive_id,blob_ordinal:b,hash_id:h.hash_id,record_count:index.len() as u64}.encode().map_err(err!())?)?;for r in &index{w.write_all(&r.encode().map_err(err!())?)?;}w.flush()?;}
     Ok(BlobIndex{h:h.clone(),file:Some((f,index.len() as u64)),extra:vec![],scratch:Some(sp)})
+}
+/// The records a blob really holds, found by its Prefixes and frame tails: a
+/// lookup that fails in the index must not report the frame as missing before
+/// the blob was scanned (SPEC §10.5.1).
+fn scan_index(f:&File,h:&Header,keys:&crate::crypto::Keys,b:u8,budget:usize)->io::Result<BlobIndex>{
+    let budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
+    let mut v=Vec::new();
+    crate::parity_read::walk_frames(f,h,keys,budget,|t,off,_|{v.push(IndexRecord{frame_hash:t.hash_payload,physical_offset:off,frame_quanta:t.frame_quanta,block_type:t.block_type,frame_ordinal:t.frame_ordinal});Ok(())})?;
+    index_of(h,b,v)
 }
 /// Conservative per-group working-buffer bound; not a process-wide RSS bound.
 /// Creation (this writer only creates FIXED parity archives with blob-loss-tolerant
@@ -785,6 +798,8 @@ pub struct ProfileSnapshot {
     tolerant: bool,
     parity: Option<crate::parity_read::ParityReader>,
     repairs: crate::parity_read::RepairStats,
+    /// blobs whose index was compared with a scan after a failed lookup
+    scanned: BTreeSet<u8>,
 }
 impl ProfileSnapshot {
     pub fn open(
@@ -805,7 +820,7 @@ impl ProfileSnapshot {
         let at=crate::hardened::resolve(dir,provider)?;
         if max_records==0||at.root.archive_id!=*id||!at.root_current{return Err(bad())}
         let mut snap=Self::open_prefix(dir,&at,profile,dek,budget,max_records)?;
-        for o in snap.list(){snap.read_range(&o.path,0,o.length,io::sink())?;}
+        for o in snap.list(){snap.read_verified(&o.path,0,o.length,io::sink())?;}
         Ok(snap)
     }
     /// The state the anchor names. The caller holds the snapshot gate since `resolve`.
@@ -874,7 +889,7 @@ impl ProfileSnapshot {
             let _=metadata_used;
             indices.push(Some(index));
         }
-        Ok(Self{_lease:lease,objects,blobs,h,keys,indices,budget,tolerant,parity:None,repairs:Default::default()})
+        Ok(Self{_lease:lease,objects,blobs,h,keys,indices,budget,tolerant,parity:None,repairs:Default::default(),scanned:BTreeSet::new()})
     }
     /// Number of extents (`loc` entries) of the live version.
     pub fn extents(&self, path: &str) -> Option<usize> {
@@ -931,6 +946,15 @@ impl ProfileSnapshot {
         length: u64,
         out: impl Write,
     ) -> io::Result<()> {
+        // An empty object has no bytes to lose: the manifest states its length, so
+        // it stays readable without its frame. `read_verified` reports the loss.
+        if self.tolerant && offset == 0 && length == 0 && self.stat(path).is_some_and(|o| o.length == 0) {
+            return Ok(());
+        }
+        self.read_verified(path, offset, length, out)
+    }
+    /// `read_range` that also requires the frame of an empty object.
+    pub(crate) fn read_verified(&mut self, path: &str, offset: u64, length: u64, out: impl Write) -> io::Result<()> {
         self.read_range_observed(path,offset,length,out,|_,_|{})
     }
     fn read_range_observed(&mut self,path:&str,offset:u64,length:u64,mut out:impl Write,mut observe:impl FnMut(u8,u64))->io::Result<()> {
@@ -972,7 +996,23 @@ impl ProfileSnapshot {
         Ok(())
     }
     /// The extent `l` from its own frame, fully verified, with the frame offset.
+    /// A failed lookup is repeated once per blob with what a scan finds (§10.5.1).
     fn fetch(&mut self, path: &str, ver: u64, l: &Location, single: bool) -> io::Result<(u64, crate::crypto::SecretBytes)> {
+        let first = self.lookup(path, ver, l, single);
+        let b = l.0;
+        let Some(Some(f)) = self.blobs.get(b as usize) else { return first };
+        if first.is_ok() || !self.tolerant || !self.scanned.insert(b) {
+            return first;
+        }
+        let found = scan_index(f, &self.h, &self.keys, b, self.budget)?;
+        let same = |i: &BlobIndex| -> io::Result<Vec<u64>> { Ok(i.candidates(&l.1)?.iter().map(|r| r.physical_offset).collect()) };
+        if self.indices[b as usize].as_ref().map(same).transpose()?.as_ref() == Some(&same(&found)?) {
+            return first;
+        }
+        self.indices[b as usize] = Some(found);
+        self.lookup(path, ver, l, single)
+    }
+    fn lookup(&mut self, path: &str, ver: u64, l: &Location, single: bool) -> io::Result<(u64, crate::crypto::SecretBytes)> {
         let &(b, hash, _, _) = l;
         let index = self.indices.get(b as usize).and_then(Option::as_ref).ok_or_else(bad)?;
         let cands = index.candidates(&hash)?;
@@ -1118,6 +1158,27 @@ fn extend_allocator(path:&Path,a:&mut AllocState,count:u64)->io::Result<u64>{
     }
     Ok(start)
 }
+/// Whether one of the PARITY frames (blob, end offset) was created in this
+/// generation (SPEC §2.1.3.1). Its own ordinal does not tell: a compaction copies
+/// a group whole and keeps the ordinals. The group's DATA/PACKED members do: the
+/// nonce of a copied one names an older generation.
+fn native_parity(g:&Path,h:&Header,frames:&[(u8,u64)],blobs:&[BlobMutation])->io::Result<bool>{
+    let open=|b:usize|File::open(g.join(format!("frames/blob-{b:02X}.stash")));
+    let group=|f:&mut File,end:u64|->io::Result<Option<u32>>{let mut t=[0u8;96];f.seek(SeekFrom::Start(end-96))?;match f.read_exact(&mut t){Ok(())=>Ok(MasterTrailer::decode(&t).ok().map(|t|t.group_id)),Err(e) if e.kind()==io::ErrorKind::UnexpectedEof=>Ok(None),Err(e)=>Err(e)}};
+    let mut ids=BTreeSet::new();
+    for &(b,end) in frames{if let Some(id)=group(&mut open(b as usize)?,end)?{ids.insert(id);}}
+    let mut native=false;
+    for (b,st) in blobs.iter().enumerate(){
+        let mut f=open(b)?;
+        st.base.for_each_sorted(|r|{
+            if native||r.block_type==1{return Ok(())}
+            if !group(&mut f,r.physical_offset+u64::from(r.frame_quanta)*QUANTUM)?.is_some_and(|id|ids.contains(&id)){return Ok(())}
+            let mut n=[0u8;4];f.seek(SeekFrom::Start(r.physical_offset+16))?;f.read_exact(&mut n)?;
+            native=u64::from(u32::from_le_bytes(n))==h.generation_id;Ok(())
+        })?;
+    }
+    Ok(native)
+}
 struct BlobMutation {
     /// the index found at the cold start (on disk) and the records of frames
     /// written since (in memory, merged into the index file at publication)
@@ -1169,7 +1230,7 @@ impl Mutation {
     if ga.reserved_through<=h.generation_id || va.reserved_through==0 || ma.reserved_through==0 || replay.max_ver.is_some_and(|v|v>=va.reserved_through) || replay.last_seq>=ma.reserved_through{return Err(bad())}
     let groups=if h.parity_scheme!=0{check_parity_geometry(&h,budget)?;let p=g.join("alloc/groups.alloc");let a=allocator(&p,&h,4,0)?;if a.reserved_through==0||a.reserved_through>(1u64<<32){return Err(bad());}Some((p,a))}else{None};
     let mut group_members=crate::kvtab::Table::new(scratch_cfg(budget))?;
-    let mut blobs=Vec::new();let mut tails=Vec::new();
+    let mut blobs=Vec::new();let mut tails=Vec::new();let mut beyond=Vec::new();
     let checkpoints=crate::sweep::read_checkpoints(&g,&h);
     for b in 0..h.blob_count {
         let bp=g.join(format!("alloc/blob-{b:02X}.alloc"));let ba=allocator(&bp,&h,3,b)?;
@@ -1188,9 +1249,10 @@ impl Mutation {
         let enc=h.encrypted();let gen=h.generation_id<<8|u64::from(b);
         index.for_each_sorted(|r|{
             let key=r.frame_ordinal.to_be_bytes();
-            // PARITY frames carry no nonce (their shards are over sealed members):
-            // a copied one cannot be told from a native one, and reuse is harmless
-            if enc&&r.block_type==1{return by_off.put(&r.physical_offset.to_be_bytes(),&r.encode().map_err(err!())?);}
+            // PARITY frames carry no nonce (their shards are over sealed members), so
+            // a duplicate is harmless; one beyond the reservation is judged by the
+            // members of its group below
+            if enc&&r.block_type==1{if r.frame_ordinal>=ba.reserved_through{beyond.push((b,r.physical_offset+u64::from(r.frame_quanta)*QUANTUM));}return by_off.put(&r.physical_offset.to_be_bytes(),&r.encode().map_err(err!())?);}
             let native=|o:&mut dyn FnMut(u64)->io::Result<u64>,off:u64|->io::Result<bool>{Ok(!enc||o(off)?==gen)};
             if r.frame_ordinal>=ba.reserved_through&&native(&mut origin,r.physical_offset)?{return Err(bad())}
             if let Some(prev)=ords.get(&key)?{
@@ -1242,10 +1304,20 @@ impl Mutation {
             }
             physical=physical.checked_add(size).ok_or_else(bad)?;
         }
+        // An intact frame at E that the index does not name as it is: the index is
+        // defective, not the blob. Start again without it (SPEC §10.5.1).
+        if physical<end&&index.file.is_some()&&index.scratch.is_none(){if let Some(t)=crate::parity_read::tail_at(&f,&h,physical,end)?{
+            let named=by_off.get(&physical.to_be_bytes())?.and_then(|v|IndexRecord::decode(&v,&h).ok());
+            if named.is_none_or(|r|r.frame_hash!=t.hash_payload||r.frame_ordinal!=t.frame_ordinal||r.frame_quanta!=t.frame_quanta||r.block_type!=t.block_type){
+                fs::remove_file(g.join(format!("index/blob-{b:02X}.idx")))?;drop(index);drop(lock);
+                return Self::open_bound(dir,profile,dek,budget,max,binding);
+            }
+        }}
         // [E, EOF): decided after every blob is known (SPEC §10.4.2)
         if physical!=end{tails.push((b,physical,end));}
         blobs.push(BlobMutation{base:index,index:Vec::new(),alloc:ba,alloc_path:bp,physical,last:last_valid});
     }
+    if !beyond.is_empty()&&native_parity(&g,&h,&beyond,&blobs)?{return Err(bad())}
     let sealed=if tails.is_empty(){BTreeSet::new()}else{settle_blob_tails(&g,&h,&keys,&replay.objects,&blobs,&group_members,&tails,budget,max)?};
     for (b,e,_) in &tails{
         if sealed.contains(b){continue;}
@@ -1475,7 +1547,7 @@ impl ProfileWriter{
         let before=open(Some(h.anchored_length()))?;let mut now=open(None)?;
         let mut new=Vec::new();
         now.walk("",|o|{if before.stat(&o.path).is_none_or(|b|b.file_ver!=o.file_ver){new.push(o);}Ok(true)})?;
-        for o in new{now.read_range(&o.path,0,o.length,io::sink()).map_err(|e|crate::hardened::rollback(format!("unanchored records do not validate: {}: {e}; open without adopting them to discard them",o.path)))?;}
+        for o in new{now.read_verified(&o.path,0,o.length,io::sink()).map_err(|e|crate::hardened::rollback(format!("unanchored records do not validate: {}: {e}; open without adopting them to discard them",o.path)))?;}
         Ok(())
     }
     /// Refuse to go on after a failed write or anchor advance.
@@ -2680,7 +2752,7 @@ fn merge_profile_delta(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_r
         let mut a=src.objects.iter()?;let mut b=check.objects.iter()?;
         loop{match(a.next(),b.next()){(None,None)=>break,(Some(x),Some(y))=>{let (x,y)=(x?,y?);if x.0!=y.0||x.1!=y.1||x.2.iter().map(|l|(l.2,l.3)).ne(y.2.iter().map(|l|(l.2,l.3))){return Err(io::Error::new(io::ErrorKind::InvalidData,"delta merge: destination state differs from the source"));}}_=>return Err(io::Error::new(io::ErrorKind::InvalidData,"delta merge: destination state differs from the source"))}}
     }
-    for x in changed.iter(&[])?{let (pk,_)=x?;let path=String::from_utf8(pk).map_err(|_|bad())?;let len=check.stat(&path).ok_or_else(bad)?.length;let mut sink=std::io::sink();check.read_range(&path,0,len,&mut sink)?;}
+    for x in changed.iter(&[])?{let (pk,_)=x?;let path=String::from_utf8(pk).map_err(|_|bad())?;let len=check.stat(&path).ok_or_else(bad)?.length;let mut sink=std::io::sink();check.read_verified(&path,0,len,&mut sink)?;}
     staged.rewritten_frames+=rewritten;staged.repacked_objects+=repacked;
     Ok(delta)
 }
@@ -2715,7 +2787,32 @@ pub(crate) fn collect_profile_generation_bound(dir:&Path,profile:Profile,dek:&[u
     for r in recs.iter().filter(|r|r.committed&&r.from>=old_h.generation_id&&r.to<=h.generation_id){
         crate::health::details(dir,r,&h.archive_id,hk.as_ref(),|d|{if d.kind=="object"{let mut k=d.path.into_bytes();k.push(0);k.extend_from_slice(&d.file_ver.to_be_bytes());given_up.put(&k,&[])?;}Ok(())})?;
     }
+    let mut unproven=crate::kvtab::Table::new(scratch_cfg(budget))?;let mut n_unproven=0u64;
     for o in prior.objects.iter()?{let (path,ver,locs)=o?;
-        if current.applied_max.get(&path)?.is_none_or(|n|n<ver){let mut k=path.as_bytes().to_vec();k.push(0);k.extend_from_slice(&ver.to_be_bytes());if given_up.contains(&k)?{continue;}return Err(bad())}
-        if let Some(now)=current.objects.get(&path)?{if now.0==ver&&now.1.iter().map(|l|(l.2,l.3)).ne(locs.iter().map(|l|(l.2,l.3))){return Err(bad())}}}Ok(())
+        if current.applied_max.get(&path)?.is_none_or(|n|n<ver){let mut k=path.as_bytes().to_vec();k.push(0);k.extend_from_slice(&ver.to_be_bytes());if given_up.contains(&k)?{continue;}unproven.put(path.as_bytes(),&[])?;n_unproven+=1;continue;}
+        if let Some(now)=current.objects.get(&path)?{if now.0==ver&&now.1.iter().map(|l|(l.2,l.3)).ne(locs.iter().map(|l|(l.2,l.3))){return Err(bad())}}}
+    if n_unproven>0{never_arrived(&g,h,&keys,&unproven,budget)?;}
+    Ok(())
 })}
+/// Paths of an older generation that the current manifest does not name at all:
+/// deleted before a compaction that dropped the history, or lost with a truncated
+/// manifest. A compaction switches only after its destination was verified to hold
+/// the whole live state (SPEC §13.5), so a path that was live then has a frame in
+/// this generation. When every blob scans without damage and no frame names one of
+/// `paths`, they were deleted before; otherwise GC stays blocked (§13.8).
+fn never_arrived(g:&Path,h:&Header,keys:&crate::crypto::Keys,paths:&crate::kvtab::Table,budget:usize)->io::Result<()>{
+    let budget=budget.max(usize::try_from(h.max_frame_size()).map_err(|_|bad())?);
+    for b in 0..h.blob_count{
+        let mut r=crate::core::BlobReader::open(File::open(g.join(format!("frames/blob-{b:02X}.stash")))?,h.max_frame_size()).map_err(err!())?;
+        if r.header!=*h{return Err(bad())}
+        let mut fail=None;
+        let sum=r.scan_recovery_each(usize::MAX,0,|h,f|{
+            let t=crate::profile_recovery::verify_member(h,Some(keys),f,budget)?;
+            if t.block_type!=1&&fail.is_none(){for e in &crate::rescue::parse(h,Some(keys),f,budget)?.entries{match paths.contains(e.0.as_bytes()){Ok(false)=>{}Ok(true)=>fail=Some(bad()),Err(e)=>fail=Some(e)}}}
+            Ok(t)
+        },|_,_,_|Ok(())).map_err(err!())?;
+        if let Some(e)=fail{return Err(e)}
+        if !sum.damaged.is_empty()||sum.unscanned_from.is_some(){return Err(bad())}
+    }
+    Ok(())
+}

@@ -551,11 +551,11 @@ impl Archive {
                 live = s.live_locations(self.limits.budget)?;
                 for o in s.list() {
                     let mut sink = Counter(0);
-                    match s.read_range(&o.path, 0, o.length, &mut sink) {
-                        Ok(()) if sink.0 == o.length => {
-                            rep.versions += 1;
-                            rep.bytes += sink.0;
-                        }
+                    let r = s.read_verified(&o.path, o.length, &mut sink);
+                    rep.versions += 1;
+                    rep.bytes += sink.0;
+                    match r {
+                        Ok(()) if sink.0 == o.length => {}
                         Ok(()) => rep.failed.push((o.path, "short read".into())),
                         Err(e) => rep.failed.push((o.path, e.to_string())),
                     }
@@ -571,7 +571,7 @@ impl Archive {
             let p = g.join(format!("frames/blob-{b:02X}.stash"));
             match File::open(&p).map_err(|e| e.to_string()).and_then(|f| BlobReader::open(f, i.header.max_frame_size()).map_err(|e| format!("{e:?}"))) {
                 Ok(r) => readers.push((b, r)),
-                Err(e) => rep.blobs.push(BlobReport { ordinal: b, frames: 0, damaged: vec![], unscanned_from: None, error: Some(e) }),
+                Err(e) => rep.blobs.push(BlobReport { ordinal: b, frames: 0, candidates: 0, damaged: vec![], unscanned_from: None, error: Some(e) }),
             }
         }
         if !readers.is_empty() {
@@ -585,32 +585,74 @@ impl Archive {
                         }
                     }
                     for (b, scan) in d.scans {
-                        rep.blobs.push(BlobReport { ordinal: b, frames: scan.frames.len(), damaged: scan.damaged, unscanned_from: scan.unscanned_from, error: None });
+                        rep.blobs.push(BlobReport { ordinal: b, frames: scan.frames.len(), candidates: scan.frames.iter().filter(|f| f.resync_candidate).count(), damaged: scan.damaged, unscanned_from: scan.unscanned_from, error: None });
                     }
-                    for grp in d.groups.values() {
+                    // members whose payload is damaged but whose tail still names the group
+                    let mut tails = std::collections::BTreeMap::<u32, Vec<(crate::wire::MasterTrailer, u8)>>::new();
+                    if i.header.parity_scheme != 0 {
+                        for b in &rep.blobs {
+                            if b.damaged.is_empty() { continue; }
+                            let f = File::open(g.join(format!("frames/blob-{:02X}.stash", b.ordinal)))?;
+                            let size = f.metadata()?.len();
+                            for &(mut at, end) in &b.damaged {
+                                while at < end {
+                                    let Some(t) = crate::parity_read::tail_at(&f, &i.header, at, size)? else { break };
+                                    at += u64::from(t.frame_quanta) * crate::wire::QUANTUM;
+                                    if t.group_id != 0 { tails.entry(t.group_id).or_default().push((t, b.ordinal)); }
+                                }
+                            }
+                        }
+                    }
+                    let mut groups = d.groups;
+                    for (id, ts) in &tails {
+                        let t = &ts[0].0;
+                        groups.entry(*id).or_insert_with(|| crate::recovery::DiscoveredGroup {
+                            id: *id, quanta: t.frame_quanta, k: t.group_k as usize, m: t.group_m as usize,
+                            members: vec![None; t.group_k as usize + t.group_m as usize], conflict: false,
+                        });
+                    }
+                    for grp in groups.values() {
                         rep.groups.total += 1;
                         let missing = grp.members.iter().filter(|m| m.is_none()).count();
+                        // `known`: found intact or by its tail (Go `verifyGroup`)
+                        let mut known: Vec<bool> = grp.members.iter().map(Option::is_some).collect();
+                        let mut conflict = grp.conflict;
+                        let mut held_live = live.is_none() || missing == 0;
+                        for (t, b) in tails.get(&grp.id).into_iter().flatten() {
+                            let at = t.group_index as usize;
+                            if (t.frame_quanta, t.group_k as usize, t.group_m as usize) != (grp.quanta, grp.k, grp.m) || known[at] {
+                                conflict = true;
+                                break;
+                            }
+                            known[at] = true;
+                            if let (Some(l), true) = (&live, t.block_type != 1) {
+                                held_live = held_live || l.contains(&live_key(*b, &t.hash_payload))?;
+                            }
+                        }
                         // SPEC_ADDON A7: an incomplete group no live extent refers to (never
                         // committed, e.g. a crash between DATA and PARITY frames, SPEC §17.6, or
                         // dead) protects nothing; it is counted, not reported as damage.
                         // A live member lost whole leaves no trace among the survivors: the
                         // group is also held when a live read above rebuilt a frame of it, or
                         // when some live extent stayed unreadable and it lacks a data member.
-                        let held_live = match &live {
-                            None => true,
-                            Some(_) if missing == 0 => true,
-                            Some(_) if snap.as_ref().map_or(Ok(false), |s| s.repaired_group(grp.id))? => true,
-                            Some(_) if !rep.failed.is_empty() && grp.members[..grp.k].iter().any(Option::is_none) => true,
-                            Some(t) => grp.members.iter().flatten().try_fold(false, |acc, m| -> io::Result<bool> {
-                                Ok(acc || hash_at.get(&(m.blob, m.offset)).map_or(Ok(false), |h| { let mut k = vec![m.blob]; k.extend_from_slice(h); t.contains(&k) })?)
-                            })?,
-                        };
-                        if missing > 0 && !grp.conflict && !held_live {
-                            rep.groups.unreferenced += 1;
-                        } else if grp.conflict {
+                        held_live = held_live
+                            || snap.as_ref().map_or(Ok(false), |s| s.repaired_group(grp.id))?
+                            || (!rep.failed.is_empty() && known[..grp.k].iter().any(|k| !k));
+                        if let (false, Some(l)) = (held_live, &live) {
+                            for m in grp.members.iter().flatten() {
+                                if let Some(h) = hash_at.get(&(m.blob, m.offset)) { held_live = held_live || l.contains(&live_key(m.blob, h))?; }
+                            }
+                        }
+                        if conflict {
                             rep.groups.conflicting += 1;
+                        } else if missing > 0 && !held_live {
+                            rep.groups.unreferenced += 1;
                         } else if missing == 0 {
-                            rep.groups.healthy += 1;
+                            match crate::recovery::parity_matches(&i.header, grp, &mut readers, budget) {
+                                Ok(true) => rep.groups.healthy += 1,
+                                Ok(false) => rep.groups.inconsistent += 1,
+                                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("group {}: {e:?}", grp.id))),
+                            }
                         } else if missing <= grp.m {
                             rep.groups.degraded += 1;
                         } else {
@@ -683,6 +725,13 @@ impl ArchiveWriter {
     }
 }
 
+/// Key of `UnifiedSnapshot::live_locations`.
+fn live_key(blob: u8, hash: &[u8; 32]) -> Vec<u8> {
+    let mut k = vec![blob];
+    k.extend_from_slice(hash);
+    k
+}
+
 struct Counter(u64);
 impl io::Write for Counter {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
@@ -698,6 +747,8 @@ impl io::Write for Counter {
 pub struct BlobReport {
     pub ordinal: u8,
     pub frames: usize,
+    /// frames found by resynchronization behind damage (SPEC §11.2.1)
+    pub candidates: usize,
     pub damaged: Vec<(u64, u64)>,
     pub unscanned_from: Option<u64>,
     pub error: Option<String>,
@@ -709,11 +760,14 @@ pub struct GroupCounts {
     pub degraded: usize,
     pub unrecoverable: usize,
     pub conflicting: usize,
+    /// complete groups whose PARITY does not match the DATA/PACKED members
+    pub inconsistent: usize,
     /// incomplete groups without a live extent (SPEC_ADDON A7): not damage
     pub unreferenced: usize,
 }
 #[derive(Debug, Default)]
 pub struct VerifyReport {
+    /// live versions examined, the `failed` ones included
     pub versions: u64,
     pub bytes: u64,
     pub failed: Vec<(String, String)>,

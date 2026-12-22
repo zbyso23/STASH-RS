@@ -464,8 +464,15 @@ impl Recovery {
                 let mut k = vk.clone();
                 k.extend_from_slice(&off.to_be_bytes());
                 k.push(source as u8);
-                // duplicates of one (offset, source) keep the first frame found
-                if !self.ext.contains(&k)? { self.ext.put(&k, &enc_extent(&e, packed))?; }
+                // identical duplicates keep the first frame found; different frames for
+                // one place are a conflict (§11.2.1, §17.5)
+                match self.ext.get(&k)? {
+                    None => self.ext.put(&k, &enc_extent(&e, packed))?,
+                    Some(v) => {
+                        let (first, was_packed) = dec_extent(off, source as u8, &v)?;
+                        if (first.hash, first.length, was_packed) != (e.hash, len, packed) { m[0] = 1; }
+                    }
+                }
             }
             self.meta.put(&vk, &m)?;
         }
@@ -574,7 +581,9 @@ fn finish(v: &mut Version) {
     for e in v.extents.drain(..) {
         if let Some(last) = ex.last() {
             if last.offset == e.offset {
-                if last.length != e.length {
+                // two different frames claim the same place: neither is chosen, unless
+                // the other one is only a resync candidate, which may be forged (§11.2.1)
+                if last.length != e.length || last.hash != e.hash && (last.source == e.source || e.source != Source::Resynced) {
                     v.conflict = true;
                 }
                 continue;

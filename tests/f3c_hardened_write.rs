@@ -417,3 +417,31 @@ fn a_failed_input_does_not_stop_the_session() {
         assert!(ar.verify().unwrap().ok());
     }
 }
+
+/// Phase 4: a writer that drops a defective index and starts again keeps the
+/// anchor binding.
+#[test]
+fn a_defective_index_is_rebuilt() {
+    for p in PROFILES {
+        let t = Temp::new(&format!("index-{p:?}"));
+        let d = t.0.join("a");
+        let a: Shared = Arc::new(MemoryAnchor::default());
+        let ar = create(&d, p, &a);
+        for i in 0..4u8 { ar.put(&format!("o{i}"), 6000, &mut &data(6000, i)[..]).unwrap(); }
+        for b in 0..3 {
+            let idx = d.join(format!("generation-0000000000000000/index/blob-{b:02X}.idx"));
+            let mut f = fs::read(&idx).unwrap();
+            if f.len() == 64 { continue }
+            f[64..96].fill(0); // sorts first: structurally valid, names no frame
+            fs::write(&idx, f).unwrap();
+        }
+        let ar = open(&d, p, &a).unwrap();
+        let w = ar.writer().unwrap();
+        assert!(w.sealed().is_empty(), "{p:?}");
+        w.close().unwrap();
+        ar.put("more", 4, &mut &b"more"[..]).unwrap();
+        exact(&d, &a, "after the rebuild");
+        assert!(ar.verify().unwrap().ok(), "{p:?}");
+        for i in 0..4u8 { assert_eq!(read(&ar, &format!("o{i}")).unwrap(), data(6000, i)) }
+    }
+}

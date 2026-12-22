@@ -280,6 +280,36 @@ pub(crate) fn discover_with<R:Read+Seek>(readers:&mut [(u8,BlobReader<R>)],max_r
     }
     Ok(report)
 }
+/// Whether the PARITY members of a complete group are what its DATA/PACKED members
+/// encode to. The members were validated one by one before; this finds a group
+/// that was written wrong and would rebuild garbage. One frame and as many parity
+/// accumulators as fit `budget` are held at a time.
+#[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+pub(crate) fn parity_matches<R: Read + Seek>(h: &Header, g: &DiscoveredGroup, readers: &mut [(u8, BlobReader<R>)], budget: usize) -> Result<bool> {
+    let size = usize::try_from(u64::from(g.quanta) * QUANTUM).map_err(|_| Error::Overflow)?;
+    let len = usize::try_from(parity_shard_len(g.quanta)?).map_err(|_| Error::Overflow)?;
+    let code = Code::new(h.parity_scheme, g.k, g.m)?;
+    let mut read = |i: usize| -> Result<Vec<u8>> {
+        let l = g.members.get(i).and_then(Option::as_ref).ok_or(Error::Invalid)?;
+        readers.iter_mut().find(|r| r.0 == l.blob).ok_or(Error::Invalid)?.1.read_raw_at_bounded(l.offset, size as u64)
+    };
+    let step = (budget / size).saturating_sub(2).clamp(1, g.m);
+    for first in (0..g.m).step_by(step) {
+        let mut sums = vec![vec![0u8; len]; step.min(g.m - first)];
+        for i in 0..g.k {
+            let shard = parity::canonical_shard_wire(&read(i)?, h, len)?;
+            for (j, s) in sums.iter_mut().enumerate() {
+                code.accumulate(first + j, i, &shard, s);
+            }
+        }
+        for (j, s) in sums.iter().enumerate() {
+            if read(g.k + first + j)?.get(16..16 + len) != Some(s) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
 /// Returns reconstructed missing DATA frames only; provenance is never inferred.
 pub fn recover_discovered<R: Read + Seek>(
     h: &Header,

@@ -59,3 +59,4 @@ jobs:
           cargo build --offline --locked --release --features crypto-system,zstd-system --bin stash-rs
           cargo test --offline --locked --release --features crypto-system,zstd-system --test f3a_anchor --test f3b_cli --test f3c_crash --test f3e_crash
           tools/interop/parity-read.sh "$RUNNER_TEMP/parity-read"
+          EMPTY=0 tools/interop/parity-read.sh "$RUNNER_TEMP/parity-verify"

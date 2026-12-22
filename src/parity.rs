@@ -108,6 +108,14 @@ impl Code {
     pub fn matrix(&self) -> &[Vec<u8>] {
         &self.matrix
     }
+    /// Add the contribution of data shard `i` to parity shard `j`.
+    #[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+    pub(crate) fn accumulate(&self, j: usize, i: usize, shard: &[u8], sum: &mut [u8]) {
+        let table = &MUL[self.matrix[self.k + j][i] as usize];
+        for (d, &v) in sum.iter_mut().zip(shard) {
+            *d ^= table[v as usize];
+        }
+    }
     pub fn encode(&self, data: &[Vec<u8>], budget: usize) -> Result<Vec<Vec<u8>>> {
         if data.len() != self.k {
             return Err(Error::Invalid);

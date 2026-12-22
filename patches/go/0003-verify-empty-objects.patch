@@ -1,0 +1,19 @@
+diff --git a/internal/archive/verify.go b/internal/archive/verify.go
+index 94769dc..1a78f34 100644
+--- a/internal/archive/verify.go
++++ b/internal/archive/verify.go
+@@ -134,6 +134,14 @@ func (v *view) verify(ctx context.Context, walk func(func(string, *manifest.Vers
+ 				o := v.object(j.p, j.ver)
+ 				n, err := io.Copy(io.Discard, o)
+ 				o.Close()
++				if err == nil && j.ver.Length == 0 {
++					// reading an empty object touches no frame, but the
++					// extent is committed data like any other (§13.8)
++					var ref *blob.Ref
++					if ref, err = v.fetch(j.p, j.ver, j.ver.Loc[0]); err == nil {
++						ref.Release()
++					}
++				}
+ 				mu.Lock()
+ 				rep.Versions++
+ 				rep.Bytes += n

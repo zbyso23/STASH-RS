@@ -194,7 +194,9 @@ fn beyond_parity_fails_closed() {
             assert!(lost > 0, "{how}");
             drop(s);
             let r = a.verify().unwrap();
-            assert!(!r.ok() && r.failed.len() == lost);
+            // an empty object is readable without its frame, but reported
+            let empty = r.failed.iter().filter(|f| want.iter().any(|w| w.0 == f.0 && w.1.is_empty())).count();
+            assert!(!r.ok() && r.failed.len() == lost + empty);
             assert_eq!(r.groups.unreferenced, 0, "{how}: {:?}", r.groups);
             assert!(r.groups.unrecoverable > 0, "{how}: {:?}", r.groups);
             let _ = fs::remove_dir_all(&d);

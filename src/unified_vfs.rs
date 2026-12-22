@@ -141,4 +141,12 @@ impl UnifiedSnapshot {
             Self::Advanced(s) => s.read_range(path, offset, length, out),
         }
     }
+    /// `read_range` that also requires the frame of an empty object, whose
+    /// content is known without it.
+    pub(crate) fn read_verified(&mut self, path: &str, length: u64, out: impl Write) -> io::Result<()> {
+        match self {
+            Self::Baseline(s) => s.read_range(path, 0, length, out).map_err(invalid),
+            Self::Advanced(s) => s.read_verified(path, 0, length, out),
+        }
+    }
 }

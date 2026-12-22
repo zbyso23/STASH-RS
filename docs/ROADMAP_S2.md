@@ -255,3 +255,15 @@ Working rule from 2026-12-05: SPEC.md is normative; what SPEC leaves open is fix
 - Beyond Go: an interrupted enrollment (anchor created, marker missing) is completed when the anchor holds exactly the verified state; any other existing state is refused. `leave-hardened -anchor` first opens the archive against its anchor, so a rollback, a rolled back allocator or an unreported record is not carried into STANDARD. Without `-anchor` it warns and only removes the marker, as Go does.
 - To enroll an archive again that was changed under STANDARD after leaving: remove its old anchor state after review, or compact, `authorize`, `enroll`.
 - SPEC §17.11 is mapped clause by clause in docs/SPEC17_COVERAGE.md. Evidence of this step: tests/f3e_policy_actions.rs, tests/f3e_crash.rs (22 crashes; Go and Rust exchange every action with `STASH_GO`).
+
+### Phase 4 status (2026-12-22) — DONE: remaining conformance
+- New tests: tests/f4_wire_bounds.rs (§17.4, also in the scalar build), tests/f4_conformance.rs (§17.4, §17.5, §17.10 and the points below).
+- Bugs found by them and fixed:
+  - A stored index that lacks the record of an existing frame, or has a wrong hash in it, made the object unreadable, and a writer SEALED the blob or refused the archive. A failed lookup now falls back to one scan of the blob per snapshot (§10.5.1); a writer rebuilds the index.
+  - `recover` silently chose one of two different frames for the same place of a version. It is a conflict now, except that a mere resync candidate cannot discredit a scanned frame.
+  - `verify` did not check that the PARITY of a complete group matches its members ("inconsistent", as Go). This reads every complete group once more.
+- `verify` counts failed versions, groups known only by the tails of damaged members and resync candidates like Go; same text.
+- Empty objects: the manifest states that there are no bytes, so a read succeeds without the frame (as in Go). The frame is still committed data: `verify` reports its loss and compaction is GC-blocked (§13.8). Go's `verify` misses it: patches/go/0003.
+- STANDARD GC: a path that the current manifest does not name at all blocks GC only when a frame of the current generation names it, or when that generation is damaged. The Switch verified the whole live state in the destination (§13.5), so a path without a frame there was deleted before.
+- PARITY ordinals at the cold start: see docs/SPEC_TRACE_P5.md, §2.1.3.1.
+- Evidence: `parity-read.sh` 96/96 equal reads; `EMPTY=0 parity-read.sh` 96/96 equal reads and `verify` output, now both in CI; with patch 0003 also with the empty object.
