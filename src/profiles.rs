@@ -795,6 +795,7 @@ impl ProfileSnapshot {
         max_records: usize,
     ) -> io::Result<Self> {
         let _gate=crate::leases::snapshot_gate(dir)?;
+        crate::hardened::check_policy(dir,None,crate::hardened::Policy::Auto)?;
         Self::open_current(dir,profile,dek,budget,max_records,true)
     }
     /// Anchored read-only snapshot: the anchored generation and manifest prefix;
@@ -811,21 +812,14 @@ impl ProfileSnapshot {
     pub(crate) fn open_prefix(dir:&Path,at:&crate::hardened::Resolved,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
         Self::open_with(dir,at.root.clone(),profile,dek,budget,max_records,true,Some(at.manifest_length))
     }
-    // Caller holds the shared open gate or the exclusive mutation lock.
+    // Caller holds the exclusive mutation lock and has checked the policy under it.
     // Strict: damage is an error even where parity could stand in.
     fn open_under_writer_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Self>{
         Self::open_current(dir,profile,dek,budget,max_records,false)
     }
     fn open_current(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,tolerant:bool)->io::Result<Self>{
-        if max_records == 0
-        {
-            return Err(bad());
-        }
-        match fs::symlink_metadata(dir.join("policy.hardened")) {
-            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
-            _=>return Err(bad()),
-        }
-        let root = Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err!())?;
+        if max_records==0{return Err(bad());}
+        let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err!())?;
         Self::open_with(dir,root,profile,dek,budget,max_records,tolerant,None)
     }
     // Private explicit-generation reader: staging never changes root.current.
@@ -1802,9 +1796,22 @@ fn settle_blob_tails(g:&Path,h:&Header,keys:&crate::crypto::Keys,objects:&profil
 /// archive the ordinals of frames whose stored nonce names this generation
 /// and blob). Returns the log lines; healthy allocators are left untouched.
 pub fn reinit_allocators(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<Vec<String>>{
+    reinit_allocators_bound(dir,profile,dek,budget,max_records,None)
+}
+/// HARDENED: never below the anchored reservations, and the new values are
+/// anchored before the lock is released (§2.1.3.5).
+pub(crate) fn reinit_allocators_bound(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,binding:Option<&crate::hardened::Binding>)->io::Result<Vec<String>>{
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("writer.lock"))?;
     lock.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"STASH writer lock unavailable"))?;
-    match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
+    let floor=match binding{
+        Some(b)=>{
+            crate::hardened::check_policy(dir,Some(b.anchor.as_ref()),crate::hardened::Policy::Auto)?;
+            let at=crate::hardened::resolve(dir,b.anchor.as_ref())?;
+            if !at.root_current{return Err(crate::hardened::rollback("root.current does not name the anchored generation"));}
+            at.anchored.reservations
+        }
+        None=>{crate::hardened::check_policy(dir,None,crate::hardened::Policy::Auto)?;BTreeMap::new()}
+    };
     let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err!())?;
     let g=dir.join(format!("generation-{:016X}",root.generation_id));
     let h=crate::sweep::first_header(&g)?;
@@ -1821,6 +1828,7 @@ pub fn reinit_allocators(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max
         let base=max.unwrap_or(if kind==4{0}else{0});
         let lim=limit(kind);
         let r=if base<lim&&lim-base>skip{base+skip}else{lim};
+        let r=r.max(floor.get(&(kind,blob)).copied().unwrap_or(0));
         let st=AllocState{kind,blob_ordinal:blob,generation_id:gen,reserved_through:r,archive_id:h.archive_id};
         let rel=p.strip_prefix(dir).unwrap_or(p).display().to_string();
         log.push(format!("alloc: re-initializing {rel} (kind {kind}) with reserved_through {r} (max observed {}, present {})",max.unwrap_or(0),max.is_some()));
@@ -1857,6 +1865,7 @@ pub fn reinit_allocators(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max
         fix(&g.join(format!("alloc/blob-{b:02X}.alloc")),3,b,h.generation_id,omax)?;
     }
     if h.parity_scheme!=0{fix(&g.join("alloc/groups.alloc"),4,0,h.generation_id,groups_max)?;}
+    crate::hardened::under_gate(dir,binding)?;
     Ok(log)
 }
 
@@ -1932,7 +1941,7 @@ pub fn repair_profile_blob_tail(dir:&Path,profile:Profile,dek:&[u8;32],ordinal:u
 /// generation is inactive and must not be published without Freeze/Verify.
 pub fn stage_profile_compaction(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{
     use crate::sweep as s;
-    let _gate=s::gate(dir)?;stage_profile_under_gate(dir,profile,dek,budget,max_records)
+    let _gate=s::gate(dir)?;crate::hardened::under_gate(dir,None)?;stage_profile_under_gate(dir,profile,dek,budget,max_records)
 }
 fn profile_mark_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<(ProfileSnapshot,Vec<crate::core::BlobReader<File>>,Vec<crate::baseline::MarkedFrame>,BTreeSet<u32>)>{
     use crate::{baseline::MarkedFrame,core::BlobReader};use std::collections::BTreeMap;
@@ -2157,7 +2166,6 @@ use std::collections::BTreeMap;
 struct RepairSource{_lease:crate::leases::GenerationLease,h:Header,objects:profile_json::ObjectMap}
 fn repair_source(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<RepairSource>{
     if max_records==0{return Err(bad());}
-    match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
     let root=Root::decode(&fixed::<64>(&dir.join("root.current"))?).map_err(err!())?;
     let g=dir.join(format!("generation-{:016X}",root.generation_id));
     let lease=crate::leases::GenerationLease::try_shared(&g)?;
@@ -2361,7 +2369,7 @@ fn profile_mark_repairing(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,ma
     let groups=disc.groups.keys().copied().collect();
     Ok(RepairPlan{snap,readers,frames,groups,rebuilt,recomputed,new_ordinals:next_ord,lost:lost_locs,lost_versions,impacts,regroup})
 }
-fn stage_profile_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{stage_profile_release(dir,profile,dek,budget,max_records,&mut |_|Ok(()),None,&mut None)}
+fn stage_profile_under_gate(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{stage_profile_release(dir,profile,dek,budget,max_records,&mut None,&mut |_|Ok(()),None,&mut None)}
 /// Operator authorization of an Emergency Pruning (§13.9; Go `EmergencyPrune`):
 /// `expect` must equal the number of extents the GC-blocked compaction
 /// reported, so a different outcome (a resource that came back, or more
@@ -2372,21 +2380,25 @@ fn prune_refused(m:String)->io::Error{io::Error::new(io::ErrorKind::PermissionDe
 /// Compaction that may give up what cannot be found or rebuilt (Emergency
 /// Pruning). Returns the staged-and-switched generation and the prune report.
 pub fn compact_profile_prune(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,prune:Option<&PruneAuth>)->io::Result<(crate::sweep::StagedGeneration,Option<crate::health::PruneReport>)>{
+    compact_profile_bound(dir,profile,dek,budget,max_records,None,prune)
+}
+pub(crate) fn compact_profile_bound(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,binding:Option<&crate::hardened::Binding>,prune:Option<&PruneAuth>)->io::Result<(crate::sweep::StagedGeneration,Option<crate::health::PruneReport>)>{
     if let Some(p)=prune{
         if p.operator.trim().is_empty()||p.reason.trim().is_empty(){return Err(prune_refused("an operator and a reason are required (§13.9)".into()))}
         if p.operator.len()>crate::health::MAX_PRUNE_TEXT||p.reason.len()>crate::health::MAX_PRUNE_TEXT{return Err(prune_refused(format!("operator and reason are limited to {} bytes",crate::health::MAX_PRUNE_TEXT)))}
         if p.expect==0{return Err(prune_refused("the number of lost extents to give up must be confirmed".into()))}
     }
     let _gate=crate::sweep::gate(dir)?;
+    let mut hard=crate::hardened::under_gate(dir,binding)?;
     let mut report=None;
-    let staged=stage_profile_release(dir,profile,dek,budget,max_records,&mut |_|Ok(()),prune,&mut report)?;
-    crate::sweep::publish(dir,&staged,|_|Ok(()))?;
+    let staged=stage_profile_release(dir,profile,dek,budget,max_records,&mut hard,&mut |_|Ok(()),prune,&mut report)?;
+    crate::sweep::publish(dir,&staged,hard.as_mut(),|_|Ok(()))?;
     // the switch happened: the prepared record becomes committed
     crate::health::settle(dir,staged.generation_id)?;
     Ok((staged,report))
 }
 #[allow(clippy::too_many_arguments)]
-fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,release:&mut dyn FnMut(&Path)->io::Result<()>,prune:Option<&PruneAuth>,report_out:&mut Option<crate::health::PruneReport>)->io::Result<crate::sweep::StagedGeneration>{
+fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,hard:&mut Option<crate::hardened::Writer>,release:&mut dyn FnMut(&Path)->io::Result<()>,prune:Option<&PruneAuth>,report_out:&mut Option<crate::health::PruneReport>)->io::Result<crate::sweep::StagedGeneration>{
     use crate::sweep as s;
     // P3d: the fast path for a healthy generation, the repairing Mark otherwise
     let fast=profile_mark_fast(dir,profile,dek,budget,max_records)?;
@@ -2396,7 +2408,10 @@ fn stage_profile_release(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max
     let (h,objects)=match(&fast,&repair){(Some(f),_)=>(f.snap.h.clone(),&f.snap.objects),(None,Some(r))=>(r.snap.h.clone(),&r.snap.objects),_=>return Err(bad())};
     let source=dir.join(format!("generation-{:016X}",h.generation_id));let keys=derive_keys(dek,&h.archive_id);
     let mut lines=0usize;for o in objects.iter()?{let (_,_,ls)=o?;lines=lines.checked_add(s::lines(ls.len())).ok_or_else(bad)?;}if lines>max_records{return Err(bad())}
-    let (dest,g)=s::reserve(dir,&h)?;s::write_alloc(&g,&dest,2,0,lines as u64+1)?;
+    let (dest,g)=s::reserve(dir,&h)?;
+    // the id is part of every destination nonce: usable only once anchored (§2.1.3.5)
+    if let Some(w)=hard.as_mut(){w.reserve(0,0,dest.generation_id+1)?;}
+    s::write_alloc(&g,&dest,2,0,lines as u64+1)?;
     // P5b: members of groups that are not copied whole are regrouped, partly
     // dead PACKED frames repacked (fresh ordinals and nonces of the destination)
     let mut fast_rw:Option<FastRewrite>=None;
@@ -2671,16 +2686,19 @@ fn merge_profile_delta(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_r
 /// Offline STANDARD compaction; no concurrent delta window.
 pub fn compact_profile(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize)->io::Result<crate::sweep::StagedGeneration>{compact_profile_observed(dir,profile,dek,budget,max_records,|_|Ok(()))}
 pub fn compact_profile_observed(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,observe:impl FnMut(crate::sweep::SwitchStage)->io::Result<()>)->io::Result<crate::sweep::StagedGeneration>{
-    let _gate=crate::sweep::gate(dir)?;
+    let _gate=crate::sweep::gate(dir)?;crate::hardened::under_gate(dir,None)?;
     let staged=stage_profile_under_gate(dir,profile,dek,budget,max_records)?;
-    crate::sweep::publish(dir,&staged,observe)?;Ok(staged)
+    crate::sweep::publish(dir,&staged,None,observe)?;Ok(staged)
 }
 
 /// Optimistic concurrent copy with exclusive rebuild fallback.
-pub fn compact_profile_online(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,during:impl FnMut()->io::Result<()>)->io::Result<crate::sweep::OnlineCompaction>{crate::sweep::online(dir,budget,max_records,during,|release|stage_profile_release(dir,profile,dek,budget,max_records,release,None,&mut None),|staged|merge_profile_delta(dir,profile,dek,budget,max_records,staged))}
+pub fn compact_profile_online(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,during:impl FnMut()->io::Result<()>)->io::Result<crate::sweep::OnlineCompaction>{compact_profile_online_bound(dir,profile,dek,budget,max_records,None,during)}
+pub(crate) fn compact_profile_online_bound(dir:&Path,profile:Profile,dek:&[u8;32],budget:usize,max_records:usize,binding:Option<&crate::hardened::Binding>,during:impl FnMut()->io::Result<()>)->io::Result<crate::sweep::OnlineCompaction>{crate::sweep::online(dir,budget,max_records,during,binding,|hard,release|stage_profile_release(dir,profile,dek,budget,max_records,hard,release,None,&mut None),|staged|merge_profile_delta(dir,profile,dek,budget,max_records,staged))}
 /// Explicit GC, requiring successful profile-specific active Mark validation.
-pub fn collect_profile_generation(dir:&Path,profile:Profile,dek:&[u8;32],id:u64,budget:usize,max_records:usize)->io::Result<crate::sweep::GcOutcome>{crate::sweep::collect(dir,id,|old,old_h|{
+pub fn collect_profile_generation(dir:&Path,profile:Profile,dek:&[u8;32],id:u64,budget:usize,max_records:usize)->io::Result<crate::sweep::GcOutcome>{collect_profile_generation_bound(dir,profile,dek,None,id,budget,max_records)}
+pub(crate) fn collect_profile_generation_bound(dir:&Path,profile:Profile,dek:&[u8;32],binding:Option<&crate::hardened::Binding>,id:u64,budget:usize,max_records:usize)->io::Result<crate::sweep::GcOutcome>{crate::sweep::collect(dir,binding,id,|old,old_h|{
     let (snap,_,_,_)=profile_mark_under_gate(dir,profile,dek,budget,max_records)?;
+    let Some(old_h)=old_h else{return Ok(())};
     let h=&snap.h;if old_h.hash_id!=h.hash_id||old_h.codec_id!=h.codec_id||old_h.encrypted()!=h.encrypted(){return Err(bad())}
     let keys=derive_keys(dek,&h.archive_id);let g=dir.join(format!("generation-{:016X}",h.generation_id));
     let mut chain=ManifestChain::new(&h.archive_id,h.generation_id,"manifest.jsonl").map_err(err!())?;

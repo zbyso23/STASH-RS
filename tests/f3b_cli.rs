@@ -50,9 +50,12 @@ fn command_line() {
     fs::write(t.0.join("f"), b"x").unwrap();
     no(&["put", "arch", "f"], "pass -anchor");
     ok(&["put", "-anchor", "anc", "arch", "f"]);
-    no(&["compact", "-anchor", "anc", "arch"], "not supported on HARDENED");
+    no(&["compact", "arch"], "pass -anchor");
+    ok(&["compact", "-anchor", "anc", "arch"]);
+    ok(&["gc", "-anchor", "anc", "arch"]);
+    assert!(ok(&["reinit-alloc", "-anchor", "anc", "arch"]).contains("nothing to do"));
     assert!(ok(&["recover", "arch"]).contains("not checked against the generation anchor"));
-    assert!(ok(&["recover", "-anchor", "anc", "arch"]).contains("generation 0 (generation anchor)"));
+    assert!(ok(&["recover", "-anchor", "anc", "arch"]).contains("generation 1 (generation anchor)"));
     fs::remove_file(t.0.join("arch/policy.hardened")).unwrap();
     no(&["ls", "arch", "-anchor", "anc"], "rollback");
     no(&["ls", "arch", "-policy", "hardened"], "anchor");
@@ -81,7 +84,10 @@ fn go_and_rust_open_each_others_hardened_archives() {
             c.push(&arch);
             must(creator, &c);
             for step in [&["put", "-q", "-anchor", &anc, &arch, "src"][..], &["rm", "-anchor", &anc, &arch, "src/f1"], &["compact", "-anchor", &anc, &arch], &["put", "-q", "-as", "late", "-anchor", &anc, &arch, "src/f3"]] {
+                // both implementations change the same archive in turn
                 must(&go, step);
+                if step[0] != "rm" { must(&rs, step); }
+                must(&go, &["verify", "-anchor", &anc, &arch]);
                 assert_eq!(must(&rs, &["ls", "-l", "-anchor", &anc, &arch]), must(&go, &["ls", "-l", "-anchor", &anc, &arch]), "{arch}");
                 must(&rs, &["verify", "-anchor", &anc, &arch]);
             }

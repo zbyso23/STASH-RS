@@ -38,7 +38,7 @@ The implementation prioritizes explicit resource limits, predictable I/O, minima
 | 🖥️ CLI | Go-compatible command names, key files, environment variable, flags and exit codes |
 | 🦀 Library | Unified Rust API via `stash_rs::archive::Archive` |
 
-HARDENED archives can be created, read and written, not compacted yet. See [Project status](#-project-status).
+HARDENED archives support every operation except `enroll`, `leave-hardened` and `authorize`. See [Project status](#-project-status).
 
 ## 🎛️ Archive profiles
 
@@ -318,7 +318,7 @@ No universal performance advantage is claimed. Run the benchmarks on your own ha
 **STANDARD archives are implemented end to end; HARDENED is next.**
 
 - Done: writing, reading, recovery, compaction, garbage collection, Emergency Pruning, the FUSE mount and crash tests for STANDARD archives, checked against the Go implementation.
-- HARDENED: `-anchor DIR` creates, reads and writes an archive, interchangeably with Go. Writes (`put`, `rm`) advance the anchor before they are reported. `compact`, `gc` and `reinit-alloc` are refused so far. The anchor directory must lie on storage that cannot be rolled back together with the archive.
+- HARDENED: `-anchor DIR` creates, reads and writes an archive, interchangeably with Go. Writes (`put`, `rm`) advance the anchor before they are reported. A compaction switches the anchor first, then `root.current`. Turning an existing archive HARDENED (`enroll`) or back is not implemented yet. The anchor directory must lie on storage that cannot be rolled back together with the archive.
 - Open work is listed in [TODO.md](TODO.md), test coverage of the specification in [SPEC §17 coverage](docs/SPEC17_COVERAGE.md).
 - Cross-platform validation and an independent production security audit are not established by this README.
 

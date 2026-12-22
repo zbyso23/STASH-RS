@@ -878,17 +878,17 @@ pub fn compact(dir:&Path,budget:u64,max_records:usize)->std::io::Result<crate::s
 pub fn compact_observed(dir:&Path,budget:u64,max_records:usize,observe:impl FnMut(crate::sweep::SwitchStage)->std::io::Result<()>)->std::io::Result<crate::sweep::StagedGeneration>{
     let _gate=crate::sweep::gate(dir)?;
     let staged=stage_under_gate(dir,budget,max_records)?;
-    crate::sweep::publish(dir,&staged,observe)?;Ok(staged)
+    crate::sweep::publish(dir,&staged,None,observe)?;Ok(staged)
 }
 
 /// Concurrent opaque copy; if the source changes, rebuild under Freeze.
 pub fn compact_online(dir:&Path,budget:u64,max_records:usize,during:impl FnMut()->std::io::Result<()>)->std::io::Result<crate::sweep::OnlineCompaction>{
-    crate::sweep::online(dir,usize::try_from(budget).map_err(|_|crate::sweep::bad())?,max_records,during,|release|stage_with_release(dir,budget,max_records,release),|_|Err(std::io::Error::new(std::io::ErrorKind::Unsupported,"legacy BASELINE compaction has no delta merge")))
+    crate::sweep::online(dir,usize::try_from(budget).map_err(|_|crate::sweep::bad())?,max_records,during,None,|_,release|stage_with_release(dir,budget,max_records,release),|_|Err(std::io::Error::new(std::io::ErrorKind::Unsupported,"legacy BASELINE compaction has no delta merge")))
 }
 /// Collect one older generation after full active Mark validation.
 pub fn collect_generation(dir:&Path,id:u64,budget:u64,max_records:usize)->std::io::Result<crate::sweep::GcOutcome>{
     use crate::sweep as s;
-    s::collect(dir,id,|old,_|{
+    s::collect(dir,None,id,|old,_|{
         mark_under_gate(dir,budget,max_records).map_err(s::err)?;
         let (_,g,_)=open_blobs(dir,budget).map_err(s::err)?;
         let current=replay_graph(&g,max_records,false,|_,_|Ok(())).map_err(s::err)?;

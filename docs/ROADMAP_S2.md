@@ -241,3 +241,11 @@ Working rule from 2026-12-05: SPEC.md is normative; what SPEC leaves open is fix
 - A writer verifies the anchored generation and installs `root.current` when it is missing or older (interrupted creation or switch).
 - Still refused on HARDENED archives: compaction, GC (3d), `reinit-alloc`.
 - Evidence: tests/f3c_hardened_write.rs (an outage at each of the first 12 advances, with and without effect), tests/f3c_crash.rs (126 process crashes at every boundary of put and rm, SECURE with parity and FAST; what was reported is there, no nonce twice; with `STASH_GO` the Go writer also takes over from each crash state and Go verifies the Rust recovery).
+
+### Phase 3d status (2026-12-22) — DONE: anchored switch, GC, allocator re-initialization
+- `sweep::publish` is the one switch: destination complete, verified, durable; root bytes prepared; the anchor advances to the destination (root digest, manifest, its reservations); then `root.current` is replaced (§13.6.1). After a crash or an unknown outcome in between, readers follow the anchor and the next writer installs the root (3c).
+- The destination's generation id is part of its nonces, so it is anchored before the first destination frame is sealed.
+- Offline, online (the freeze binds to the state that the writes during the copy left), repairing compaction and Emergency Pruning. Records the anchor does not cover never reach the destination.
+- GC and `reinit-alloc` check the anchor under the writer lock. Under HARDENED an older generation is removed once the current one validates; the anchored digest proves its manifest complete. `reinit-alloc` never goes below the anchored reservations and anchors the new values.
+- Bugs found by the crash lab, fixed for STANDARD too: (1) a crash while the generation id was being reserved left `generation.sweep.tmp`, and every later compaction failed with "File exists"; (2) an attempt that crashed before its first blob made GC fail once a later generation was current. A compaction now removes earlier aborted attempts first.
+- Evidence: tests/f3d_hardened_switch.rs, tests/f3c_crash.rs (158 crashes over put, rm, compact, gc, each followed by a compaction; Go takes over from every state with `STASH_GO`), tests/f3b_cli.rs (Go and Rust write and compact the same archive in turn).

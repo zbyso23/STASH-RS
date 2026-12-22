@@ -66,8 +66,6 @@ pub enum PolicyError {
     Incomplete,
     /// local Allocator State below the anchored reservations (§2.1.3.5)
     AllocatorRollback(String),
-    /// an operation HARDENED archives do not support yet
-    Unsupported(&'static str),
 }
 impl std::fmt::Display for PolicyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -77,7 +75,6 @@ impl std::fmt::Display for PolicyError {
             Self::Unavailable(m) => f.write_str(m),
             Self::Incomplete => f.write_str("incomplete archive: its creation was interrupted before the generation anchor existed"),
             Self::AllocatorRollback(m) => write!(f, "allocator state below the anchored reservation (security incident): {m}"),
-            Self::Unsupported(op) => write!(f, "{op}: not supported on HARDENED archives by stash-rs yet"),
         }
     }
 }
@@ -88,7 +85,6 @@ impl From<PolicyError> for io::Error {
             PolicyError::Rollback(_) | PolicyError::AllocatorRollback(_) | PolicyError::Incomplete => io::ErrorKind::InvalidData,
             PolicyError::AnchorRequired(_) => io::ErrorKind::PermissionDenied,
             PolicyError::Unavailable(_) => io::ErrorKind::ConnectionRefused,
-            PolicyError::Unsupported(_) => io::ErrorKind::Unsupported,
         };
         io::Error::new(kind, e)
     }
@@ -212,7 +208,7 @@ pub fn resolve(dir: &Path, anchor: &dyn GenerationAnchor) -> io::Result<Resolved
 }
 /// Install the root of a completely verified anchored generation (§2.1.2.1,
 /// §2.1.1 replacement protocol). The caller holds the writer lock.
-#[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+#[cfg_attr(not(all(feature = "crypto-system", feature = "zstd-system")), allow(dead_code))]
 pub(crate) fn install_root(dir: &Path, at: &Resolved) -> io::Result<()> {
     let tmp = dir.join(format!("root.switch-{:016X}.tmp", at.root.generation_id));
     match fs::remove_file(&tmp) {
@@ -227,7 +223,7 @@ pub(crate) fn install_root(dir: &Path, at: &Resolved) -> io::Result<()> {
 
 /// How a writer treats what the anchor does not cover: operator decisions.
 #[derive(Clone)]
-#[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+#[cfg_attr(not(all(feature = "crypto-system", feature = "zstd-system")), allow(dead_code))]
 pub(crate) struct Binding {
     pub anchor: std::sync::Arc<dyn GenerationAnchor>,
     pub adopt_unanchored: bool,
@@ -236,7 +232,7 @@ pub(crate) struct Binding {
 
 /// The anchor side of an open writer. After any anchor error the state of the
 /// commit is unknown, so the writer stops: a reopen decides by the anchor.
-#[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+#[cfg_attr(not(all(feature = "crypto-system", feature = "zstd-system")), allow(dead_code))]
 pub(crate) struct Writer {
     anchor: std::sync::Arc<dyn GenerationAnchor>,
     anchored: Anchor,
@@ -250,7 +246,7 @@ pub(crate) struct Writer {
     pub truncated: u64,
     pub adopted: u64,
 }
-#[cfg(all(feature = "crypto-system", feature = "zstd-system"))]
+#[cfg_attr(not(all(feature = "crypto-system", feature = "zstd-system")), allow(dead_code))]
 impl Writer {
     /// Cold start under the writer lock, before anything of the archive is
     /// read for writing: the anchored state must be current, the allocators
@@ -316,6 +312,20 @@ impl Writer {
         }
         // a block made durable but not anchored before a crash is anchored now
         self.reservations(local)
+    }
+
+    /// Steps 7-9 of the switch (§13.6.1): the anchor names the complete, verified,
+    /// durable destination. Only after this returns may its root be installed. The
+    /// destination's own allocators are bound with it (§2.1.3.5).
+    pub(crate) fn switch(&mut self, dir: &Path, root: &Root) -> io::Result<()> {
+        self.check()?;
+        let next = capture(dir, root)?;
+        crate::failpoint::hit("anchor.switch");
+        self.advance("switch advance", next)?;
+        // this writer belongs to the source generation
+        self.failed = Some(PolicyError::Unavailable("the generation was switched; open a new writer".into()));
+        crate::failpoint::hit("anchor.switched");
+        Ok(())
     }
 
     fn hash_from(&self, mut h: Sha256, from: u64, to: u64) -> io::Result<(Sha256, u8)> {
@@ -399,6 +409,16 @@ impl Writer {
         self.hash = hash;
         crate::failpoint::hit("anchor.committed");
         Ok(())
+    }
+}
+/// The policy gate of an operation that holds the writer lock: STANDARD without
+/// a binding, else the anchor side of a writer. After it `root.current` names the
+/// current generation and `manifest.jsonl` holds nothing unanchored.
+#[cfg_attr(not(all(feature = "crypto-system", feature = "zstd-system")), allow(dead_code))]
+pub(crate) fn under_gate(dir: &Path, b: Option<&Binding>) -> io::Result<Option<Writer>> {
+    match b {
+        Some(b) => Writer::open(dir, b).map(Some),
+        None => check_policy(dir, None, Policy::Auto).map(|()| None),
     }
 }
 fn generation(dir:&Path,root:&Root)->PathBuf{dir.join(format!("generation-{:016X}",root.generation_id))}

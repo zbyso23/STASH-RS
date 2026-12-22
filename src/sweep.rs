@@ -1,4 +1,5 @@
 //! Offline staged Sweep: never publishes root.current. Caller holds writer gate.
+use crate::hardened::{check_policy,under_gate,Binding,Policy,Writer};
 use crate::{baseline::MarkedFrame,core::BlobReader,wire::*};
 use std::{fs::{self,File,OpenOptions},io::{self,Write},path::{Path,PathBuf}};
 #[derive(Debug)]pub struct StagedGeneration{pub generation_id:u64,pub source_generation:u64,pub copied_frames:usize,pub copied_bytes:u64,
@@ -10,9 +11,11 @@ pub(crate) fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"invali
 pub(crate) fn err(_:Error)->io::Error{bad()}
 pub(crate) fn gate(dir:&Path)->io::Result<File>{let f=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("writer.lock"))?;f.try_lock().map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"writer active"))?;Ok(f)}
 pub(crate) fn durable(p:&Path,b:&[u8])->io::Result<()>{let mut f=OpenOptions::new().create_new(true).write(true).open(p)?;f.write_all(b)?;f.sync_all()}
+/// A temporary file left by a crash; the caller holds the writer gate.
+pub(crate) fn remove_stale(p:&Path)->io::Result<()>{match fs::remove_file(p){Err(e) if e.kind()!=io::ErrorKind::NotFound=>Err(e),_=>Ok(())}}
 pub(crate) fn sync(p:&Path)->io::Result<()>{File::open(p)?.sync_all()}
 pub(crate) fn alloc(p:&Path,h:&Header,kind:u8,blob:u8)->io::Result<AllocState>{let a=AllocState::decode(&fs::read(p)?).map_err(err)?;if a.kind!=kind||a.blob_ordinal!=blob||a.archive_id!=h.archive_id||a.generation_id!=if kind<2{0}else{h.generation_id}{return Err(bad())}Ok(a)}
-pub(crate) fn reserve(dir:&Path,h:&Header)->io::Result<(Header,PathBuf)>{let p=dir.join("alloc/generation.alloc");let mut a=alloc(&p,h,0,0)?;let id=a.reserved_through;if id<=h.generation_id||h.encrypted()&&id>u32::MAX as u64{return Err(bad())}for e in fs::read_dir(dir)?{let e=e?;if let Some(s)=e.file_name().to_str().and_then(|n|n.strip_prefix("generation-")){if s.len()!=16||u64::from_str_radix(s,16).map_err(|_|bad())?>=id{return Err(bad())}}}a.reserved_through=id.checked_add(1).ok_or_else(bad)?;let tmp=p.with_extension("sweep.tmp");durable(&tmp,&a.encode().map_err(err)?)?;crate::failpoint::hit("alloc.replace");fs::rename(tmp,&p)?;sync(&dir.join("alloc"))?;let g=dir.join(format!("generation-{id:016X}"));fs::create_dir(&g)?;for d in ["alloc","frames","index","submanifests"]{fs::create_dir(g.join(d))?;}sync(dir)?;let mut dest=h.clone();dest.generation_id=id;Ok((dest,g))}
+pub(crate) fn reserve(dir:&Path,h:&Header)->io::Result<(Header,PathBuf)>{let p=dir.join("alloc/generation.alloc");let mut a=alloc(&p,h,0,0)?;let id=a.reserved_through;if id<=h.generation_id||h.encrypted()&&id>u32::MAX as u64{return Err(bad())}for e in fs::read_dir(dir)?{let e=e?;if let Some(s)=e.file_name().to_str().and_then(|n|n.strip_prefix("generation-")){if s.len()!=16||u64::from_str_radix(s,16).map_err(|_|bad())?>=id{return Err(bad())}}}a.reserved_through=id.checked_add(1).ok_or_else(bad)?;let tmp=p.with_extension("sweep.tmp");remove_stale(&tmp)?;durable(&tmp,&a.encode().map_err(err)?)?;crate::failpoint::hit("alloc.replace");fs::rename(tmp,&p)?;sync(&dir.join("alloc"))?;let g=dir.join(format!("generation-{id:016X}"));fs::create_dir(&g)?;for d in ["alloc","frames","index","submanifests"]{fs::create_dir(g.join(d))?;}sync(dir)?;let mut dest=h.clone();dest.generation_id=id;Ok((dest,g))}
 /// Write a destination Allocator State: created, or atomically replaced
 /// (§2.1.3, the root.current protocol); `reserved_through` never decreases.
 pub(crate) fn write_alloc(g:&Path,h:&Header,kind:u8,blob:u8,limit:u64)->io::Result<()>{
@@ -85,8 +88,11 @@ pub(crate) fn write_checkpoints(g:&Path,h:&Header,ends:&[(u64,u64,[u8;32])])->io
 }
 
 
-pub(crate) fn publish(dir:&Path,s:&StagedGeneration,mut observe:impl FnMut(SwitchStage)->io::Result<()>)->io::Result<()> {
-    match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
+/// The switch (§13.6, §13.6.1): the destination is complete, verified and durable;
+/// its root bytes are prepared, a HARDENED anchor advances to it, then the root is
+/// replaced. A crash after the advance is completed by the next writer.
+pub(crate) fn publish(dir:&Path,s:&StagedGeneration,hard:Option<&mut Writer>,mut observe:impl FnMut(SwitchStage)->io::Result<()>)->io::Result<()> {
+    if hard.is_none(){check_policy(dir,None,Policy::Auto)?;}
     let root=Root::decode(&fs::read(dir.join("root.current"))?).map_err(err)?;
     if root.generation_id!=s.source_generation||s.generation_id<=root.generation_id{return Err(bad())}
     let g=dir.join(format!("generation-{:016X}",s.generation_id));
@@ -95,8 +101,12 @@ pub(crate) fn publish(dir:&Path,s:&StagedGeneration,mut observe:impl FnMut(Switc
     checkpoint_staged(&g,&h)?;
     observe(SwitchStage::DestinationDurable)?;
     let tmp=dir.join(format!("root.switch-{:016X}.tmp",s.generation_id));
-    durable(&tmp,&Root{generation_id:s.generation_id,archive_id:root.archive_id}.encode())?;
+    // prepared roots of attempts that crashed (the gate is held)
+    for e in fs::read_dir(dir)?{let e=e?;if e.file_name().to_str().is_some_and(|n|n.starts_with("root.switch-")&&n.ends_with(".tmp")){remove_stale(&e.path())?;}}
+    let next=Root{generation_id:s.generation_id,archive_id:root.archive_id};
+    durable(&tmp,&next.encode())?;
     observe(SwitchStage::RootPrepared)?;
+    if let Some(h)=hard{h.switch(dir,&next)?;}
     crate::failpoint::hit("root.switch");fs::rename(&tmp,dir.join("root.current"))?;
     observe(SwitchStage::RootReplaced)?;
     sync(dir)?;observe(SwitchStage::RootDurable)?;Ok(())
@@ -111,7 +121,6 @@ pub delta:usize}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum GcOutcome {Collected,Pinned,Blocked}
 fn root_at(dir:&Path)->io::Result<Root>{Root::decode(&fs::read(dir.join("root.current"))?).map_err(err)}
-fn standard(dir:&Path)->io::Result<()>{match fs::symlink_metadata(dir.join("policy.hardened")){Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),_=>Err(bad())}}
 // Fingerprint metadata and append-only blob lengths under the writer gate.
 // This detects cooperative writes, not hostile in-place file replacement.
 fn stamp(dir:&Path,root:&Root,budget:usize,max_records:usize)->io::Result<[u8;32]>{
@@ -131,22 +140,23 @@ fn stamp(dir:&Path,root:&Root,budget:usize,max_records:usize)->io::Result<[u8;32
 /// `merge` applies the post-Mark delta to the staged destination under the
 /// freeze (SPEC §13.4/§13.5) and returns the number of delta paths; an
 /// `Unsupported` error falls back to a full copy under the freeze.
-pub(crate) fn online(dir:&Path,budget:usize,max_records:usize,mut during:impl FnMut()->io::Result<()>,mut stage:impl FnMut(&mut dyn FnMut(&Path)->io::Result<()>)->io::Result<StagedGeneration>,mut merge:impl FnMut(&mut StagedGeneration)->io::Result<usize>)->io::Result<OnlineCompaction>{
-    standard(dir)?;let mut lock=Some(gate(dir)?);let source=root_at(dir)?;let before=stamp(dir,&source,budget,max_records)?;
+pub(crate) fn online(dir:&Path,budget:usize,max_records:usize,mut during:impl FnMut()->io::Result<()>,binding:Option<&Binding>,mut stage:impl FnMut(&mut Option<Writer>,&mut dyn FnMut(&Path)->io::Result<()>)->io::Result<StagedGeneration>,mut merge:impl FnMut(&mut StagedGeneration)->io::Result<usize>)->io::Result<OnlineCompaction>{
+    let mut lock=Some(gate(dir)?);let mut hard=under_gate(dir,binding)?;let source=root_at(dir)?;let before=stamp(dir,&source,budget,max_records)?;
     let source_path=dir.join(format!("generation-{:016X}",source.generation_id));let _source_pin=crate::leases::GenerationLease::try_shared(&source_path)?;
     let mut dest_pin=None;
-    let mut staged=stage(&mut |g|{dest_pin=Some(crate::leases::GenerationLease::try_shared(g)?);drop(lock.take());during()})?;
-    let _freeze=gate(dir)?;let current=root_at(dir)?;if current!=source{return Err(io::Error::other("source generation changed during Sweep"))}
+    let mut staged=stage(&mut hard,&mut |g|{dest_pin=Some(crate::leases::GenerationLease::try_shared(g)?);drop(lock.take());during()})?;
+    // writes since the Mark advanced the anchor: bind to the state they left
+    let _freeze=gate(dir)?;hard=under_gate(dir,binding)?;let current=root_at(dir)?;if current!=source{return Err(io::Error::other("source generation changed during Sweep"))}
     let changed=stamp(dir,&current,budget,max_records)?!=before;
     let (mut rebuilt,mut delta)=(false,0);
     if changed{
         match merge(&mut staged){
             Ok(n)=>delta=n,
-            Err(e) if e.kind()==io::ErrorKind::Unsupported=>{staged=stage(&mut |_|Ok(()))?;rebuilt=true;}
+            Err(e) if e.kind()==io::ErrorKind::Unsupported=>{staged=stage(&mut hard,&mut |_|Ok(()))?;rebuilt=true;}
             Err(e)=>return Err(e),
         }
     }
-    publish(dir,&staged,|_|Ok(()))?;drop(dest_pin);Ok(OnlineCompaction{staged,rebuilt,delta})
+    publish(dir,&staged,hard.as_mut(),|_|Ok(()))?;drop(dest_pin);Ok(OnlineCompaction{staged,rebuilt,delta})
 }
 /// Explicit collection only. Validate the authoritative generation before
 /// moving an older directory out of the generation namespace and deleting it.
@@ -173,8 +183,8 @@ pub fn pinned_generations(dir:&Path)->io::Result<std::collections::BTreeSet<u64>
 /// Leftovers of an interrupted GC deletion (`retired-<16 hex>`, SPEC_ADDON
 /// A7): already unlinked from the archive's state; removed under the gate.
 #[cfg_attr(not(all(feature="crypto-system",feature="zstd-system")),allow(dead_code))]
-pub(crate) fn collect_retired(dir:&Path)->io::Result<Vec<u64>>{
-    standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;let mut out=Vec::new();
+pub(crate) fn collect_retired(dir:&Path,binding:Option<&Binding>)->io::Result<Vec<u64>>{
+    let _gate=gate(dir)?;under_gate(dir,binding)?;let root=root_at(dir)?;let mut out=Vec::new();
     for e in fs::read_dir(dir)?{
         let e=e?;let n=e.file_name();let Some(id)=n.to_str().and_then(|n|n.strip_prefix("retired-")).filter(|x|x.len()==16).and_then(|x|u64::from_str_radix(x,16).ok()) else{continue};
         if id==root.generation_id||!e.file_type()?.is_dir(){continue;}
@@ -183,21 +193,28 @@ pub(crate) fn collect_retired(dir:&Path)->io::Result<Vec<u64>>{
     if !out.is_empty(){sync(dir)?;}
     Ok(out)
 }
-pub(crate) fn collect_aborted(dir:&Path,id:u64)->io::Result<GcOutcome>{
-    standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;if id<=root.generation_id{return Err(bad())}
+pub(crate) fn collect_aborted(dir:&Path,binding:Option<&Binding>,id:u64)->io::Result<GcOutcome>{
+    let _gate=gate(dir)?;under_gate(dir,binding)?;let root=root_at(dir)?;if id<=root.generation_id{return Err(bad())}
     if pinned_generations(dir)?.contains(&id){return Ok(GcOutcome::Pinned)}
     let g=dir.join(format!("generation-{id:016X}"));if !fs::symlink_metadata(&g)?.file_type().is_dir(){return Err(bad())}
     let lease=match crate::leases::GenerationLease::try_exclusive(&g){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(GcOutcome::Pinned),Err(e)=>return Err(e)};
     let retired=dir.join(format!("retired-{id:016X}"));match fs::symlink_metadata(&retired){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}
     crate::failpoint::hit("gc.retire");fs::rename(&g,&retired)?;sync(dir)?;crate::failpoint::hit("gc.delete");fs::remove_dir_all(&retired)?;sync(dir)?;let _=fs::remove_file(crate::leases::lock_path(&g)?);drop(lease);Ok(GcOutcome::Collected)
 }
-pub(crate) fn collect(dir:&Path,id:u64,verify:impl FnOnce(&Path,&Header)->io::Result<()>)->io::Result<GcOutcome>{
-    standard(dir)?;let _gate=gate(dir)?;let root=root_at(dir)?;if id>=root.generation_id{return Err(bad())}
+pub(crate) fn collect(dir:&Path,binding:Option<&Binding>,id:u64,verify:impl FnOnce(&Path,Option<&Header>)->io::Result<()>)->io::Result<GcOutcome>{
+    let _gate=gate(dir)?;under_gate(dir,binding)?;let root=root_at(dir)?;if id>=root.generation_id{return Err(bad())}
     if pinned_generations(dir)?.contains(&id){return Ok(GcOutcome::Pinned)}
     let g=dir.join(format!("generation-{id:016X}"));if !fs::symlink_metadata(&g)?.file_type().is_dir(){return Err(bad())}
     let lease=match crate::leases::GenerationLease::try_exclusive(&g){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(GcOutcome::Pinned),Err(e)=>return Err(e)};
-    let h=first_header(&g)?;if h.archive_id!=root.archive_id||h.generation_id!=id{return Err(bad())}
-    if verify(&g,&h).is_err(){return Ok(GcOutcome::Blocked)}
+    // An attempt that crashed before its first blob holds nothing to compare or to
+    // recover. Under HARDENED the anchor proves the current manifest complete, so
+    // validating the current generation is enough (§13.8).
+    let h=match first_header(&g){
+        Ok(h)=>{if h.archive_id!=root.archive_id||h.generation_id!=id{return Err(bad())}Some(h)}
+        Err(_) if binding.is_some()||!g.join("manifest.jsonl").exists()=>None,
+        Err(e)=>return Err(e),
+    };
+    if verify(&g,h.as_ref().filter(|_|binding.is_none())).is_err(){return Ok(GcOutcome::Blocked)}
     // A previous Switch may have returned after rename but before fsync.
     sync(&dir.join("root.current"))?;sync(dir)?;
     let retired=dir.join(format!("retired-{id:016X}"));match fs::symlink_metadata(&retired){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(bad())}

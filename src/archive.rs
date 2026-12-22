@@ -3,10 +3,9 @@
 //! allocator kind of §2.1.3), reads use `UnifiedSnapshot::open_detected`.
 //!
 //! A HARDENED archive is opened only with its Generation Anchor, never silently
-//! as STANDARD (§15A.2). Compaction, GC and allocator re-initialization of
-//! HARDENED archives are not supported yet.
+//! as STANDARD (§15A.2); every change to it goes through the anchor.
 use crate::{
-    hardened::{self, GenerationAnchor, Policy, PolicyError},
+    hardened::{self, GenerationAnchor, Policy},
     core::BlobReader,
     profiles::{self, Codecs, EmptyArchive, Profile, ProfileParity},
     unified_vfs::UnifiedSnapshot,
@@ -288,12 +287,27 @@ impl Archive {
         }
     }
 
-    /// Operations that do not go through the anchor yet.
-    fn standard_only(&self, op: &'static str) -> io::Result<()> {
-        if self.anchor.is_some() {
-            return Err(PolicyError::Unsupported(op).into());
+    /// The anchor side of a mutation, once `root.current` names the anchored
+    /// generation; `None` for a STANDARD archive.
+    fn binding(&self) -> io::Result<Option<hardened::Binding>> {
+        if self.keyless {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
         }
-        hardened::check_policy(&self.dir, None, Policy::Auto)
+        let Some(a) = &self.anchor else {
+            hardened::check_policy(&self.dir, None, Policy::Auto)?;
+            return Ok(None);
+        };
+        self.complete_root(a.as_ref())?;
+        Ok(Some(hardened::Binding { anchor: a.clone(), adopt_unanchored: self.adopt_unanchored, acknowledge_allocator_rollback: self.acknowledge_allocator_rollback }))
+    }
+    /// The binding of a mutation other than a writer session: unanchored records
+    /// the operator adopts are validated and anchored by a session first.
+    fn settled_binding(&self) -> io::Result<Option<hardened::Binding>> {
+        let b = self.binding()?;
+        if b.is_some() && self.adopt_unanchored {
+            self.writer()?.close()?;
+        }
+        Ok(b.map(|b| hardened::Binding { adopt_unanchored: false, ..b }))
     }
 
     /// Complete an interrupted creation or switch (§2.1.2.1, §13.6.1): when
@@ -415,16 +429,7 @@ impl Archive {
     /// A writer session for many operations with one cold start (Go `OpenWriter`).
     /// The open settles prepared health records by the root.
     pub fn writer(&self) -> io::Result<ArchiveWriter> {
-        if self.keyless {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
-        }
-        let binding = match &self.anchor {
-            Some(a) => {
-                self.complete_root(a.as_ref())?;
-                Some(hardened::Binding { anchor: a.clone(), adopt_unanchored: self.adopt_unanchored, acknowledge_allocator_rollback: self.acknowledge_allocator_rollback })
-            }
-            None => None,
-        };
+        let binding = self.binding()?;
         let w = profiles::ProfileWriter::open_bound(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, self.limits.batch, binding.as_ref())?;
         let generation = w.header().generation_id;
         crate::health::settle(&self.dir, generation)?;
@@ -457,12 +462,9 @@ impl Archive {
     /// Compaction, optionally an Emergency Pruning (§13.9) that gives up the
     /// committed data that can be neither found nor rebuilt.
     pub fn compact_with(&self, keep_old: bool, prune: Option<&profiles::PruneAuth>) -> io::Result<(crate::sweep::StagedGeneration, Option<crate::health::PruneReport>, Vec<u64>)> {
-        self.standard_only("compact")?;
-        if self.keyless {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
-        }
-        crate::health::settle(&self.dir, self.info()?.generation)?;
-        let (staged, report) = profiles::compact_profile_prune(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, prune)?;
+        let binding = self.settled_binding()?;
+        self.drop_aborted(binding.as_ref())?;
+        let (staged, report) = profiles::compact_profile_bound(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, binding.as_ref(), prune)?;
         let removed = if keep_old { vec![] } else { self.gc()? };
         Ok((staged, report, removed))
     }
@@ -471,12 +473,9 @@ impl Archive {
     /// gate, `during` may write; writes after the Mark are merged at the
     /// freeze. Returns the staged generation and the number of delta paths.
     pub fn compact_online(&self, keep_old: bool, during: impl FnMut() -> io::Result<()>) -> io::Result<(crate::sweep::StagedGeneration, usize, Vec<u64>)> {
-        self.standard_only("compact")?;
-        if self.keyless {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive is encrypted: a key is needed"));
-        }
-        crate::health::settle(&self.dir, self.info()?.generation)?;
-        let r = profiles::compact_profile_online(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, during)?;
+        let binding = self.settled_binding()?;
+        self.drop_aborted(binding.as_ref())?;
+        let r = profiles::compact_profile_online_bound(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, binding.as_ref(), during)?;
         crate::health::settle(&self.dir, r.staged.generation_id)?;
         let removed = if keep_old { vec![] } else { self.gc()? };
         Ok((r.staged, r.delta, removed))
@@ -485,20 +484,32 @@ impl Archive {
     /// Conservative re-initialization of missing or corrupt Allocator State
     /// files (SPEC §2.1.3.4); returns the log lines (empty: nothing to do).
     pub fn reinit_allocators(&self) -> io::Result<Vec<String>> {
-        self.standard_only("reinit-alloc")?;
-        profiles::reinit_allocators(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records)
+        let binding = self.binding()?;
+        profiles::reinit_allocators_bound(&self.dir, self.profile, &self.key, self.limits.budget, self.limits.max_records, binding.as_ref())
+    }
+
+    /// Attempts that crashed before their switch go before a new one starts: once
+    /// a later generation is current they look like retired ones.
+    fn drop_aborted(&self, binding: Option<&hardened::Binding>) -> io::Result<()> {
+        let cur = self.info()?.generation;
+        crate::health::settle(&self.dir, cur)?;
+        for g in generations(&self.dir)?.into_iter().filter(|g| *g > cur) {
+            crate::sweep::collect_aborted(&self.dir, binding, g)?;
+        }
+        Ok(())
     }
 
     /// Remove every older generation that GC may collect; returns removed ids.
     pub fn gc(&self) -> io::Result<Vec<u64>> {
-        self.standard_only("gc")?;
+        let binding = self.settled_binding()?;
+        let binding = binding.as_ref();
         let cur = self.info()?.generation;
-        let mut removed = crate::sweep::collect_retired(&self.dir)?;
+        let mut removed = crate::sweep::collect_retired(&self.dir, binding)?;
         for g in generations(&self.dir)? {
             let out = if g < cur {
-                profiles::collect_profile_generation(&self.dir, self.profile, &self.key, g, self.limits.budget, self.limits.max_records)?
+                profiles::collect_profile_generation_bound(&self.dir, self.profile, &self.key, binding, g, self.limits.budget, self.limits.max_records)?
             } else if g > cur {
-                crate::sweep::collect_aborted(&self.dir, g)?
+                crate::sweep::collect_aborted(&self.dir, binding, g)?
             } else {
                 continue;
             };

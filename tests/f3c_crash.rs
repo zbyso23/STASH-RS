@@ -1,5 +1,5 @@
 #![cfg(all(feature = "crypto-system", feature = "zstd-system"))]
-//! Phase 3c crash lab: `put` and `rm` on a HARDENED archive abort at every
+//! Phase 3c/3d crash lab: `put`, `rm`, `compact` and `gc` on a HARDENED archive abort at every
 //! durability boundary they cross (src/failpoint.rs), the anchor's own included.
 //! After each crash: what the command reported is there, the next writer goes
 //! on, no nonce was produced twice, and the Go reference agrees (`STASH_GO`).
@@ -20,6 +20,14 @@ fn run(bin: &str, dir: &Path, key: bool, env: &[(&str, &str)], args: &[&str]) ->
 fn data(i: usize, n: usize) -> Vec<u8> {
     let mut x = (i as u64 + 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
+}
+
+/// The reader pin of a crashed process expires after ten minutes (§13.1.1).
+fn expire_pins(a: &Path) {
+    for e in fs::read_dir(a.join("pins")).into_iter().flatten() {
+        let e = e.unwrap().path();
+        if e.extension().is_some_and(|x| x == "pin") { fs::remove_file(e).unwrap() }
+    }
 }
 
 #[test]
@@ -49,7 +57,12 @@ fn a_crash_at_every_boundary_keeps_what_was_reported() {
         assert_eq!(run(rs, &d, key, &env, &c).0, Some(0));
         let r = run(rs, &d, key, &env, &["put", "-q", "-anchor", "base-anc", &base, "src"]);
         assert_eq!(r.0, Some(0), "{}", r.2);
-        for op in [&["put", "-anchor", "anc", "arch", "more"][..], &["rm", "-anchor", "anc", "arch", "src/f1", "src/f2"]] {
+        // something to reclaim and to rewrite, and a retired generation for gc
+        for args in [&["put", "-q", "-as", "src/f1", "-anchor", "base-anc", &base, "src/f1"][..], &["compact", "-keep-old", "-anchor", "base-anc", &base], &["put", "-q", "-as", "src/f0", "-anchor", "base-anc", &base, "src/f0"], &["put", "-q", "-as", "src/f2", "-anchor", "base-anc", &base, "src/f2"]] {
+            let r = run(rs, &d, key, &env, args);
+            assert_eq!(r.0, Some(0), "{args:?}: {}", r.2);
+        }
+        for op in [&["put", "-anchor", "anc", "arch", "more"][..], &["rm", "-anchor", "anc", "arch", "src/f1", "src/f2"], &["compact", "-anchor", "anc", "arch"], &["gc", "-anchor", "anc", "arch"]] {
             let fresh = || {
                 for x in ["arch", "anc", "out"] { let _ = fs::remove_dir_all(d.join(x)); }
                 for (a, b) in [(base.as_str(), "arch"), ("base-anc", "anc")] {
@@ -106,22 +119,54 @@ fn a_crash_at_every_boundary_keeps_what_was_reported() {
                 assert_eq!(r.0, Some(0), "{ctx}: verify: {}{}", r.1, r.2);
                 assert_eq!(run(rs, &d, key, &[], &["export", "-anchor", "anc", "arch", "out"]).0, Some(0), "{ctx}");
                 for f in &live { assert!(fs::read(d.join("out").join(f)).unwrap() == content[f], "{ctx}: {f}"); }
-                let log = fs::read_to_string(d.join("n")).unwrap();
-                let mut seen = HashSet::new();
-                for l in log.lines() { assert!(seen.insert(l), "{ctx}: nonce produced twice: {l}"); }
-                assert_eq!(seen.is_empty(), !key);
+                expire_pins(&d.join("arch"));
+                // nothing but the current generation is left after a compaction
+                let r = run(rs, &d, key, &[("STASH_RS_NONCE_LOG", "n")], &["compact", "-anchor", "anc", "arch"]);
+                assert_eq!(r.0, Some(0), "{ctx}: compact: {}", r.2);
+                let gens = fs::read_dir(d.join("arch")).unwrap().filter(|e| { let n = e.as_ref().unwrap().file_name().into_string().unwrap(); n.starts_with("generation-") || n.starts_with("retired-") }).count();
+                assert_eq!(gens, 1, "{ctx}");
                 if let Some(go) = &go {
                     let r = run(go, &d, key, &[], &["verify", "-anchor", "anc", "arch"]);
                     assert_eq!(r.0, Some(0), "{ctx}: Go verify: {}{}", r.1, r.2);
                 }
+                let log = fs::read_to_string(d.join("n")).unwrap();
+                let mut seen = HashSet::new();
+                for l in log.lines() { assert!(seen.insert(l), "{ctx}: nonce produced twice: {l}"); }
+                assert_eq!(seen.is_empty(), !key);
                 checked += 1;
             }
         }
     }
-    for p in ["alloc.replace", "anchor.reserve", "anchor.reserved", "frame.write", "blob.sync", "manifest.append", "manifest.sync", "anchor.commit", "anchor.committed", "index.publish"] {
+    for p in ["alloc.replace", "anchor.reserve", "anchor.reserved", "frame.write", "blob.sync", "manifest.append", "manifest.sync", "anchor.commit", "anchor.committed", "index.publish", "sweep.copy", "anchor.switch", "anchor.switched", "root.switch", "gc.retire", "gc.delete"] {
         assert!(seen_points.contains(p), "{p} was never crossed: {seen_points:?}");
     }
     eprintln!("{checked} crashes");
     assert!(checked > 100, "{checked}");
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// STANDARD too: an attempt that crashed does not stop the GC of later compactions.
+#[test]
+fn an_aborted_compaction_is_removed_by_the_next_one() {
+    let rs = env!("CARGO_BIN_EXE_stash-rs");
+    let d = std::env::temp_dir().join(format!("f3aborted-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    fs::write(d.join("f"), data(1, 50_000)).unwrap();
+    for prof in ["fast", "secure"] {
+        let key = prof == "secure";
+        assert_eq!(run(rs, &d, key, &[], &["create", "-profile", prof, "-blobs", "3", prof]).0, Some(0));
+        assert_eq!(run(rs, &d, key, &[], &["put", "-q", prof, "f"]).0, Some(0));
+        for case in ["sweep.copy:1", "sweep.copy:1:torn", "root.switch:1", "alloc.replace:1"] {
+            let (code, _, _) = run(rs, &d, key, &[("STASH_RS_FAILPOINT", case)], &["compact", prof]);
+            assert_eq!(code, None, "{prof} {case}");
+            expire_pins(&d.join(prof));
+            let r = run(rs, &d, key, &[], &["compact", prof]);
+            assert_eq!(r.0, Some(0), "{prof} {case}: {}", r.2);
+            let gens = fs::read_dir(d.join(prof)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("generation-")).count();
+            assert_eq!(gens, 1, "{prof} {case}");
+            assert_eq!(run(rs, &d, key, &[], &["verify", prof]).0, Some(0));
+        }
+    }
     fs::remove_dir_all(&d).unwrap();
 }

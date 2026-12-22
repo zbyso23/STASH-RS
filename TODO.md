@@ -7,8 +7,7 @@ Open work only. What is done is recorded in [docs/ROADMAP_S2.md](docs/ROADMAP_S2
 - [x] 3a. Anchor provider: the Go file format and advance rules (`STANCHOR`, CRC32C), `policy.hardened` marker. Replaces the private `STANCH01` format.
 - [x] 3b. `create -anchor`; authoritative open (root digest, manifest prefix); a reader ignores unanchored bytes; no open without the anchor.
 - [x] 3c. Writer: reservation advance before the first use of a block, commit advance before success is reported, adopt or truncate an unanchored tail.
-- [ ] 3d. Anchored switch (compaction), GC. Installing the root after a crash is done in 3c.
-- [ ] `reinit-alloc` on HARDENED archives: never below the anchored reservations.
+- [x] 3d. Anchored switch (compaction, online, repairing, prune), GC, `reinit-alloc`.
 - [ ] 3e. `enroll`, `leave-hardened`, `authorize`; crash points at every step; every item of SPEC §17.11; Go interoperability.
 
 ## Phase 4 — remaining conformance
@@ -18,6 +17,7 @@ Open work only. What is done is recorded in [docs/ROADMAP_S2.md](docs/ROADMAP_S2
 - [ ] `verify` text against Go (tools/interop/parity-read.sh): Go counts unreadable versions in `versions`; a group whose members are all damaged with intact tails is not counted by Rust.
 - [ ] Decide with the Go reference what an empty object with a lost frame means: Go serves it from the manifest and calls its group unreferenced, Rust reports the loss.
 - [ ] Copied and native PARITY ordinals cannot be told apart at the cold start (SPEC is silent; see docs/SPEC_TRACE_P5.md).
+- [ ] STANDARD GC keeps an old generation when a later compaction dropped the history that proves a deletion (`-keep-old`, or a generation pinned during two compactions). HARDENED is not affected: the anchor is the proof.
 
 ## Phase 5 — performance and memory
 

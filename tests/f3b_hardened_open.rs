@@ -251,22 +251,6 @@ fn policy_never_downgrades() {
     assert!(ar.snapshot().is_err() && ar.put("x", 1, &mut &b"x"[..]).is_err());
 }
 
-/// What does not go through the anchor yet is refused.
-#[test]
-fn unsupported_operations_change_nothing() {
-    for p in PROFILES {
-        let t = Temp::new(&format!("write-{p:?}"));
-        let d = t.0.join("a");
-        let (a, _) = hardened(&d, p, None);
-        let ar = open(&d, p, &a).unwrap();
-        let before = capture(&d, &root(&d)).unwrap();
-        for e in [ar.compact(false).err().unwrap(), ar.compact_online(false, || Ok(())).err().unwrap(), ar.reinit_allocators().err().unwrap(), ar.gc().err().unwrap()] {
-            assert!(matches!(kind(&e), PolicyError::Unsupported(_)), "{e}");
-        }
-        assert_eq!(capture(&d, &root(&d)).unwrap(), before);
-    }
-}
-
 /// §11.8: raw recovery labels a generation authoritative only by the anchor.
 #[test]
 fn recovery_is_authoritative_only_by_the_anchor() {
