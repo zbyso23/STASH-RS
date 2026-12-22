@@ -291,3 +291,23 @@ Measured with tools/measure.py on 2 CPUs, FAST, 64 KiB frames; archives from `ex
 - Found by the new tests and fixed: after a repair, members without a home could end on a blob that already held `m` members of their group, so the next lost blob was not survivable. They now go where the group has the fewest members (§7.4). Go uses the formula Rust had before.
 - `verify` lists at most 1,000 failed paths and counts all (`failed_count`), as Go.
 - Tests: tests/p5_scale.rs (repeated content with an online compaction, a torn tail and a lost blob; three repairs in a row of large archives under a 16 MiB budget). tools/sample.py is a small sampling profiler over gdb.
+
+### Phase 5b (planned 2026-12-22): speed
+`tools/bench-cli.sh`, 2 CPUs, one file of 600 MB and 20,000 files of 117 MB together, 4 blobs. Wall seconds, Rust / Go `4d22e6d`:
+
+| | FAST | SECURE | BASELINE | FAST + XOR 3+1 |
+|---|---|---|---|---|
+| `put` 600 MB | **3.2** / 0.8 | 1.1 / 0.8 | 1.0 / 0.7 | **8.1** / 1.7 |
+| `get` 600 MB | **2.3** / 0.4 | 0.6 / 0.7 | 0.6 / 0.6 | **2.6** / 0.4 |
+| `put` 20,000 files | 0.7 / 9.0 | 0.6 / 9.8 | 0.4 / 9.7 | 0.9 / 16.5 |
+| `verify` | **over 100** / 1.0 | **85** / 1.6 | **80** / 1.3 | **over 100** / 3.9 |
+
+Where the time goes (tools/sample.py):
+- `verify` and `collect_profile_generation` (GC after a compaction): all of it in `ProfileSnapshot::candidate`, which verifies and decodes the whole PACKED frame for one object. The benchmark has 29 frames for 20,000 objects. The archives of phase 5 (examples/bigarchive) hold one object per frame, which is why this did not show there.
+- FAST reads and writes: `blake3::Output::compress`, our scalar implementation.
+- Opening: `kvtab::Table::put` half, the parser a fifth.
+- `recover`: `kvtab::MergeIter::new` 27 %, manifest labels 27 %, `record_frame` 16 %.
+
+Rust is ahead where a command stores many small files: they share PACKED frames and one commit, Go commits file by file.
+
+The Go reference had the same kind of defect elsewhere: reads of a lost blob were quadratic (fixed in `4d22e6d`: 60,000 objects, a lost data blob, `get` of the last object over 120 s to 0.3 s, `verify` over 90 s to 7 s; Rust 0.4 s and 5.4 s). It also placed rebuilt members by the formula Rust had: an archive written by Rust lost 28 extents after repairs of two lost blobs with the old Go, none with the new one.

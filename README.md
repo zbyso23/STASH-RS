@@ -304,6 +304,7 @@ STASH-RS includes benchmark scripts for measuring individual algorithms and comp
 
 | Script | Purpose |
 | --- | --- |
+| `tools/bench-cli.sh` | CLI against Go: time and memory, one large file and many small ones |
 | `tools/minibench.sh` | Core Go/Rust performance laboratory |
 | `tools/rs6-minibench.sh` | Profile and cryptographic primitive benchmarks |
 
